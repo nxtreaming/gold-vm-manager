@@ -587,6 +587,12 @@ def _build_golden_windows_qemu(
                     gv_tail = gv_log_path.read_text(encoding='utf-8', errors='replace')[-2000:]
                     if gv_tail.strip():
                         print(f'[debian_builder] gvproxy.log tail:\n{gv_tail}', file=sys.stderr, flush=True)
+                if serial_log.is_file():
+                    ser_tail = serial_log.read_text(encoding='utf-8', errors='replace')[-4000:]
+                    if build_nonce:
+                        ser_tail = ser_tail.replace(build_nonce, '<redacted>')
+                    if ser_tail.strip():
+                        print(f'[debian_builder] serial.log tail:\n{ser_tail}', file=sys.stderr, flush=True)
             except Exception:
                 pass
             raise

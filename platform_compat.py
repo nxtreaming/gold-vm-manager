@@ -1085,9 +1085,7 @@ def windows_qemu_accel() -> str:
 
 
 def windows_qemu_cpu() -> str:
-    """Return QEMU -cpu model (qemu64 under software TCG dev mode, max under WHPX)."""
-    if windows_tcg_dev_enabled():
-        return 'qemu64'
+    """Return QEMU -cpu model (`max` for both WHPX and TCG so AVX2/SSE4.2 binaries like Claude CLI work)."""
     return 'max'
 
 

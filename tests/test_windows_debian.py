@@ -753,7 +753,7 @@ class WindowsQemuCommandBuilderAndClosureTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {'GVM_WINDOWS_ACCEL': 'tcg'}, clear=False):
             self.assertTrue(pcompat.windows_tcg_dev_enabled())
             self.assertEqual(pcompat.windows_qemu_accel(), 'tcg')
-            self.assertEqual(pcompat.windows_qemu_cpu(), 'qemu64')
+            self.assertEqual(pcompat.windows_qemu_cpu(), 'max')
             cmd = debian_launcher.build_qemu_vm_command(
                 qemu_bin=Path(r'C:\QEMU\qemu-system-x86_64.exe'),
                 ovmf_code=Path(r'C:\QEMU\OVMF_CODE.fd'),
@@ -771,7 +771,7 @@ class WindowsQemuCommandBuilderAndClosureTests(unittest.TestCase):
             )
             joined = ' '.join(cmd)
             self.assertIn('q35,accel=tcg', joined)
-            self.assertIn('-cpu qemu64', joined)
+            self.assertIn('-cpu max', joined)
 
     @unittest.skipUnless(sys.platform == 'win32', 'Live Win32 API smoke test runs on Windows')
     def test_windows_win32_primitives_live(self):
