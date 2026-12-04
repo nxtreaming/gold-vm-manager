@@ -48,7 +48,7 @@ def running_info(*, required_version=None, required_star=False, required_debian=
         if pcompat.is_pid_alive(info['pid']) != 'alive':return None
         if required_source is not None:
             argv = process_identity.arguments(info['pid'])
-            if not _matches_required_source(argv, required_source):return None
+            if not argv or not _matches_required_source(argv, required_source):return None
         base='http://127.0.0.1:'+str(PORT)
         req=Request(base+'/api/state',headers={'Authorization':'Bearer '+info['token'],'Origin':base})
         with OPENER.open(req,timeout=3) as response:data=json.load(response)
@@ -86,11 +86,14 @@ def main():
         finally:test.close()
         logpath=STATE/'controller.log'
         if pcompat.is_reparse_or_symlink(logpath):raise SystemExit('Unsafe controller log path')
+        if pcompat.IS_WINDOWS:
+            if not logpath.exists():
+                lfd = pcompat.open_nofollow(logpath, os.O_WRONLY | os.O_CREAT, 0o600)
+                os.close(lfd)
+            pcompat.harden_private_path(logpath, is_dir=False)
         python_exe = sys.executable if pcompat.IS_WINDOWS else '/usr/bin/python3'
         py_flags = ['-E', '-s', '-B'] if pcompat.IS_WINDOWS else ['-B']
         with logpath.open('a',encoding='utf-8') as log:
-            if pcompat.IS_WINDOWS:
-                pcompat.harden_private_path(logpath, is_dir=False)
             env=pcompat.clean_subprocess_env()
             subprocess.Popen([python_exe,*py_flags,str(HERE/'manager.py'),'--port',str(PORT)],
                              cwd=str(HERE),env=env,stdin=subprocess.DEVNULL,stdout=log,

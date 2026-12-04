@@ -237,7 +237,7 @@ internal sealed class MainWindow : Form
     internal const string WindowTitle = "Gold VM Manager · 本机虚拟机与共享目录";
 
     private readonly WebView2 _webView;
-    private readonly Label _statusLabel;
+    private readonly TextBox _statusText;
     private readonly Button _retryButton;
     private readonly Button _browserFallbackButton;
     private readonly Panel _overlayPanel;
@@ -264,16 +264,20 @@ internal sealed class MainWindow : Form
             BackColor = Color.FromArgb(247, 247, 248),
         };
 
-        _statusLabel = new Label
+        _statusText = new TextBox
         {
             Text = "正在连接本机管理服务…",
-            Font = new Font("Segoe UI", 12F, FontStyle.Regular),
+            Font = new Font("Segoe UI", 11F, FontStyle.Regular),
             ForeColor = Color.FromArgb(30, 30, 34),
-            AutoSize = false,
-            TextAlign = ContentAlignment.MiddleCenter,
-            Dock = DockStyle.Top,
-            Height = 160,
-            Padding = new Padding(40, 80, 40, 12),
+            BackColor = Color.FromArgb(247, 247, 248),
+            BorderStyle = BorderStyle.None,
+            ReadOnly = true,
+            Multiline = true,
+            WordWrap = true,
+            ScrollBars = ScrollBars.Vertical,
+            TextAlign = HorizontalAlignment.Center,
+            Dock = DockStyle.Fill,
+            Margin = new Padding(48, 48, 48, 12),
         };
 
         var buttonBar = new FlowLayoutPanel
@@ -315,9 +319,9 @@ internal sealed class MainWindow : Form
             ColumnCount = 1,
             RowCount = 2,
         };
-        centerWrapper.RowStyles.Add(new RowStyle(SizeType.Percent, 55));
-        centerWrapper.RowStyles.Add(new RowStyle(SizeType.Percent, 45));
-        centerWrapper.Controls.Add(_statusLabel, 0, 0);
+        centerWrapper.RowStyles.Add(new RowStyle(SizeType.Percent, 65));
+        centerWrapper.RowStyles.Add(new RowStyle(SizeType.Percent, 35));
+        centerWrapper.Controls.Add(_statusText, 0, 0);
         buttonBar.Anchor = AnchorStyles.Top;
         centerWrapper.Controls.Add(buttonBar, 0, 1);
         _overlayPanel.Controls.Add(centerWrapper);
@@ -347,7 +351,7 @@ internal sealed class MainWindow : Form
         _connecting = true;
         _retryButton.Visible = false;
         _browserFallbackButton.Visible = false;
-        _statusLabel.Text = "正在连接本机管理服务…";
+        _statusText.Text = "正在连接本机管理服务…";
         _overlayPanel.Visible = true;
         _webView.Visible = false;
 
@@ -400,7 +404,8 @@ internal sealed class MainWindow : Form
         CoreWebView2Environment env = await CoreWebView2Environment.CreateAsync(null, userDataFolder, options);
         await _webView.EnsureCoreWebView2Async(env);
 
-        CoreWebView2 core = _webView.CoreWebView2;
+        CoreWebView2 core = _webView.CoreWebView2
+            ?? throw new InvalidOperationException("CoreWebView2 initialization did not complete.");
         core.Settings.AreDevToolsEnabled = false;
         core.Settings.IsStatusBarEnabled = false;
         core.Settings.AreDefaultContextMenusEnabled = false;
@@ -451,7 +456,9 @@ internal sealed class MainWindow : Form
 
     private void ShowFailure(string message, bool allowBrowserFallback)
     {
-        _statusLabel.Text = message;
+        _statusText.Text = message.Replace("\r\n", "\n").Replace("\n", "\r\n");
+        _statusText.SelectionStart = 0;
+        _statusText.SelectionLength = 0;
         _retryButton.Visible = true;
         _browserFallbackButton.Visible = allowBrowserFallback;
         _overlayPanel.Visible = true;

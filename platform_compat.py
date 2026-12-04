@@ -516,6 +516,17 @@ def harden_private_path(path: Path, *, is_dir: bool = False) -> None:
             owner_sid = None
         try:
             rc = _advapi32.SetSecurityInfo(handle, SE_FILE_OBJECT, sec_flags, owner_sid, None, dacl, None)
+            if rc != 0 and (sec_flags & OWNER_SECURITY_INFORMATION):
+                # Standard (non-elevated) Windows users already own newly created paths; retry DACL-only.
+                rc = _advapi32.SetSecurityInfo(
+                    handle,
+                    SE_FILE_OBJECT,
+                    DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                    None,
+                    None,
+                    dacl,
+                    None,
+                )
             if rc != 0:
                 raise ctypes.WinError(rc)
         finally:

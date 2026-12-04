@@ -685,6 +685,65 @@ class WindowsQemuCommandBuilderAndClosureTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {'GVM_WINDOWS_ACCEL': 'other'}, clear=False):
             self.assertNotIn('GVM_WINDOWS_ACCEL', pcompat.clean_subprocess_env())
 
+        # Verify exclusive_socket_options + loopback bind work on Windows.
+        sock = socket.socket()
+        try:
+            pcompat.exclusive_socket_options(sock)
+            sock.bind(('127.0.0.1', 0))
+        finally:
+            sock.close()
+
+    @unittest.skipUnless(sys.platform == 'win32', 'Live bootstrap->manager test runs on Windows')
+    def test_windows_bootstrap_starts_manager_live(self):
+        with tempfile.TemporaryDirectory() as td:
+            local_app = Path(td).resolve() / 'localapp'
+            local_app.mkdir()
+            env = pcompat.clean_subprocess_env()
+            env['LOCALAPPDATA'] = str(local_app)
+            env['GVM_WINDOWS_ACCEL'] = 'tcg'
+            res = subprocess.run(
+                [sys.executable, '-E', '-s', '-B', str(ROOT / 'bootstrap.py'), '--emit-url'],
+                cwd=str(ROOT),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=25,
+                check=False,
+            )
+            state_dir = local_app / 'GoldVMManager'
+            server_json = state_dir / 'server.json'
+            try:
+                log_txt = ''
+                if (state_dir / 'controller.log').is_file():
+                    log_txt = (state_dir / 'controller.log').read_text(encoding='utf-8', errors='replace')
+                self.assertEqual(res.returncode, 0, f'stderr={res.stderr!r}\ncontroller.log={log_txt!r}')
+                url = res.stdout.strip()
+                self.assertTrue(url.startswith('http://127.0.0.1:18765/#token='), url)
+                token = url.split('#token=', 1)[1]
+                conn = http.client.HTTPConnection('127.0.0.1', 18765, timeout=5)
+                try:
+                    conn.request('GET', '/api/state', headers={
+                        'Authorization': f'Bearer {token}',
+                        'Origin': 'http://127.0.0.1:18765',
+                    })
+                    resp = conn.getresponse()
+                    body = json.loads(resp.read().decode('utf-8'))
+                    self.assertEqual(resp.status, 200)
+                    self.assertTrue(body.get('ok'))
+                    self.assertTrue(body.get('capabilities', {}).get('debian_qemu'))
+                    self.assertFalse(body.get('capabilities', {}).get('debian_vz'))
+                finally:
+                    conn.close()
+            finally:
+                if server_json.is_file():
+                    try:
+                        info = json.loads(server_json.read_text(encoding='utf-8'))
+                        pid = info.get('pid')
+                        if isinstance(pid, int) and pid > 4:
+                            pcompat.terminate_pid(pid)
+                    except Exception:
+                        pass
+
 
 if __name__ == '__main__':
     unittest.main()
