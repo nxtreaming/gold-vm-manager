@@ -13,9 +13,11 @@ import os
 from pathlib import Path
 import re
 import shutil
+import ssl
 import stat
 import subprocess
 import tempfile
+import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
@@ -176,6 +178,61 @@ class _PinnedHTTPSRedirectHandler(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, target)
 
 
+class _WindowsAutoRootHTTPSHandler(urllib.request.HTTPSHandler):
+    """HTTPS handler that triggers Windows Schannel Auto-Root Update on fresh Win10/11 installs.
+
+    Fresh Windows installations populate Root CAs lazily via Schannel/CryptoAPI, whereas
+    Python's OpenSSL reads the Windows ROOT store without triggering Auto-Root Update.
+    On SSLCertVerificationError for an allowlisted origin, we perform a single redirect-free
+    Schannel HEAD probe via built-in System32\\curl.exe so Windows downloads the official
+    Microsoft-trusted Root CA, then reload a fresh strict SSLContext and retry once.
+    """
+
+    def __init__(self, allowed_hosts: tuple[str, ...], *, proxy_port: int | None = None) -> None:
+        super().__init__(context=ssl.create_default_context())
+        self._allowed = tuple(h.lower() for h in allowed_hosts)
+        self._proxy_port = proxy_port
+
+    def _warm_windows_root_store(self, host: str) -> None:
+        if not pcompat.IS_WINDOWS or not _host_allowed(host, self._allowed):
+            return
+        sysroot = os.environ.get('SYSTEMROOT', r'C:\Windows')
+        curl_exe = Path(sysroot) / 'System32' / 'curl.exe'
+        if not curl_exe.is_file():
+            return
+        cmd = [str(curl_exe), '-sI', '--max-redirs', '0', '--max-time', '15']
+        if self._proxy_port is not None:
+            cmd.extend(['--proxy', f'http://127.0.0.1:{self._proxy_port}'])
+        else:
+            cmd.extend(['--noproxy', '*'])
+        cmd.append(f'https://{host}/')
+        try:
+            subprocess.run(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=20,
+                check=False,
+                **pcompat.popen_hidden_kwargs(),
+            )
+        except OSError:
+            pass
+
+    def https_open(self, req):
+        try:
+            return super().https_open(req)
+        except urllib.error.URLError as exc:
+            if pcompat.IS_WINDOWS and isinstance(exc.reason, ssl.SSLCertVerificationError):
+                parsed = urllib.parse.urlsplit(req.full_url)
+                host = (parsed.hostname or '').lower()
+                if parsed.scheme == 'https' and _host_allowed(host, self._allowed):
+                    self._warm_windows_root_store(host)
+                    self._context = ssl.create_default_context()
+                    return super().https_open(req)
+            raise
+
+
 def pinned_urlopen(artifact: PinnedArtifact, *, timeout: int = 180, proxy_port: int | None = None):
     parsed = urllib.parse.urlsplit(artifact.url)
     if parsed.scheme != 'https' or not _host_allowed(parsed.hostname or '', artifact.allowed_hosts):
@@ -185,10 +242,13 @@ def pinned_urlopen(artifact: PinnedArtifact, *, timeout: int = 180, proxy_port: 
         if type(proxy_port) is not int or not 1024 <= proxy_port <= 65535:
             raise DebianArtifactError('invalid_proxy_port', '本机回环代理端口无效')
         proxies = {'https': f'http://127.0.0.1:{proxy_port}', 'http': f'http://127.0.0.1:{proxy_port}'}
-    opener = urllib.request.build_opener(
+    handlers = [
         urllib.request.ProxyHandler(proxies),
         _PinnedHTTPSRedirectHandler(artifact.allowed_hosts),
-    )
+    ]
+    if pcompat.IS_WINDOWS:
+        handlers.append(_WindowsAutoRootHTTPSHandler(artifact.allowed_hosts, proxy_port=proxy_port))
+    opener = urllib.request.build_opener(*handlers)
     req = urllib.request.Request(artifact.url, headers={'User-Agent': 'GoldVMManager/1.6'})
     return opener.open(req, timeout=timeout)
 
