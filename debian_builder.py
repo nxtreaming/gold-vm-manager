@@ -260,7 +260,7 @@ install_packages() {{
 
 stage=gui_deps
 emit_step gui_deps
-apt-get update -y
+for _i in 1 2 3; do apt-get update -y && break || {{ rc=$?; [ "$_i" -eq 3 ] && exit "$rc"; sleep 3; }}; done
 install_packages --no-install-recommends \\
   ca-certificates curl gnupg dbus-x11 xauth x11-xserver-utils \\
   openbox tint2 lxterminal tigervnc-standalone-server tigervnc-tools \\
@@ -270,7 +270,7 @@ install_packages --no-install-recommends \\
 stage=signing_key
 emit_step claude_desktop
 mkdir -p /etc/apt/keyrings
-curl --connect-timeout 15 --max-time 90 --retry 2 -fsSL https://downloads.claude.ai/claude-desktop/key.asc -o /tmp/anthropic.asc
+curl --connect-timeout 15 --max-time 90 --retry 5 --retry-all-errors --retry-delay 2 -fsSL https://downloads.claude.ai/claude-desktop/key.asc -o /tmp/anthropic.asc
 # Enforce exact single primary key fingerprint matching pinned Anthropic signing key
 PRIMARY_FPRS="$(gpg --show-keys --with-colons /tmp/anthropic.asc | awk -F: '/^pub:/ {{want=1; next}} want && /^fpr:/ {{print $10; want=0}}')"
 if [ "$PRIMARY_FPRS" != "{artifacts.ANTHROPIC_APT_GPG_FPR}" ]; then
@@ -291,13 +291,13 @@ Signed-By: /etc/apt/keyrings/anthropic-claude.gpg
 REPO
 
 stage=claude_desktop
-apt-get update -y
+for _i in 1 2 3; do apt-get update -y && break || {{ rc=$?; [ "$_i" -eq 3 ] && exit "$rc"; sleep 3; }}; done
 install_packages claude-desktop
 
 stage=claude_cli
 emit_step claude_cli
 id -u golduser >/dev/null 2>&1 || useradd -m -s /bin/bash golduser
-su - golduser -c 'curl -fsSL https://claude.ai/install.sh | bash'
+for _i in 1 2 3; do su - golduser -c 'curl --connect-timeout 15 --max-time 180 --retry 5 --retry-all-errors --retry-delay 3 -fsSL https://claude.ai/install.sh | bash' && break || {{ rc=$?; [ "$_i" -eq 3 ] && exit "$rc"; sleep 5; }}; done
 su - golduser -c 'export PATH="$HOME/.local/bin:$PATH"; command -v claude >/dev/null'
 command -v vncpasswd >/dev/null
 
