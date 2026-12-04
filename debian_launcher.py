@@ -14,6 +14,7 @@ import errno
 import json
 import os
 from pathlib import Path
+import secrets
 import selectors
 import shlex
 import shutil
@@ -60,6 +61,7 @@ def _build_guest_boot_script(
     share_mounts: list[tuple[str, str, bool]],
     share_transport: str = 'virtiofs',
     share_port: int | None = None,
+    secrets_nonce: str = '',
 ) -> str:
     """Return a secret-free bash boot script injected via cloud-init seed ISO.
 
@@ -119,9 +121,8 @@ mount -t iso9660 -o ro LABEL=GVMSECRETS /run/gold-secrets 2>/dev/null || true"""
                 '  mkdir -p /etc/davfs2\n'
                 '  chmod 0700 /etc/davfs2\n'
                 '  DAV_PASS="$(tr -d "\\r\\n" < /run/gold-secrets/dav-secret)"\n'
-                f'  printf "http://{HOST_IP}:{share_port}/ goldshare %s\\n" "$DAV_PASS" > /etc/davfs2/secrets\n'
-                '  chmod 0600 /etc/davfs2/secrets\n'
-                '  unset DAV_PASS'
+                '  : > /etc/davfs2/secrets\n'
+                '  chmod 0600 /etc/davfs2/secrets'
             )
             for _tag, name, read_only in share_mounts:
                 safe_name = name.replace('/', '_')
@@ -130,9 +131,11 @@ mount -t iso9660 -o ro LABEL=GVMSECRETS /run/gold-secrets 2>/dev/null || true"""
                 q_dest = shlex.quote(safe_dest)
                 q_url = shlex.quote(f'http://{HOST_IP}:{share_port}/{safe_name}/')
                 mount_lines.append(
-                    f'  mkdir -p {q_dest} && mount -t davfs -o {opts},uid=golduser,gid=golduser,file_mode=0644,dir_mode=0755,use_locks=0 {q_url} {q_dest} 2>/dev/null || true'
+                    f'  printf "%s goldshare %s\\n" {q_dest} "$DAV_PASS" >> /etc/davfs2/secrets\n'
+                    f'  mkdir -p {q_dest} && (mount -t davfs -o {opts},uid=golduser,gid=golduser,file_mode=0644,dir_mode=0755,use_locks=0 {q_url} {q_dest} '
+                    f'|| ([ -w /dev/ttyS0 ] && echo "gold-share-mount-failed: {safe_name}" > /dev/ttyS0 || true))'
                 )
-            mount_lines.append('fi')
+            mount_lines.append('  unset DAV_PASS\nfi')
         mount_block = '\n'.join(mount_lines)
         vpn_source_block = """# Start per-VM Mihomo core from private GVMSECRETS ISO
 if [ -f /run/gold-secrets/mihomo ] && [ -f /run/gold-secrets/config.yaml ]; then
@@ -149,8 +152,15 @@ if [ -f /run/gold-secrets/vnc-pass ]; then
   chown -R golduser:golduser /home/golduser/.vnc /home/golduser/.config
   chmod 0600 /home/golduser/.vnc/passwd
 fi"""
-        secret_cleanup = """umount /run/gold-secrets 2>/dev/null || true
-rmdir /run/gold-secrets 2>/dev/null || true"""
+        nonce_line = (
+            f'([ -w /dev/ttyS0 ] && echo "GVM_SECRETS_CONSUMED={secrets_nonce}" > /dev/ttyS0) || true\n'
+            if secrets_nonce else ''
+        )
+        secret_cleanup = (
+            'umount /run/gold-secrets 2>/dev/null || true\n'
+            'rmdir /run/gold-secrets 2>/dev/null || true\n'
+            + nonce_line
+        )
     else:
         raise ValueError(f'Unsupported share_transport: {share_transport}')
 
@@ -372,20 +382,27 @@ def build_qemu_vm_command(
     cpus: int,
     memory_mib: int,
     relay_port: int,
-    qmp_port: int,
+    qmp_socket: Path,
     serial_log: Path,
     accel: str = 'whpx,kernel-irqchip=off',
+    start_paused: bool = True,
 ) -> list[str]:
-    """Construct the hardened QEMU command line for a Windows Debian 13 AMD64 VM."""
-    return [
+    """Construct the hardened QEMU command line for a Windows Debian 13 AMD64 VM.
+
+    Uses a private ACL-hardened AF_UNIX QMP socket (never unauthenticated loopback TCP),
+    disables HMP monitor (`-monitor none`), disables user config (`-no-user-config`),
+    and starts paused (`-S`) until QMP connects and issues `cont`.
+    """
+    cmd = [
         str(qemu_bin),
+        '-no-user-config',
         '-machine', f'q35,accel={accel}',
         '-cpu', 'max',
         '-smp', str(cpus),
         '-m', str(memory_mib),
         '-nodefaults',
-        '-nographic',
         '-display', 'none',
+        '-monitor', 'none',
         '-drive', f'if=pflash,format=raw,readonly=on,file={ovmf_code}',
         '-drive', f'if=pflash,format=raw,file={efi_vars}',
         '-drive', f'if=virtio,format={disk_format},file={disk_path}',
@@ -396,9 +413,13 @@ def build_qemu_vm_command(
         '-netdev', f'socket,id=net0,connect=127.0.0.1:{relay_port}',
         '-device', f'virtio-net-pci,netdev=net0,mac={mac}',
         '-device', 'virtio-rng-pci',
-        '-qmp', f'tcp:127.0.0.1:{qmp_port},server=on,wait=off',
+        '-chardev', f'socket,id=qmp0,path={qmp_socket},server=on,wait=off',
+        '-mon', 'chardev=qmp0,mode=control',
         '-serial', f'file:{serial_log}',
     ]
+    if start_paused:
+        cmd.append('-S')
+    return cmd
 
 
 def _offline_policy(guest_mac: str, *, host_share_port: int | None = None) -> debian_policy.DebianPacketPolicy:
@@ -488,6 +509,7 @@ def _run_vm_windows_qemu(
     policy: debian_policy.DebianPacketPolicy | None = None
     backend: subprocess.Popen | None = None
     child: subprocess.Popen | None = None
+    job_obj = pcompat.WindowsJobObject()
     relay: qemu_net_relay.QemuPacketRelay | None = None
     qmp: qemu_net_relay.QmpClient | None = None
     share_server: win_share_server.LoopbackShareServer | None = None
@@ -556,6 +578,10 @@ def _run_vm_windows_qemu(
             raise RuntimeError('Unsupported network mode: ' + network_mode)
 
         work_base = artifacts.tmp_root(state_dir)
+        # Clean up any stale run directories left behind by prior crashed runs of this VM.
+        for stale in work_base.glob(f'run-{vm_id[:8]}-*'):
+            if stale.is_dir() and not pcompat.is_reparse_or_symlink(stale):
+                shutil.rmtree(stale, ignore_errors=True)
         run_dir = Path(tempfile.mkdtemp(prefix=f'run-{vm_id[:8]}-', dir=str(work_base))).resolve(strict=True)
         pcompat.harden_private_path(run_dir, is_dir=True)
 
@@ -576,6 +602,7 @@ def _run_vm_windows_qemu(
         if share_server is not None:
             secret_files['dav-secret'] = (share_server.password + '\n').encode('utf-8')
 
+        secrets_nonce = secrets.token_hex(16)
         secrets_iso = run_dir / 'secrets.iso'
         iso9660_builder.write_iso_file(secrets_iso, 'GVMSECRETS', secret_files)
 
@@ -585,6 +612,7 @@ def _run_vm_windows_qemu(
             share_mounts=guest_mounts,
             share_transport='qemu-iso-davfs',
             share_port=share_port,
+            secrets_nonce=secrets_nonce,
         )
         build_seed_iso(
             seed_iso,
@@ -595,8 +623,8 @@ def _run_vm_windows_qemu(
         )
 
         gv_port = qemu_net_relay.reserve_loopback_port()
-        api_port = qemu_net_relay.reserve_loopback_port()
-        qmp_port = qemu_net_relay.reserve_loopback_port()
+        qmp_sock = run_dir / 'qmp.sock'
+        serial_log = vdir / 'serial.log'
 
         gv_cfg = run_dir / 'gv.yaml'
         gv_cfg.write_text(
@@ -613,15 +641,16 @@ def _run_vm_windows_qemu(
             encoding='utf-8',
         )
 
+        # Note: Do NOT expose gvproxy `--services` on loopback TCP (prevents dynamic port-forward abuse).
         backend_log = (run_dir / 'gvproxy.log').open('wb')
         backend = subprocess.Popen(
             [str(gvproxy_bin), '--config', str(gv_cfg),
              '--listen-qemu', f'tcp://127.0.0.1:{gv_port}',
-             '--services', f'tcp://127.0.0.1:{api_port}',
              '--mtu', '1500'],
             stdin=subprocess.DEVNULL, stdout=backend_log, stderr=subprocess.STDOUT,
             **pcompat.popen_hidden_kwargs(),
         )
+        job_obj.assign(backend.pid)
 
         relay = qemu_net_relay.QemuPacketRelay(
             gvproxy_port=gv_port,
@@ -629,7 +658,7 @@ def _run_vm_windows_qemu(
             expected_peer_pid_fn=lambda: child.pid if child is not None else None,
             peer_pid_lookup_fn=pcompat.lookup_loopback_peer_pid if pcompat.IS_WINDOWS else None,
         )
-        relay.connect_backend(timeout=15.0)
+        relay.connect_backend(timeout=15.0, expected_backend_pid=backend.pid)
 
         cmd = build_qemu_vm_command(
             qemu_bin=qemu_bin,
@@ -643,15 +672,18 @@ def _run_vm_windows_qemu(
             cpus=cpus,
             memory_mib=memory_mib,
             relay_port=relay.listen_port,
-            qmp_port=qmp_port,
-            serial_log=vdir / 'serial.log',
+            qmp_socket=qmp_sock,
+            serial_log=serial_log,
+            start_paused=True,
         )
-        child = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, **pcompat.popen_hidden_kwargs())
+        child = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, cwd=str(qemu_bin.parent), **pcompat.popen_hidden_kwargs())
+        job_obj.assign(child.pid)
         status.update(state='starting', vm_pid=child.pid, gvproxy_pid=backend.pid)
         _write_status(vdir, status)
 
-        qmp = qemu_net_relay.QmpClient(qmp_port, timeout=5.0)
+        qmp = qemu_net_relay.QmpClient(qmp_sock, timeout=5.0)
         qmp.connect(deadline_seconds=12.0)
+        qmp.cont()
         status['state'] = 'running'
         _write_status(vdir, status)
 
@@ -671,6 +703,23 @@ def _run_vm_windows_qemu(
         t_start = last_status_flush
         sent_acpi = False
         ejected_secrets = False
+        secrets_marker = f'GVM_SECRETS_CONSUMED={secrets_nonce}'
+
+        def _eject_and_wipe_secrets() -> None:
+            nonlocal ejected_secrets
+            if ejected_secrets:
+                return
+            ejected_secrets = True
+            try:
+                assert qmp is not None
+                qmp.eject_device('cd-secrets', force=True)
+            except Exception:
+                pass
+            if secrets_iso is not None and secrets_iso.exists():
+                try:
+                    secrets_iso.unlink()
+                except OSError:
+                    pass
 
         while child.poll() is None and not force_stop:
             now = time.monotonic()
@@ -693,22 +742,19 @@ def _run_vm_windows_qemu(
                 _write_status(vdir, status)
                 last_status_flush = now
 
+            if not ejected_secrets and serial_log.is_file():
+                try:
+                    if secrets_marker in serial_log.read_text(encoding='utf-8', errors='replace'):
+                        _eject_and_wipe_secrets()
+                except OSError:
+                    pass
+
             if not status['vnc_ready'] and vnc_banner:
                 status['vnc_ready'] = True
                 status['packet_stats'] = policy.snapshot()
                 _write_status(vdir, status)
                 last_status_flush = now
-                if not ejected_secrets:
-                    ejected_secrets = True
-                    try:
-                        qmp.eject_device('cd-secrets', force=True)
-                    except Exception:
-                        pass
-                    if secrets_iso is not None and secrets_iso.exists():
-                        try:
-                            secrets_iso.unlink()
-                        except OSError:
-                            pass
+                _eject_and_wipe_secrets()
                 if self_test and not sent_acpi:
                     graceful_requested = True
 
@@ -754,6 +800,8 @@ def _run_vm_windows_qemu(
         if child is not None and child.poll() is None:
             _stop_proc(child, timeout=10.0)
         _stop_proc(backend, timeout=5.0)
+        job_obj.terminate_all()
+        job_obj.close()
         if share_server is not None:
             try:
                 share_server.stop()

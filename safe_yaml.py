@@ -19,6 +19,12 @@ MAX_DEPTH = 18
 MAX_KEY_BYTES = 256
 
 _INT_RE = re.compile(r'^[+-]?(?:0|[1-9][0-9]*)$')
+_LEADING_ZERO_INT_RE = re.compile(r'^[+-]?0[0-9_]+$')
+_UNDERSCORE_INT_RE = re.compile(r'^[+-]?[0-9][0-9_]*_[0-9_]*$')
+_AMBIGUOUS_YAML11_BOOLS = frozenset({'yes', 'no', 'on', 'off', 'y', 'n'})
+_HEX2_RE = re.compile(r'^[0-9a-fA-F]{2}$')
+_HEX4_RE = re.compile(r'^[0-9a-fA-F]{4}$')
+_HEX8_RE = re.compile(r'^[0-9a-fA-F]{8}$')
 _FLOAT_RE = re.compile(
     r'^[+-]?(?:[0-9]+\.[0-9]*(?:[eE][+-]?[0-9]+)?|\.[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+[eE][+-]?[0-9]+)$'
 )
@@ -95,12 +101,30 @@ def _parse_double_quoted(text: str, pos: int) -> tuple[str, int]:
             if esc in escapes:
                 out.append(escapes[esc])
                 pos += 1
-            elif esc == 'x' and pos + 2 < n:
-                out.append(chr(int(text[pos + 1:pos + 3], 16)))
+            elif esc == 'x':
+                hex_str = text[pos + 1:pos + 3]
+                if not _HEX2_RE.fullmatch(hex_str):
+                    raise SafeYAMLError('Invalid \\x hex escape')
+                out.append(chr(int(hex_str, 16)))
                 pos += 3
-            elif esc == 'u' and pos + 4 < n:
-                out.append(chr(int(text[pos + 1:pos + 5], 16)))
+            elif esc == 'u':
+                hex_str = text[pos + 1:pos + 5]
+                if not _HEX4_RE.fullmatch(hex_str):
+                    raise SafeYAMLError('Invalid \\u hex escape')
+                cp = int(hex_str, 16)
+                if 0xD800 <= cp <= 0xDFFF:
+                    raise SafeYAMLError('Unicode surrogate code point rejected')
+                out.append(chr(cp))
                 pos += 5
+            elif esc == 'U':
+                hex_str = text[pos + 1:pos + 9]
+                if not _HEX8_RE.fullmatch(hex_str):
+                    raise SafeYAMLError('Invalid \\U hex escape')
+                cp = int(hex_str, 16)
+                if cp > 0x10FFFF or 0xD800 <= cp <= 0xDFFF:
+                    raise SafeYAMLError('Unicode code point out of range or surrogate')
+                out.append(chr(cp))
+                pos += 9
             else:
                 raise SafeYAMLError('Unsupported escape sequence')
         else:
@@ -149,18 +173,18 @@ def _parse_plain_scalar(raw: str, *, as_key: bool = False):
         if as_key:
             raise SafeYAMLError('Null mapping key rejected')
         return None
-    if low == 'true':
+    if low in ('true', 'false'):
         if as_key:
             raise SafeYAMLError('Boolean mapping key rejected')
-        return True
-    if low == 'false':
-        if as_key:
-            raise SafeYAMLError('Boolean mapping key rejected')
-        return False
+        return low == 'true'
+    if low in _AMBIGUOUS_YAML11_BOOLS:
+        raise SafeYAMLError('Ambiguous YAML 1.1 boolean scalar rejected; quote it or use true/false')
     if _INT_RE.fullmatch(s):
         if as_key:
             raise SafeYAMLError('Integer mapping key rejected')
         return int(s, 10)
+    if _LEADING_ZERO_INT_RE.fullmatch(s) or _UNDERSCORE_INT_RE.fullmatch(s):
+        raise SafeYAMLError('Ambiguous numeric literal rejected')
     if _OCT_HEX_RE.fullmatch(s):
         if as_key:
             raise SafeYAMLError('Numeric mapping key rejected')
@@ -284,7 +308,10 @@ class _FlowParser:
         start = self.pos
         while self.pos < self.n and self.text[self.pos] not in (',', ']', '}'):
             self.pos += 1
-        return _parse_plain_scalar(self.text[start:self.pos], as_key=False)
+        raw_val = self.text[start:self.pos]
+        if ': ' in raw_val or raw_val.rstrip().endswith(':'):
+            raise SafeYAMLError('Ambiguous mapping syntax inside flow scalar rejected')
+        return _parse_plain_scalar(raw_val, as_key=False)
 
     def _parse_key(self, depth: int) -> str:
         self._skip_ws()

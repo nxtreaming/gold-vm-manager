@@ -49,8 +49,28 @@
 
   // ---------- small helpers ----------
 
+  let cachedHostPlatform = '';
+
   function isWindowsHost() {
-    return lastData?.engine?.platform === 'windows';
+    if (cachedHostPlatform === 'windows') return true;
+    if (lastData?.engine?.platform === 'windows') {
+      cachedHostPlatform = 'windows';
+      return true;
+    }
+    return false;
+  }
+
+  async function detectHostPlatform() {
+    if (cachedHostPlatform || !currentToken()) return;
+    try {
+      const st = await req('/api/state', 'GET');
+      if (st?.capabilities?.host_platform) {
+        cachedHostPlatform = String(st.capabilities.host_platform);
+        syncTartGroup();
+      }
+    } catch (_) {
+      // Ignore; refresh() will keep retrying.
+    }
   }
 
   function hostName() {
@@ -443,7 +463,7 @@
     macText.append(el('strong', '', 'macOS 虚拟机（兼容）'));
     optMac.append(radioMac, macText, el('small', '', '完整 macOS，要下载约 20 GB，新建要很久'));
     if (isWindowsHost()) {
-      typeBox.append(optLinux);
+      if (!stateError) typeBox.append(optLinux);
     } else {
       typeBox.append(optLinux, optMac);
     }
@@ -475,9 +495,15 @@
     form.append(footer);
 
     function sync() {
-      const linux = radioLinux.checked;
-      linuxFields.hidden = !linux || !f.goldenReady;
-      errorEl.hidden = true;
+      const linux = isWindowsHost() ? true : radioLinux.checked;
+      linuxFields.hidden = !linux || !f.goldenReady || Boolean(stateError);
+      errorEl.hidden = !stateError || !isWindowsHost();
+      if (isWindowsHost() && stateError) {
+        errorEl.textContent = `读取轻量电脑状态失败：${stateError}`;
+        submitBtn.textContent = '暂时不可用';
+        submitBtn.disabled = true;
+        return;
+      }
       if (!linux) submitBtn.textContent = '继续';
       else if (f.goldenReady) submitBtn.textContent = '新建';
       else submitBtn.textContent = f.building ? '运行环境准备中…' : '先准备运行环境';
@@ -655,6 +681,7 @@
         if (!picked.cancelled && picked.path) {
           pathInput.value = picked.path;
           pathInput.dispatchEvent(new Event('input'));
+          pathInput.dispatchEvent(new Event('change'));
         }
       } catch (err) {
         errorEl.textContent = err.message;
@@ -876,6 +903,11 @@
       let n = nameF.input.value.trim();
       if (!p) {
         addError.textContent = '请先填写文件夹路径';
+        addError.hidden = false;
+        return;
+      }
+      if (isWindowsHost() && /^[A-Za-z]:[\\/]*$/.test(p)) {
+        addError.textContent = '不能共享整个磁盘根目录，请选择具体项目子文件夹';
         addError.hidden = false;
         return;
       }
@@ -1449,6 +1481,7 @@
     if (version) new MutationObserver(() => render()).observe(version, { childList: true, characterData: true, subtree: true });
 
     render(true);
+    detectHostPlatform();
     refresh();
     setInterval(refresh, POLL_MS);
   });

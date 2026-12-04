@@ -254,7 +254,10 @@ def _verify_regular_owned(path: Path, *, executable: bool = False) -> os.stat_re
     info = path.lstat()
     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
         raise DebianArtifactError('unsafe_file', '文件权限或归属不符合安全要求')
-    if not pcompat.IS_WINDOWS:
+    if pcompat.IS_WINDOWS:
+        if not pcompat.verify_windows_owner(path, is_dir=False):
+            raise DebianArtifactError('unsafe_file', '文件权限或归属不符合安全要求')
+    else:
         if info.st_uid != os.getuid():
             raise DebianArtifactError('unsafe_file', '文件权限或归属不符合安全要求')
         if executable and not (info.st_mode & stat.S_IXUSR):
@@ -412,13 +415,18 @@ def locate_gvproxy(state_dir: Path, *, full_verify: bool = False, require_execut
 
 
 def _windows_bundle_roots(source_dir: Path | None, state_dir: Path) -> list[Path]:
-    """Return candidate directories for bundled or installed Windows tools."""
+    """Return trusted directories for bundled or Program Files Windows tools.
+
+    Never scans `source_dir.parent` (which could be a user-writable directory like Downloads).
+    """
     roots: list[Path] = []
-    roots.append(debian_root(state_dir) / 'bin')
     if source_dir is not None:
         src = Path(source_dir).resolve()
         roots.append(src / 'bin')
-        roots.append(src.parent / 'bin')
+        # Packaged layout: <install_root>/app/manager.py -> <install_root>/bin ONLY when app/ sits next to GoldVMManager.exe
+        if src.name.lower() == 'app' and (src.parent / 'GoldVMManager.exe').is_file():
+            roots.append(src.parent / 'bin')
+    roots.append(debian_root(state_dir) / 'bin')
     if pcompat.IS_WINDOWS:
         pf = Path(os.environ.get('ProgramFiles', r'C:\Program Files'))
         roots.extend([pf / 'qemu', pf / 'TigerVNC'])
@@ -867,6 +875,9 @@ def import_golden_template(
         apfs_clone_file(src_disk, dst_disk)
         shutil.copyfile(src_efi, dst_efi)
         pcompat.harden_private_path(dst_efi, is_dir=False)
+        if fmt == 'qcow2':
+            # Mark golden qcow2 backing image read-only so CoW overlays can never be corrupted.
+            os.chmod(dst_disk, 0o400)
         registry.sync_directory(gen_dir)
 
         disk_stat = dst_disk.stat()
@@ -940,7 +951,7 @@ def golden_status(state_dir: Path, *, source_dir: Path | None = None) -> dict:
         whpx = pcompat.check_whpx_available()
         gvproxy = locate_gvproxy_windows(state_dir, source_dir=source_dir)
         viewer = locate_tigervnc_windows(state_dir, source_dir=source_dir)
-        helper_ready = bool(qemu is not None and qemu_img is not None and ovmf is not None)
+        helper_ready = bool(qemu is not None and qemu_img is not None and ovmf is not None and whpx and gvproxy is not None)
         return {
             'engine': 'debian-qemu',
             'platform': 'windows',

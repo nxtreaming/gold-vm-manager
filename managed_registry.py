@@ -30,6 +30,8 @@ def safe_path(path, must_exist=True):
     raw = str(path)
     if not path.is_absolute() or '..' in path.parts or raw.startswith('//') or raw.startswith('\\\\'):
         raise ValueError('路径必须是规范绝对路径')
+    if pcompat.IS_WINDOWS and pcompat.has_windows_short_name(path):
+        raise ValueError('不接受 Windows 8.3 短文件名路径')
     for parent in reversed((path,) + tuple(path.parents)):
         if pcompat.is_reparse_or_symlink(parent):
             raise ValueError('不接受符号链接路径')
@@ -57,7 +59,7 @@ def private_dir(path):
         sync_directory(created)
         sync_directory(created.parent)
     s = path.stat()
-    if not pcompat.is_owned_private_stat(s, is_dir=True):
+    if not pcompat.is_owned_private_stat(s, is_dir=True, path=path):
         raise ValueError('状态目录必须为当前用户的私有目录')
 
 
@@ -69,7 +71,7 @@ def read_private(path, default=None):
     fd = pcompat.open_nofollow(path, os.O_RDONLY)
     try:
         s = os.fstat(fd)
-        if not pcompat.is_owned_private_stat(s, is_dir=False) or s.st_size > 1048576:
+        if not pcompat.is_owned_private_stat(s, is_dir=False, path=path) or s.st_size > 1048576:
             raise ValueError('私有配置权限或大小不正确')
         with os.fdopen(fd, 'r', encoding='utf-8', closefd=False) as f:
             def pairs(items):
@@ -107,7 +109,7 @@ def write_private(path, data):
         )
         if mismatch or pcompat.is_reparse_or_symlink(path):
             raise ValueError('配置写入路径发生变化')
-        os.replace(str(tmp), str(path))
+        pcompat.safe_replace(tmp, path)
         if pcompat.IS_WINDOWS:
             pcompat.harden_private_path(path, is_dir=False)
         sync_directory(path.parent)

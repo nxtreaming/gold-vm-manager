@@ -24,13 +24,15 @@ OPENER=build_opener(ProxyHandler({}))
 
 def _matches_required_source(argv, required_source):
     expected = str(Path(required_source) / 'manager.py')
-    for arg in argv[1:]:
-        if pcompat.IS_WINDOWS:
-            if os.path.normcase(arg) == os.path.normcase(expected):
-                return True
-        elif arg == expected:
-            return True
-    return False
+    # Accept manager.py directly after python flags (-E / -s / -B).
+    idx = 1
+    while idx < len(argv) and argv[idx] in ('-E', '-s', '-B'):
+        idx += 1
+    if idx >= len(argv):
+        return False
+    if pcompat.IS_WINDOWS:
+        return os.path.normcase(argv[idx]) == os.path.normcase(expected)
+    return argv[idx] == expected
 
 
 def running_info(*, required_version=None, required_star=False, required_debian=False, required_source=None):
@@ -38,7 +40,7 @@ def running_info(*, required_version=None, required_star=False, required_debian=
     if pcompat.is_reparse_or_symlink(path) or not path.exists():return None
     try:
         s=path.stat()
-        if not pcompat.is_owned_private_stat(s, is_dir=False):return None
+        if not pcompat.is_owned_private_stat(s, is_dir=False, path=path):return None
         info=json.loads(path.read_text(encoding='utf-8'))
         if type(info) is not dict:return None
         if info.get('app')!='gold-vm-manager' or type(info.get('port')) is not int or info['port']!=PORT:return None
@@ -53,7 +55,9 @@ def running_info(*, required_version=None, required_star=False, required_debian=
         if type(data) is not dict or type(data.get('app')) is not dict:return None
         if data.get('ok') is not True or data['app'].get('name')!='Gold VM Manager':return None
         if required_version is not None and data['app'].get('version') != required_version:return None
-        if required_debian and not (isinstance(data.get('capabilities'), dict) and data['capabilities'].get('debian_vz') is True):return None
+        caps = data.get('capabilities')
+        debian_ok = isinstance(caps, dict) and (caps.get('debian_vz') is True or caps.get('debian_qemu') is True)
+        if required_debian and not debian_ok:return None
         if required_star:
             req=Request(base+'/api/project-star',headers={'Authorization':'Bearer '+info['token'],'Origin':base})
             with OPENER.open(req,timeout=3) as response:feature=json.load(response)
@@ -70,11 +74,11 @@ def main():
     if pcompat.IS_WINDOWS:
         pcompat.harden_private_path(STATE, is_dir=True)
     s=STATE.stat()
-    if not pcompat.is_owned_private_stat(s, is_dir=True):raise SystemExit('Application state must be private')
+    if not pcompat.is_owned_private_stat(s, is_dir=True, path=STATE):raise SystemExit('Application state must be private')
     info=running_info(required_version=CONTROLLER_VERSION,required_star=True,required_debian=True,required_source=HERE)
     if info is None:
         test=socket.socket()
-        test.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
+        pcompat.exclusive_socket_options(test)
         try:
             test.bind(('127.0.0.1',PORT))
         except OSError:
@@ -83,11 +87,12 @@ def main():
         logpath=STATE/'controller.log'
         if pcompat.is_reparse_or_symlink(logpath):raise SystemExit('Unsafe controller log path')
         python_exe = sys.executable if pcompat.IS_WINDOWS else '/usr/bin/python3'
+        py_flags = ['-E', '-s', '-B'] if pcompat.IS_WINDOWS else ['-B']
         with logpath.open('a',encoding='utf-8') as log:
             if pcompat.IS_WINDOWS:
                 pcompat.harden_private_path(logpath, is_dir=False)
             env=pcompat.clean_subprocess_env()
-            subprocess.Popen([python_exe,'-B',str(HERE/'manager.py'),'--port',str(PORT)],
+            subprocess.Popen([python_exe,*py_flags,str(HERE/'manager.py'),'--port',str(PORT)],
                              cwd=str(HERE),env=env,stdin=subprocess.DEVNULL,stdout=log,
                              stderr=subprocess.STDOUT,**pcompat.popen_detached_kwargs())
         deadline=time.monotonic()+12

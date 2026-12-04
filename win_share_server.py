@@ -20,8 +20,8 @@ import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
 from pathlib import Path
+import re
 import secrets
-import shutil
 import stat
 import threading
 import urllib.parse
@@ -30,7 +30,52 @@ import xml.etree.ElementTree as ET
 import platform_compat as pcompat
 
 MAX_UPLOAD_BYTES = 256 * 1024 * 1024
+MAX_PROPFIND_ENTRIES = 10000
 DAV_NS = 'DAV:'
+_SHARE_NAME_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$')
+_WINDOWS_RESERVED_NAMES = frozenset({
+    'CON', 'PRN', 'AUX', 'NUL',
+    *(f'COM{i}' for i in range(1, 10)),
+    *(f'LPT{i}' for i in range(1, 10)),
+})
+_FORBIDDEN_PART_CHARS = frozenset(':*?"<>|/\\\x00')
+
+
+def _is_safe_component(part: str) -> bool:
+    if not part or part in ('.', '..'):
+        return False
+    if part.startswith('.gvm-put-'):
+        return False
+    if part[-1] in (' ', '.'):
+        return False
+    if any(ord(c) < 32 or ord(c) == 127 or c in _FORBIDDEN_PART_CHARS for c in part):
+        return False
+    stem = part.split('.', 1)[0].upper()
+    if stem in _WINDOWS_RESERVED_NAMES:
+        return False
+    return True
+
+
+def _safe_rmtree_nofollow(target: Path, root: Path) -> None:
+    """Recursively remove a directory tree while refusing any symlink/junction at every level."""
+    if pcompat.is_reparse_or_symlink(target):
+        raise PermissionError('Refusing to remove symlink or reparse point')
+    resolved_root = root.resolve(strict=True)
+    resolved_target = target.resolve(strict=True)
+    if resolved_target == resolved_root or resolved_root not in resolved_target.parents:
+        raise PermissionError('Refusing to remove path outside share root')
+    with os.scandir(target) as it:
+        entries = list(it)
+    for entry in entries:
+        child = Path(entry.path)
+        if pcompat.is_reparse_or_symlink(child):
+            raise PermissionError('Refusing to traverse symlink or reparse point')
+        st = child.lstat()
+        if stat.S_ISDIR(st.st_mode):
+            _safe_rmtree_nofollow(child, root)
+        else:
+            child.unlink()
+    target.rmdir()
 
 
 @dataclass(frozen=True)
@@ -41,10 +86,10 @@ class ShareMountSpec:
 
 
 def _resolve_jailed(root: Path, rel_parts: list[str], *, must_exist: bool) -> Path | None:
-    """Resolve `rel_parts` strictly inside `root`, refusing symlinks and escapes."""
+    """Resolve `rel_parts` strictly inside `root`, refusing symlinks, ADS, reserved names, and escapes."""
     cur = root
     for part in rel_parts:
-        if not part or part in ('.', '..') or '/' in part or '\\' in part or '\x00' in part:
+        if not _is_safe_component(part):
             return None
         nxt = cur / part
         if pcompat.is_reparse_or_symlink(nxt):
@@ -82,7 +127,7 @@ def _xml_propfind_response(href: str, target: Path) -> ET.Element:
 
 
 class _ShareWebDAVServer(ThreadingHTTPServer):
-    allow_reuse_address = True
+    allow_reuse_address = not pcompat.IS_WINDOWS
     daemon_threads = True
 
     def __init__(self, shares: list[ShareMountSpec], username: str, password: str) -> None:
@@ -91,9 +136,15 @@ class _ShareWebDAVServer(ThreadingHTTPServer):
         self.expected_auth = 'Basic ' + base64.b64encode(expected_raw).decode('ascii')
         super().__init__(('127.0.0.1', 0), _ShareWebDAVHandler)
 
+    def server_bind(self) -> None:
+        if pcompat.IS_WINDOWS:
+            pcompat.exclusive_socket_options(self.socket)
+        super().server_bind()
+
 
 class _ShareWebDAVHandler(BaseHTTPRequestHandler):
     protocol_version = 'HTTP/1.1'
+    timeout = 30
 
     def log_message(self, fmt: str, *args) -> None:
         return
@@ -153,8 +204,8 @@ class _ShareWebDAVHandler(BaseHTTPRequestHandler):
         if spec is not None and spec.read_only:
             allow = 'OPTIONS, GET, HEAD, PROPFIND'
         else:
-            allow = 'OPTIONS, GET, HEAD, PROPFIND, PUT, DELETE, MKCOL, MOVE, LOCK, UNLOCK'
-        self._send_empty(200, {'DAV': '1, 2', 'Allow': allow})
+            allow = 'OPTIONS, GET, HEAD, PROPFIND, PUT, DELETE, MKCOL, MOVE'
+        self._send_empty(200, {'DAV': '1', 'Allow': allow})
 
     def do_PROPFIND(self) -> None:
         if not self._require_auth():
@@ -197,13 +248,18 @@ class _ShareWebDAVHandler(BaseHTTPRequestHandler):
                 entries = sorted(target.iterdir(), key=lambda p: p.name)
             except OSError:
                 entries = []
-            for child in entries:
+            for idx, child in enumerate(entries):
+                if idx >= MAX_PROPFIND_ENTRIES:
+                    break
                 if pcompat.is_reparse_or_symlink(child):
                     continue
-                child_href = base_href + urllib.parse.quote(child.name)
-                if child.is_dir():
-                    child_href += '/'
                 try:
+                    cst = child.lstat()
+                    if stat.S_ISLNK(cst.st_mode):
+                        continue
+                    child_href = base_href + urllib.parse.quote(child.name)
+                    if stat.S_ISDIR(cst.st_mode):
+                        child_href += '/'
                     multistatus.append(_xml_propfind_response(child_href, child))
                 except OSError:
                     continue
@@ -380,11 +436,17 @@ class _ShareWebDAVHandler(BaseHTTPRequestHandler):
             self._send_empty(404)
             return
         try:
-            if target.is_dir():
-                shutil.rmtree(target)
+            if pcompat.is_reparse_or_symlink(target):
+                self._send_empty(403)
+                return
+            st = target.lstat()
+            if stat.S_ISDIR(st.st_mode):
+                _safe_rmtree_nofollow(target, spec.root)
             else:
                 target.unlink()
             self._send_empty(204)
+        except PermissionError:
+            self._send_empty(403)
         except OSError:
             self._send_empty(500)
 
@@ -399,6 +461,11 @@ class _ShareWebDAVHandler(BaseHTTPRequestHandler):
         if not dest_hdr or not rel_parts:
             self._send_empty(400)
             return
+        dest_parsed = urllib.parse.urlsplit(dest_hdr)
+        if dest_parsed.scheme:
+            if dest_parsed.scheme != 'http' or dest_parsed.hostname not in ('127.0.0.1', '192.168.127.254'):
+                self._send_empty(403)
+                return
         dest_spec, dest_rel, _ = self._parse_target(dest_hdr)
         if dest_spec is None or dest_spec.name != spec.name or not dest_rel:
             self._send_empty(403)
@@ -406,11 +473,21 @@ class _ShareWebDAVHandler(BaseHTTPRequestHandler):
         src = _resolve_jailed(spec.root, rel_parts, must_exist=True)
         dst_parent = _resolve_jailed(spec.root, dest_rel[:-1], must_exist=True)
         dst = _resolve_jailed(spec.root, dest_rel, must_exist=False)
-        if src is None or dst_parent is None or dst is None:
+        if src is None or dst_parent is None or not dst_parent.is_dir() or dst is None:
             self._send_empty(404)
             return
+        if src == dst or src in dst.parents:
+            self._send_empty(409)
+            return
+        overwrite = (self.headers.get('Overwrite') or 'T').strip().upper()
+        if overwrite == 'F' and dst.exists():
+            self._send_empty(412)
+            return
+        if pcompat.is_reparse_or_symlink(src) or pcompat.is_reparse_or_symlink(dst):
+            self._send_empty(403)
+            return
         try:
-            os.replace(str(src), str(dst))
+            pcompat.safe_replace(src, dst)
             self._send_empty(204)
         except OSError:
             self._send_empty(500)
@@ -421,22 +498,7 @@ class _ShareWebDAVHandler(BaseHTTPRequestHandler):
         spec, _, _ = self._parse_target()
         if not self._require_writable(spec):
             return
-        try:
-            length = int(self.headers.get('Content-Length', '0'))
-            if 0 < length <= 65536:
-                self.rfile.read(length)
-        except ValueError:
-            pass
-        token = f'urn:uuid:{secrets.token_hex(16)}'
-        body = (
-            '<?xml version="1.0" encoding="utf-8"?>'
-            '<D:prop xmlns:D="DAV:"><D:lockdiscovery><D:activelock>'
-            '<D:locktype><D:write/></D:locktype>'
-            '<D:lockscope><D:exclusive/></D:lockscope>'
-            f'<D:locktoken><D:href>{token}</D:href></D:locktoken>'
-            '</D:activelock></D:lockdiscovery></D:prop>'
-        ).encode('utf-8')
-        self._send_bytes(200, 'application/xml; charset=utf-8', body, {'Lock-Token': f'<{token}>'})
+        self._send_empty(405)
 
     def do_UNLOCK(self) -> None:
         if not self._require_auth():
@@ -444,7 +506,7 @@ class _ShareWebDAVHandler(BaseHTTPRequestHandler):
         spec, _, _ = self._parse_target()
         if not self._require_writable(spec):
             return
-        self._send_empty(204)
+        self._send_empty(405)
 
     def do_PROPPATCH(self) -> None:
         if not self._require_auth():
@@ -465,10 +527,18 @@ class LoopbackShareServer:
 
     def __init__(self, shares: list[dict]) -> None:
         specs: list[ShareMountSpec] = []
+        seen_names: set[str] = set()
         for item in shares:
+            name = str(item['name'])
+            if not _SHARE_NAME_RE.fullmatch(name) or name.lower() in seen_names:
+                raise ValueError(f'Invalid or duplicate share name: {name!r}')
+            seen_names.add(name.lower())
+            root = Path(item['path']).resolve(strict=True)
+            if pcompat.is_reparse_or_symlink(root) or not root.is_dir():
+                raise ValueError(f'Unsafe share root: {root}')
             specs.append(ShareMountSpec(
-                name=str(item['name']),
-                root=Path(item['path']).resolve(strict=True),
+                name=name,
+                root=root,
                 read_only=bool(item.get('read_only', True)),
             ))
         self.username = 'goldshare'

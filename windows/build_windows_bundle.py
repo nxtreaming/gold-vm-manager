@@ -86,20 +86,64 @@ MACOS_ONLY_MODULES = frozenset({
 FORBIDDEN_UNCONDITIONAL_POSIX_IMPORTS = frozenset({'fcntl', 'pwd', 'grp', 'termios', 'resource'})
 
 
+def _is_not_windows_test(expr: ast.AST) -> bool:
+    """Match `not pcompat.IS_WINDOWS` or `sys.platform != 'win32'`."""
+    if isinstance(expr, ast.UnaryOp) and isinstance(expr.op, ast.Not):
+        operand = expr.operand
+        if isinstance(operand, ast.Attribute) and operand.attr == 'IS_WINDOWS':
+            return True
+    if isinstance(expr, ast.Compare) and len(expr.ops) == 1 and len(expr.comparators) == 1:
+        left, op, right = expr.left, expr.ops[0], expr.comparators[0]
+        if (isinstance(left, ast.Attribute) and left.attr == 'platform'
+                and isinstance(op, ast.NotEq)
+                and isinstance(right, ast.Constant) and right.value == 'win32'):
+            return True
+    return False
+
+
+def _is_windows_test(expr: ast.AST) -> bool:
+    """Match `pcompat.IS_WINDOWS` or `sys.platform == 'win32'`."""
+    if isinstance(expr, ast.Attribute) and expr.attr == 'IS_WINDOWS':
+        return True
+    if isinstance(expr, ast.Compare) and len(expr.ops) == 1 and len(expr.comparators) == 1:
+        left, op, right = expr.left, expr.ops[0], expr.comparators[0]
+        if (isinstance(left, ast.Attribute) and left.attr == 'platform'
+                and isinstance(op, ast.Eq)
+                and isinstance(right, ast.Constant) and right.value == 'win32'):
+            return True
+    return False
+
+
 def _is_inside_not_windows_guard(tree: ast.AST, target_node: ast.AST) -> bool:
-    """Return True if target_node lives inside an `if not pcompat.IS_WINDOWS:` or function body."""
+    """Return True ONLY if target_node is strictly guarded against executing on Windows."""
     parents: dict[ast.AST, ast.AST] = {}
     for parent in ast.walk(tree):
         for child in ast.iter_child_nodes(parent):
             parents[child] = parent
     cur = target_node
     while cur in parents:
-        cur = parents[cur]
-        if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        parent = parents[cur]
+        if isinstance(parent, ast.If):
+            if _is_not_windows_test(parent.test) and cur in parent.body:
+                return True
+            if _is_windows_test(parent.test) and cur in parent.orelse:
+                return True
+        if isinstance(parent, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            # Allow lazy macOS-only imports inside helper functions (never executed at import time).
             return True
-        if isinstance(cur, ast.If):
-            return True
+        cur = parent
     return False
+
+
+def _read_manager_version(root: Path) -> str:
+    src = (root / 'manager.py').read_text(encoding='utf-8')
+    tree = ast.parse(src, filename='manager.py')
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            for tgt in node.targets:
+                if isinstance(tgt, ast.Name) and tgt.id == 'VERSION' and isinstance(node.value, ast.Constant):
+                    return str(node.value.value)
+    return '1.7.5'
 
 
 def verify_windows_closure(root: Path = ROOT) -> dict[str, bytes]:
@@ -159,18 +203,21 @@ def build_bundle(
     if shell_exe is not None:
         shutil.copy2(shell_exe, output_dir / 'GoldVMManager.exe')
     if python_dir is not None:
-        shutil.copytree(python_dir, output_dir / 'python')
+        shutil.copytree(python_dir, output_dir / 'python', symlinks=False)
     if bin_dir is not None:
-        shutil.copytree(bin_dir, output_dir / 'bin')
+        shutil.copytree(bin_dir, output_dir / 'bin', symlinks=False)
+
+    all_hashes: dict[str, str] = {}
+    for path in sorted(output_dir.rglob('*')):
+        if path.is_file() and not path.is_symlink():
+            rel = path.relative_to(output_dir).as_posix()
+            all_hashes[rel] = hashlib.sha256(path.read_bytes()).hexdigest()
 
     manifest = {
-        'schema': 1,
+        'schema': 2,
         'platform': 'windows-x64',
-        'version': '1.7.5',
-        'files': {
-            rel: hashlib.sha256(raw).hexdigest()
-            for rel, raw in sorted(snapshot.items())
-        },
+        'version': _read_manager_version(ROOT),
+        'files': all_hashes,
     }
     (output_dir / 'bundle-manifest.json').write_text(
         json.dumps(manifest, indent=2, sort_keys=True) + '\n',

@@ -73,7 +73,7 @@ def _eth_ipv4_tcp(
 
 class VncAuthTests(unittest.TestCase):
     def test_pure_python_des_matches_openssl_and_handles_edge_lengths(self):
-        samples = ['a', 'deadbeef', '12345678', '1234567890extra', 'P@ss!_9z']
+        samples = ['a', 'deadbeef', '12345678', 'P@ss!_9z']
         ruby = Path('/usr/bin/ruby')
         for pw in samples:
             got = vnc_auth.obfuscate_vnc_password(pw)
@@ -91,17 +91,16 @@ class VncAuthTests(unittest.TestCase):
                 ).stdout
                 self.assertEqual(got, expected, f'DES mismatch for {pw!r}')
 
-    def test_rejects_empty_or_non_ascii_password(self):
-        with self.assertRaises(ValueError):
-            vnc_auth.obfuscate_vnc_password('')
-        with self.assertRaises(ValueError):
-            vnc_auth.obfuscate_vnc_password('密码')
+    def test_rejects_empty_oversized_nul_or_non_ascii_password(self):
+        for bad in ('', '密码', '123456789', 'abc\x00def'):
+            with self.assertRaises(ValueError):
+                vnc_auth.obfuscate_vnc_password(bad)
 
 
 class Iso9660BuilderTests(unittest.TestCase):
     def test_builds_valid_cidata_and_secrets_iso_and_extracts_exact_bytes(self):
         with tempfile.TemporaryDirectory() as td:
-            iso_path = Path(td) / 'secrets.iso'
+            iso_path = Path(td).resolve() / 'secrets.iso'
             payloads = {
                 'meta-data': b'instance-id: test-1\nlocal-hostname: gold-win\n',
                 'user-data': b'#cloud-config\nruncmd:\n  - [echo, ok]\n',
@@ -201,6 +200,12 @@ rules:
             'a: ' + '[' * 25 + ']' * 25 + '\n',     # flow depth limit
             'a: \x07bell\n',                        # control character
             'items:\n' + '  - 1\n' * 9000,          # node count bomb (> 8192)
+            'a: yes\n',                             # ambiguous YAML 1.1 bool
+            'a: 0755\n',                            # ambiguous leading-zero int
+            'a: 1_000\n',                           # underscored int
+            'a: [x: 1]\n',                          # ambiguous flow mapping syntax
+            'a: "\\uD800"\n',                       # Unicode surrogate rejected
+            'a: "\\xZZ"\n',                         # invalid hex escape
         ]
         for doc in bad_docs:
             with self.subTest(doc=doc[:40]):
@@ -246,9 +251,14 @@ class QemuNetRelayAndPolicyTests(unittest.TestCase):
         # Blocked: guest -> external public IP (offline=True)
         syn_ext = _eth_ipv4_tcp(mac, '5a:94:ef:e4:0c:dd', '192.168.127.2', '1.1.1.1', 41003, 443)
         self.assertFalse(pol.allow_outbound(syn_ext))
-        # Cannot configure controller port 18765 as share port
+        # Blocked: inbound SYN from host share server -> guest (must be guest-initiated!)
+        in_share_syn = _eth_ipv4_tcp('5a:94:ef:e4:0c:dd', mac, '192.168.127.254', '192.168.127.2', 45123, 41009)
+        self.assertFalse(pol.allow_inbound(in_share_syn))
+        # Cannot configure controller port 18765 or vnc_port 5901 as share port
         with self.assertRaises(ValueError):
             debian_policy.DebianPacketPolicy(mac, (), offline=True, host_share_port=18765)
+        with self.assertRaises(ValueError):
+            debian_policy.DebianPacketPolicy(mac, (), offline=True, vnc_port=5901, host_share_port=5901)
 
     def test_loopback_relay_filters_frames_and_enforces_peer_pid(self):
         mac = '52:54:00:11:22:33'
@@ -456,6 +466,28 @@ class WinShareServerTests(unittest.TestCase):
                 )
                 self.assertEqual(st, 201)
                 self.assertEqual((rw_dir / 'sub' / 'chunked.txt').read_bytes(), b'hello-chunk')
+                # Reject Windows reserved device names, ADS (:), trailing dots/spaces, and temp names
+                for bad_path in ('/rw_proj/CON', '/rw_proj/nul.txt', '/rw_proj/a.txt:evil', '/rw_proj/.gvm-put-123'):
+                    st, _ = _req('PUT', bad_path, body=b'x', headers={'Authorization': auth_hdr})
+                    self.assertIn(st, (403, 404), f'Should block unsafe path {bad_path}')
+                # LOCK returns 405 (DAV class 1 only)
+                st, _ = _req('LOCK', '/rw_proj/sub', headers={'Authorization': auth_hdr})
+                self.assertEqual(st, 405)
+                # MOVE respects Overwrite: F (412) and blocks ancestor->descendant moves (409)
+                st, _ = _req('PUT', '/rw_proj/sub/a.txt', body=b'A', headers={'Authorization': auth_hdr})
+                self.assertEqual(st, 201)
+                st, _ = _req('PUT', '/rw_proj/sub/b.txt', body=b'B', headers={'Authorization': auth_hdr})
+                self.assertEqual(st, 201)
+                st, _ = _req(
+                    'MOVE', '/rw_proj/sub/a.txt',
+                    headers={'Authorization': auth_hdr, 'Destination': '/rw_proj/sub/b.txt', 'Overwrite': 'F'},
+                )
+                self.assertEqual(st, 412)
+                st, _ = _req(
+                    'MOVE', '/rw_proj/sub',
+                    headers={'Authorization': auth_hdr, 'Destination': '/rw_proj/sub/nested'},
+                )
+                self.assertEqual(st, 409)
                 st, _ = _req('DELETE', '/rw_proj/sub/new.txt', headers={'Authorization': auth_hdr})
                 self.assertEqual(st, 204)
                 self.assertFalse((rw_dir / 'sub' / 'new.txt').exists())
@@ -477,23 +509,31 @@ class WindowsQemuCommandBuilderAndClosureTests(unittest.TestCase):
             cpus=4,
             memory_mib=4096,
             relay_port=51000,
-            qmp_port=51001,
+            qmp_socket=Path(r'C:\State\qmp.sock'),
             serial_log=Path(r'C:\State\serial.log'),
         )
         joined = ' '.join(cmd)
         self.assertIn('q35,accel=whpx,kernel-irqchip=off', joined)
+        self.assertIn('-monitor none', joined)
+        self.assertIn('-no-user-config', joined)
+        self.assertIn('-S', cmd)
         self.assertIn('id=cd-secrets', joined)
         self.assertIn('connect=127.0.0.1:51000', joined)
-        self.assertIn('tcp:127.0.0.1:51001,server=on,wait=off', joined)
+        self.assertIn('qmp.sock', joined)
+        self.assertNotIn('-nographic', cmd)
+        self.assertNotIn('-qmp', cmd)
 
         script = debian_launcher._build_guest_boot_script(
             network_mode='protected',
             share_mounts=[('gvm-s0', 'proj', True)],
             share_transport='qemu-iso-davfs',
             share_port=45678,
+            secrets_nonce='nonce123',
         )
         self.assertIn('LABEL=GVMSECRETS', script)
         self.assertIn('mount -t davfs -o ro,', script)
+        self.assertIn('/mnt/shared/proj', script)
+        self.assertIn('GVM_SECRETS_CONSUMED=nonce123', script)
         self.assertIn('umount /run/gold-secrets', script)
         self.assertNotIn('chpasswd', script)
 
@@ -504,6 +544,7 @@ class WindowsQemuCommandBuilderAndClosureTests(unittest.TestCase):
                 'booting...\n'
                 'GVM_STEP=gui_deps\n'
                 'GVM_APT=gui_deps dlstatus 50.0\n'
+                'GVM_FAILED=wrong_nonce gui_deps 1\n'
                 'GVM_BUILD_OK=wrong_nonce\n',
                 encoding='utf-8',
             )
@@ -535,7 +576,12 @@ class WindowsQemuCommandBuilderAndClosureTests(unittest.TestCase):
 
     def test_webview2_shell_sources_present(self):
         cs = (ROOT / 'windows' / 'GoldVMManager' / 'Program.cs').read_text(encoding='utf-8')
-        self.assertIn('--proxy-bypass-list=<-loopback>;127.0.0.1', cs)
+        self.assertIn('--no-proxy-server', cs)
+        self.assertNotIn('<-loopback>', cs)
+        self.assertIn('psi.Environment.Clear()', cs)
+        self.assertIn('ReadToEndAsync()', cs)
+        self.assertIn('PermissionRequested', cs)
+        self.assertIn('DownloadStarting', cs)
         self.assertIn('WebView2RuntimeNotFoundException', cs)
         self.assertIn('IsLocalControllerUrl', cs)
         self.assertIn('IsAllowedExternalUrl', cs)

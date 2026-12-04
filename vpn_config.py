@@ -10,6 +10,7 @@ import ipaddress
 import json
 import re
 import subprocess
+import sys
 import uuid
 
 MAX_INPUT_BYTES = 256 * 1024
@@ -146,12 +147,11 @@ def _safe_yaml(text):
     data = text.encode('utf-8')
     if len(data) > MAX_INPUT_BYTES:
         _fail('Clash YAML is empty or exceeds size limit')
-    import sys
     if sys.platform == 'win32':
         import safe_yaml
         try:
             value = safe_yaml.safe_load_yaml(text)
-        except safe_yaml.SafeYAMLError:
+        except (safe_yaml.SafeYAMLError, ValueError, RecursionError):
             _fail('Clash YAML could not be safely parsed')
         _bounded_tree(value)
         return value

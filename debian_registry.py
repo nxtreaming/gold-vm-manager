@@ -90,11 +90,23 @@ def try_vm_run_lock(vdir: Path):
     lock_path = vdir / 'run.lock'
     if pcompat.is_reparse_or_symlink(lock_path):
         raise DebianRegistryError('unsafe_lock', '虚拟机运行锁路径异常', 500)
+    fd = pcompat.open_nofollow(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
     try:
-        with pcompat.file_lock(lock_path, blocking=False) as fd:
-            yield fd
-    except BlockingIOError:
-        raise DebianRegistryError('vm_running_or_locked', '虚拟机正在运行或启动/关机中，已拒绝操作', 409) from None
+        if pcompat.IS_WINDOWS:
+            pcompat.harden_private_path(lock_path, is_dir=False)
+            if not pcompat.verify_windows_owner(lock_path, is_dir=False):
+                raise DebianRegistryError('unsafe_lock', '虚拟机运行锁权限异常', 500)
+        try:
+            pcompat.lock_fd_exclusive(fd, blocking=False)
+        except BlockingIOError:
+            raise DebianRegistryError('vm_running_or_locked', '虚拟机正在运行或启动/关机中，已拒绝操作', 409) from None
+        yield fd
+    finally:
+        try:
+            pcompat.unlock_fd(fd)
+        except OSError:
+            pass
+        os.close(fd)
 
 
 def is_vm_run_locked(vdir: Path) -> bool:
@@ -220,12 +232,12 @@ def create_debian_vm(
         try:
             # Clone disk & EFI BEFORE claiming one-shot VPN ticket so disk failure never burns ticket!
             dst_disk = vdir / disk_name
+            backing_gen = str(golden_meta.get('generation') or '') or None
             if disk_format == 'qcow2':
                 qemu_img = artifacts.locate_qemu_img_binary(state_dir, source_dir=source_dir)
-                if qemu_img is not None:
-                    artifacts.qcow2_create_overlay(golden_disk, dst_disk, qemu_img_bin=qemu_img)
-                else:
-                    artifacts.apfs_clone_file(golden_disk, dst_disk)
+                if qemu_img is None:
+                    raise DebianRegistryError('qemu_missing', '缺少 qemu-img，无法创建 qcow2 写时复制磁盘', 409)
+                artifacts.qcow2_create_overlay(golden_disk, dst_disk, qemu_img_bin=qemu_img)
             else:
                 artifacts.apfs_clone_file(golden_disk, dst_disk)
             shutil.copyfile(golden_efi, vdir / 'efi-vars.bin')
@@ -256,6 +268,7 @@ def create_debian_vm(
                 'engine': engine_name,
                 'os': guest_os,
                 'disk_format': disk_format,
+                'backing_generation': backing_gen if disk_format == 'qcow2' else None,
                 'cpus': cpus,
                 'memory_gib': memory_gib,
                 'disk_gib': logical_gib,
@@ -411,25 +424,34 @@ def delete_debian_vm(state_dir: Path, name: str, *, confirm_name: str, acknowled
                 os.path.normcase(str(vdir.resolve(strict=True).parent)) == os.path.normcase(str(root_resolved))
                 if pcompat.IS_WINDOWS else vdir.resolve(strict=True).parent == root_resolved
             )
-            if (not stat.S_ISDIR(info.st_mode)
-                    or (not pcompat.IS_WINDOWS and info.st_uid != os.getuid())
-                    or not parent_match):
+            owner_ok = (
+                pcompat.verify_windows_owner(vdir, is_dir=True)
+                if pcompat.IS_WINDOWS else info.st_uid == os.getuid()
+            )
+            if not stat.S_ISDIR(info.st_mode) or not owner_ok or not parent_match:
                 raise DebianRegistryError('unsafe_delete_target', '虚拟机目录身份未通过安全核对，已取消删除', 500)
             # Hold exclusive run.lock while deleting so a concurrently starting/running VM can never be wiped!
             with try_vm_run_lock(vdir):
                 if pcompat.IS_WINDOWS:
-                    # Windows cannot remove an open locked file; clear all sibling data under lock first.
+                    # Commit registry removal while holding both state_lock and run.lock so
+                    # a subsequent rmtree failure never leaves a half-deleted ghost VM in UI!
+                    del data['vms'][name]
+                    registry.write_private(registry_path(state_dir), data)
                     for child in list(vdir.iterdir()):
                         if child.name == 'run.lock':
                             continue
                         if child.is_dir() and not pcompat.is_reparse_or_symlink(child):
-                            shutil.rmtree(child)
+                            shutil.rmtree(child, ignore_errors=True)
                         else:
-                            child.unlink()
+                            try:
+                                child.unlink()
+                            except OSError:
+                                pass
                 else:
                     shutil.rmtree(vdir)
-            if pcompat.IS_WINDOWS and vdir.exists():
-                shutil.rmtree(vdir)
+            if pcompat.IS_WINDOWS:
+                shutil.rmtree(vdir, ignore_errors=True)
+                return {'ok': True, 'deleted': name}
         del data['vms'][name]
         registry.write_private(registry_path(state_dir), data)
         return {'ok': True, 'deleted': name}

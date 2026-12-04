@@ -1,16 +1,41 @@
 """Read an owned macOS or Windows process argv without ambiguous ps whitespace splitting."""
 import ctypes
-from ctypes import wintypes
-import shlex
 import struct
 import sys
 
 
 def _windows_command_line(pid):
-    """Read a Windows process command line via NtQueryInformationProcess + ReadProcessMemory."""
+    """Read an owned Windows process command line via PEB with strict argtypes/restype."""
+    from ctypes import wintypes
+    import platform_compat as pcompat
+
+    if not pcompat.is_pid_owned_by_current_user(pid):
+        return []
+
     kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
     ntdll = ctypes.WinDLL('ntdll', use_last_error=True)
     shell32 = ctypes.WinDLL('shell32', use_last_error=True)
+
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+    kernel32.LocalFree.restype = ctypes.c_void_p
+    kernel32.ReadProcessMemory.argtypes = [
+        wintypes.HANDLE, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t),
+    ]
+    kernel32.ReadProcessMemory.restype = wintypes.BOOL
+
+    ntdll.NtQueryInformationProcess.argtypes = [
+        wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p,
+        wintypes.ULONG, ctypes.POINTER(wintypes.ULONG),
+    ]
+    ntdll.NtQueryInformationProcess.restype = ctypes.c_long  # NTSTATUS
+
+    shell32.CommandLineToArgvW.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(ctypes.c_int)]
+    shell32.CommandLineToArgvW.restype = ctypes.POINTER(wintypes.LPWSTR)
 
     PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
     PROCESS_VM_READ = 0x0010
@@ -31,11 +56,7 @@ def _windows_command_line(pid):
             ('Buffer', ctypes.c_void_p),
         ]
 
-    handle = kernel32.OpenProcess(
-        wintypes.DWORD(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ),
-        False,
-        wintypes.DWORD(pid),
-    )
+    handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, False, pid)
     if not handle:
         return []
     try:
@@ -48,9 +69,7 @@ def _windows_command_line(pid):
             return []
 
         ptr_size = ctypes.sizeof(ctypes.c_void_p)
-        # ProcessParameters offset in PEB: 0x20 on 64-bit, 0x10 on 32-bit.
         params_offset = 0x20 if ptr_size == 8 else 0x10
-        # CommandLine UNICODE_STRING offset in RTL_USER_PROCESS_PARAMETERS: 0x70 on 64-bit, 0x40 on 32-bit.
         cmdline_offset = 0x70 if ptr_size == 8 else 0x40
 
         params_ptr = ctypes.c_void_p()
@@ -61,7 +80,7 @@ def _windows_command_line(pid):
             ctypes.byref(params_ptr),
             ptr_size,
             ctypes.byref(read),
-        ) or not params_ptr.value:
+        ) or read.value != ptr_size or not params_ptr.value:
             return []
 
         ustr = UNICODE_STRING()
@@ -71,9 +90,9 @@ def _windows_command_line(pid):
             ctypes.byref(ustr),
             ctypes.sizeof(ustr),
             ctypes.byref(read),
-        ):
+        ) or read.value != ctypes.sizeof(ustr):
             return []
-        if ustr.Length == 0 or ustr.Length > 65536 or not ustr.Buffer:
+        if ustr.Length == 0 or (ustr.Length % 2) != 0 or ustr.Length > 65536 or not ustr.Buffer:
             return []
 
         buf = ctypes.create_string_buffer(ustr.Length)
@@ -83,18 +102,16 @@ def _windows_command_line(pid):
             buf,
             ustr.Length,
             ctypes.byref(read),
-        ):
+        ) or read.value != ustr.Length:
             return []
-        cmdline = buf.raw[:read.value].decode('utf-16-le', errors='strict')
+        cmdline = buf.raw[:ustr.Length].decode('utf-16-le', errors='strict')
         if not cmdline.strip():
             return []
 
-        shell32.CommandLineToArgvW.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(ctypes.c_int)]
-        shell32.CommandLineToArgvW.restype = ctypes.POINTER(wintypes.LPWSTR)
         argc = ctypes.c_int(0)
         argv_ptr = shell32.CommandLineToArgvW(cmdline, ctypes.byref(argc))
         if not argv_ptr:
-            return shlex.split(cmdline, posix=False)
+            return []
         try:
             return [str(argv_ptr[i]) for i in range(argc.value)]
         finally:

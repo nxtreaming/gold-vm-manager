@@ -105,7 +105,7 @@ def private_dir(path):
     if pcompat.IS_WINDOWS:
         pcompat.harden_private_path(path, is_dir=True)
     info = path.stat()
-    if not pcompat.is_owned_private_stat(info, is_dir=True):
+    if not pcompat.is_owned_private_stat(info, is_dir=True, path=path):
         raise AppError('应用状态目录必须仅当前用户可访问', 'unsafe_state', 500)
 
 
@@ -116,7 +116,7 @@ def private_json(path, default=None):
     if not path.exists():
         return default
     info = path.stat()
-    if not pcompat.is_owned_private_stat(info, is_dir=False):
+    if not pcompat.is_owned_private_stat(info, is_dir=False, path=path):
         raise AppError('配置文件权限不安全', 'unsafe_config', 500)
     def pairs(items):
         result = {}
@@ -154,7 +154,7 @@ def atomic_json(path, value):
         )
         if not parent_same or pcompat.is_reparse_or_symlink(path):
             raise AppError('配置路径在写入时发生变化', 'unsafe_config', 500)
-        os.replace(str(pending), str(path))
+        pcompat.safe_replace(pending, path)
         if pcompat.IS_WINDOWS:
             pcompat.harden_private_path(path, is_dir=False)
     finally:
@@ -629,7 +629,7 @@ class Controller:
 
     def state(self):
         if pcompat.IS_WINDOWS:
-            du = shutil.disk_usage(str(HOME))
+            du = shutil.disk_usage(str(STATE_DIR))
             memory = pcompat.host_memory_gib()
             return {
                 'ok': True,
@@ -650,7 +650,7 @@ class Controller:
                     'offline_validate': False,
                     'preinstall': False,
                     'tart': False,
-                    'debian_vz': True,
+                    'debian_vz': False,
                     'debian_qemu': True,
                     'host_platform': 'windows',
                 },
@@ -1155,7 +1155,7 @@ class Controller:
 
 class AppServer(ThreadingHTTPServer):
     daemon_threads = True
-    allow_reuse_address = True
+    allow_reuse_address = not pcompat.IS_WINDOWS
 
     def __init__(self, address, controller, token, instance):
         self.controller = controller
@@ -1163,6 +1163,11 @@ class AppServer(ThreadingHTTPServer):
         self.instance = instance
         super().__init__(address, Handler)
         self.origin = 'http://127.0.0.1:' + str(self.server_address[1])
+
+    def server_bind(self):
+        if pcompat.IS_WINDOWS:
+            pcompat.exclusive_socket_options(self.socket)
+        super().server_bind()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -1217,6 +1222,8 @@ class Handler(BaseHTTPRequestHandler):
             elif path == '/api/project-star':
                 self._json(200, self.server.controller.github_star.status())
             elif path == '/api/preinstall/capabilities':
+                if pcompat.IS_WINDOWS:
+                    raise AppError('Windows 不支持 macOS Tart 预装流程', 'unsupported_platform', 404)
                 self._json(200, self.server.controller.preinstall_capabilities())
             elif path == '/api/preinstall/examples':
                 self._json(200, self.server.controller.preinstall_examples())
@@ -1272,20 +1279,24 @@ class Handler(BaseHTTPRequestHandler):
                 value = self.server.controller.validate_vpn(payload)
             elif path in ('/api/project-star/start', '/api/project-star/poll', '/api/project-star/cancel'):
                 value = self.server.controller.project_star(path.rsplit('/', 1)[1], payload)
-            elif path == '/api/preinstall/create':
-                value = self.server.controller.create_preinstall(payload)
-            elif path == '/api/preinstall/resume':
-                value = self.server.controller.resume_preinstall(payload)
-            elif path == '/api/preinstall/archive':
-                value = self.server.controller.archive_preinstall(payload)
-            elif path == '/api/build':
-                value = self.server.controller.create_build(payload)
-            elif path == '/api/pick-ipsw':
-                value = self.server.controller.pick_ipsw(payload)
-            elif path == '/api/pick-directory':
-                value = self.server.controller.pick_directory(payload)
-            elif path == '/api/reveal-directory':
-                value = self.server.controller.reveal(payload)
+            elif path in ('/api/preinstall/create', '/api/preinstall/resume', '/api/preinstall/archive',
+                          '/api/build', '/api/pick-ipsw', '/api/pick-directory', '/api/reveal-directory'):
+                if pcompat.IS_WINDOWS:
+                    raise AppError('Windows 不支持 macOS Tart 虚拟机操作', 'unsupported_platform', 404)
+                if path == '/api/preinstall/create':
+                    value = self.server.controller.create_preinstall(payload)
+                elif path == '/api/preinstall/resume':
+                    value = self.server.controller.resume_preinstall(payload)
+                elif path == '/api/preinstall/archive':
+                    value = self.server.controller.archive_preinstall(payload)
+                elif path == '/api/build':
+                    value = self.server.controller.create_build(payload)
+                elif path == '/api/pick-ipsw':
+                    value = self.server.controller.pick_ipsw(payload)
+                elif path == '/api/pick-directory':
+                    value = self.server.controller.pick_directory(payload)
+                else:
+                    value = self.server.controller.reveal(payload)
             elif path == '/api/debian/golden/prepare':
                 value = self.server.controller.debian_prepare_golden(payload)
             elif path == '/api/debian/golden/build':
@@ -1310,6 +1321,8 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     value = self.server.controller.debian_delete(dvm, payload)
             else:
+                if pcompat.IS_WINDOWS:
+                    raise AppError('Windows 不支持 macOS Tart 虚拟机操作', 'unsupported_platform', 404)
                 match = re.fullmatch(r'/api/vms/([^/]+)/(action|shares|delete|expand-disk)', unquote(path, errors='strict'))
                 if not match:
                     raise AppError('未找到操作', 'not_found', 404)
@@ -1351,7 +1364,7 @@ def main():
     lock_fd = pcompat.open_nofollow(lockpath, os.O_RDWR | os.O_CREAT, 0o600)
     try:
         pcompat.lock_fd_exclusive(lock_fd, blocking=False)
-    except BlockingIOError:
+    except (BlockingIOError, OSError):
         os.close(lock_fd)
         raise SystemExit('Gold VM Manager is already running')
     token = secrets.token_urlsafe(32)

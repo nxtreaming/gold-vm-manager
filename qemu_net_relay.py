@@ -16,11 +16,14 @@ from __future__ import annotations
 from collections import deque
 import errno
 import json
+from pathlib import Path
 import selectors
 import socket
 import struct
 import time
 from typing import Callable
+
+import platform_compat as pcompat
 
 MIN_ETH_FRAME_LEN = 14
 MAX_ETH_FRAME_LEN = 16384
@@ -93,8 +96,10 @@ class _SendQueue:
             head = self._chunks[0]
             try:
                 sent = sock.send(head)
+            except (BlockingIOError, InterruptedError):
+                return
             except OSError as exc:
-                if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.ENOBUFS):
+                if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.ENOBUFS, 10035, 10055):
                     return
                 raise
             if sent == 0:
@@ -122,7 +127,7 @@ class QemuPacketRelay:
         self._peer_pid_lookup_fn = peer_pid_lookup_fn
 
         self._listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self._listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        pcompat.exclusive_socket_options(self._listener)
         self._listener.bind(('127.0.0.1', 0))
         self._listener.listen(1)
         self._listener.setblocking(False)
@@ -141,11 +146,15 @@ class QemuPacketRelay:
         self.bytes_from_gv = 0
         self.bytes_from_vm = 0
 
-    def connect_backend(self, timeout: float = 15.0) -> None:
-        """Connect to gvproxy's `--listen-qemu tcp://127.0.0.1:<gvproxy_port>`."""
+    def connect_backend(self, timeout: float = 15.0, *, expected_backend_pid: int | None = None) -> None:
+        """Connect to gvproxy's `--listen-qemu tcp://127.0.0.1:<gvproxy_port>`, verifying owner PID on Windows."""
         deadline = time.monotonic() + timeout
         last_err: OSError | None = None
         while time.monotonic() < deadline:
+            if expected_backend_pid is not None and pcompat.IS_WINDOWS:
+                if not pcompat.verify_loopback_listener_pid(expected_backend_pid, self._gvproxy_port):
+                    time.sleep(0.05)
+                    continue
             try:
                 sock = socket.create_connection(('127.0.0.1', self._gvproxy_port), timeout=1.0)
                 sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
@@ -264,10 +273,11 @@ class QemuPacketRelay:
 
 
 class QmpClient:
-    """Minimal loopback QEMU Machine Protocol (QMP) JSON client."""
+    """Minimal QEMU Machine Protocol (QMP) JSON client over private AF_UNIX or loopback TCP."""
 
-    def __init__(self, port: int, *, timeout: float = 5.0) -> None:
-        self._port = int(port)
+    def __init__(self, endpoint: int | Path, *, timeout: float = 5.0) -> None:
+        self._unix_path: Path | None = Path(endpoint) if isinstance(endpoint, (str, Path)) else None
+        self._port: int | None = int(endpoint) if self._unix_path is None else None
         self._timeout = float(timeout)
         self._sock: socket.socket | None = None
         self._buf = bytearray()
@@ -277,7 +287,13 @@ class QmpClient:
         last_err: OSError | None = None
         while time.monotonic() < deadline:
             try:
-                sock = socket.create_connection(('127.0.0.1', self._port), timeout=1.0)
+                if self._unix_path is not None:
+                    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                    sock.settimeout(1.0)
+                    sock.connect(str(self._unix_path))
+                else:
+                    assert self._port is not None
+                    sock = socket.create_connection(('127.0.0.1', self._port), timeout=1.0)
                 sock.settimeout(self._timeout)
                 self._sock = sock
                 greeting = self._read_msg()
@@ -289,7 +305,8 @@ class QmpClient:
                 last_err = exc
                 self.close()
                 time.sleep(0.1)
-        raise RuntimeError(f'Failed to connect to QMP on 127.0.0.1:{self._port}: {last_err}')
+        target = str(self._unix_path) if self._unix_path is not None else f'127.0.0.1:{self._port}'
+        raise RuntimeError(f'Failed to connect to QMP on {target}: {last_err}')
 
     def _read_msg(self) -> dict:
         assert self._sock is not None
@@ -326,6 +343,9 @@ class QmpClient:
             if 'error' in msg:
                 raise RuntimeError(f'QMP command {command!r} failed: {msg["error"]}')
         raise RuntimeError(f'QMP command {command!r} timed out waiting for response')
+
+    def cont(self) -> None:
+        self.execute('cont')
 
     def system_powerdown(self) -> None:
         self.execute('system_powerdown')

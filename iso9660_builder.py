@@ -45,16 +45,20 @@ def _pad_sector(data: bytes) -> bytes:
 
 
 def _iso9660_ident(name: str, idx: int, used: set[bytes] | None = None) -> bytes:
-    """Return a valid unique ISO-9660 Level 1/2 uppercase filename + ';1'."""
+    """Return a guaranteed-unique ISO-9660 uppercase filename + ';1'."""
     cleaned = re.sub(r'[^A-Z0-9_.]', '_', name.upper())
     parts = cleaned.split('.', 1)
     stem = (parts[0] or f'F{idx}')[:12]
     ext = (parts[1].replace('.', '_')[:6] if len(parts) > 1 else '')
     ident = (f'{stem}.{ext};1' if ext else f'{stem};1').encode('ascii')
     if used is not None:
-        if ident in used:
-            short_stem = f'{stem[:8]}_{idx:03d}'
+        attempt = idx
+        while ident in used:
+            short_stem = f'{stem[:7]}_{attempt:04d}'
             ident = (f'{short_stem}.{ext};1' if ext else f'{short_stem};1').encode('ascii')
+            attempt += 1
+            if attempt > idx + 9999:
+                raise ValueError('ISO-9660 filename collision limit exceeded')
         used.add(ident)
     return ident
 
@@ -157,6 +161,9 @@ def _volume_descriptor(
     # Standard ASCII/space-padded identifier fields (offsets 190..813)
     if vd_type == 1:
         buf[190:813] = b' ' * (813 - 190)
+    else:
+        # Joliet UCS-2BE space fill for offsets 190..812 (even length = 622 bytes).
+        buf[190:812] = b'\x00 ' * ((812 - 190) // 2)
     # Timestamps (17 bytes each)
     ts = b'2026010100000000\x00'
     buf[813:830] = ts
@@ -231,8 +238,8 @@ def build_iso_bytes(volume_id: str, files: dict[str, bytes]) -> bytes:
     file_sectors: list[bytes] = []
 
     for i, (name, data) in enumerate(ordered):
-        lba = next_lba
         size = len(data)
+        lba = next_lba if size > 0 else 0
         iso_entries.append((iso_idents[i], lba, size))
         jol_entries.append((_joliet_ident(name), lba, size))
         padded = _pad_sector(data) if size > 0 else b''
@@ -242,8 +249,8 @@ def build_iso_bytes(volume_id: str, files: dict[str, bytes]) -> bytes:
 
     iso_root_bytes = _build_directory_sectors(iso_root_lba, iso_entries)
     jol_root_bytes = _build_directory_sectors(jol_root_lba, jol_entries)
-    assert len(iso_root_bytes) == iso_dir_sectors * SECTOR_SIZE
-    assert len(jol_root_bytes) == jol_dir_sectors * SECTOR_SIZE
+    if len(iso_root_bytes) != iso_dir_sectors * SECTOR_SIZE or len(jol_root_bytes) != jol_dir_sectors * SECTOR_SIZE:
+        raise ValueError('ISO-9660 root directory sector count mismatch')
 
     total_sectors = next_lba
     iso_l_pt = _path_table(iso_root_lba, big_endian=False)
@@ -293,7 +300,9 @@ def build_iso_bytes(volume_id: str, files: dict[str, bytes]) -> bytes:
 
 def write_iso_file(output_path: Path, volume_id: str, files: dict[str, bytes]) -> Path:
     """Atomically write an ISO-9660 + Joliet image with private user-only permissions."""
+    import managed_registry as registry
     output_path = Path(output_path)
+    registry.private_dir(output_path.parent)
     image = build_iso_bytes(volume_id, files)
     fd, tmp_name = tempfile.mkstemp(prefix='.iso-', suffix='.tmp', dir=str(output_path.parent))
     tmp = Path(tmp_name)
@@ -303,7 +312,7 @@ def write_iso_file(output_path: Path, volume_id: str, files: dict[str, bytes]) -
             fout.flush()
             os.fsync(fout.fileno())
         pcompat.harden_private_path(tmp, is_dir=False)
-        os.replace(str(tmp), str(output_path))
+        pcompat.safe_replace(tmp, output_path)
         pcompat.harden_private_path(output_path, is_dir=False)
         return output_path
     finally:

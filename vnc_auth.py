@@ -128,8 +128,15 @@ def _des_encrypt_block(block8: bytes, key8: bytes) -> bytes:
 
 
 def obfuscate_vnc_password(password: str) -> bytes:
-    """Return the 8-byte TigerVNC PasswordFile payload for `password`."""
-    if not isinstance(password, str) or not password:
-        raise ValueError('VNC password must be a non-empty string')
-    raw = password.encode('ascii', errors='strict')[:8].ljust(8, b'\x00')
-    return _des_encrypt_block(raw, _VNC_FIXED_KEY)
+    """Return the 8-byte TigerVNC PasswordFile payload for `password`.
+
+    Note: VncAuth fixed-key DES is obfuscation (not strong encryption); the
+    resulting file must always be ACL-restricted to the current user and used
+    strictly over loopback VNC.
+    """
+    if not isinstance(password, str) or not password or '\x00' in password:
+        raise ValueError('VNC password must be a non-empty NUL-free ASCII string')
+    encoded = password.encode('ascii', errors='strict')
+    if len(encoded) > 8:
+        raise ValueError('VNC password must be at most 8 ASCII bytes')
+    return _des_encrypt_block(encoded.ljust(8, b'\x00'), _VNC_FIXED_KEY)

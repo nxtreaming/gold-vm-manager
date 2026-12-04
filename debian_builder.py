@@ -206,7 +206,7 @@ def _make_builder_seed(
         setup_io = (
             'exec > >(tee /dev/ttyS0) 2>&1\n'
             'stage=setup\n'
-            'trap \'rc=$?; if ((rc)); then echo "GVM_FAILED=$stage $rc"; sync; poweroff; fi\' EXIT\n'
+            f'trap \'rc=$?; if ((rc)); then echo "GVM_FAILED={build_nonce} $stage $rc"; sync; poweroff; fi\' EXIT\n'
             'emit_step() { echo "GVM_STEP=$1"; }\n'
             'emit_apt() { echo "GVM_APT=$1 $2 $3"; }\n'
             f'emit_ok() {{ sync; echo "GVM_BUILD_OK={build_nonce}"; sync; }}\n'
@@ -346,6 +346,7 @@ def _parse_serial_markers(serial_path: Path, expected_nonce: str) -> tuple[str, 
     failed_marker: str | None = None
     ok_matched = False
     ok_token = f'GVM_BUILD_OK={expected_nonce}'
+    fail_prefix = f'GVM_FAILED={expected_nonce} '
     try:
         with serial_path.open('r', encoding='utf-8', errors='replace') as fin:
             for raw in fin:
@@ -354,8 +355,8 @@ def _parse_serial_markers(serial_path: Path, expected_nonce: str) -> tuple[str, 
                     last_step = 'STEP=' + line.removeprefix('GVM_STEP=').strip()
                 elif line.startswith('GVM_APT='):
                     last_apt = line.removeprefix('GVM_APT=').strip()
-                elif line.startswith('GVM_FAILED='):
-                    failed_marker = line.removeprefix('GVM_FAILED=').strip()
+                elif line.startswith(fail_prefix):
+                    failed_marker = line.removeprefix(fail_prefix).strip()
                 elif line == ok_token:
                     ok_matched = True
     except OSError:
@@ -430,7 +431,6 @@ def _build_golden_windows_qemu(
         )
 
         gv_port = qemu_net_relay.reserve_loopback_port()
-        api_port = qemu_net_relay.reserve_loopback_port()
         gv_cfg = work / 'gv.yaml'
         gv_cfg.write_text(
             'stack:\n'
@@ -444,15 +444,16 @@ def _build_golden_windows_qemu(
             encoding='utf-8',
         )
 
+        job_obj = pcompat.WindowsJobObject()
         backend_log = (work / 'gvproxy.log').open('wb')
         backend = subprocess.Popen(
             [str(gvproxy_bin), '--config', str(gv_cfg),
              '--listen-qemu', f'tcp://127.0.0.1:{gv_port}',
-             '--services', f'tcp://127.0.0.1:{api_port}',
              '--mtu', '1500'],
             stdin=subprocess.DEVNULL, stdout=backend_log, stderr=subprocess.STDOUT,
             **pcompat.popen_hidden_kwargs(),
         )
+        job_obj.assign(backend.pid)
         relay: qemu_net_relay.QemuPacketRelay | None = None
         child: subprocess.Popen | None = None
         serial_log = work / 'serial.log'
@@ -463,17 +464,18 @@ def _build_golden_windows_qemu(
                 expected_peer_pid_fn=lambda: child.pid if child is not None else None,
                 peer_pid_lookup_fn=pcompat.lookup_loopback_peer_pid if pcompat.IS_WINDOWS else None,
             )
-            relay.connect_backend(timeout=15.0)
+            relay.connect_backend(timeout=15.0, expected_backend_pid=backend.pid)
             report('installing_desktop_claude', 45, '正在启动隔离 QEMU VM 安装桌面环境、Chromium 与官方 Claude Desktop（约 4 分钟）')
             qemu_cmd = [
                 str(qemu_bin),
+                '-no-user-config',
                 '-machine', 'q35,accel=whpx,kernel-irqchip=off',
                 '-cpu', 'max',
                 '-smp', '4',
                 '-m', '4096',
                 '-nodefaults',
-                '-nographic',
                 '-display', 'none',
+                '-monitor', 'none',
                 '-drive', f'if=pflash,format=raw,readonly=on,file={ovmf_code}',
                 '-drive', f'if=pflash,format=raw,file={efi}',
                 '-drive', f'if=virtio,format=qcow2,file={disk}',
@@ -484,7 +486,8 @@ def _build_golden_windows_qemu(
                 '-device', 'virtio-rng-pci',
                 '-serial', f'file:{serial_log}',
             ]
-            child = subprocess.Popen(qemu_cmd, stdin=subprocess.DEVNULL, **pcompat.popen_hidden_kwargs())
+            child = subprocess.Popen(qemu_cmd, stdin=subprocess.DEVNULL, cwd=str(qemu_bin.parent), **pcompat.popen_hidden_kwargs())
+            job_obj.assign(child.pid)
 
             t_end = time.monotonic() + 1500.0
             last_step = ''
@@ -524,7 +527,11 @@ def _build_golden_windows_qemu(
 
             if child.poll() is None:
                 child.terminate()
-                child.wait(timeout=15)
+                try:
+                    child.wait(timeout=15)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    child.wait(timeout=5)
                 raise artifacts.DebianArtifactError('golden_build_timeout', 'Debian 13 母镜像构建超时，未发布不完整磁盘')
 
             _cur, _apt, failed_marker, ok_matched = _parse_serial_markers(serial_log, build_nonce)
@@ -561,6 +568,8 @@ def _build_golden_windows_qemu(
                 except subprocess.TimeoutExpired:
                     backend.kill()
                     backend.wait(timeout=5)
+            job_obj.terminate_all()
+            job_obj.close()
             backend_log.close()
     finally:
         shutil.rmtree(work, ignore_errors=True)

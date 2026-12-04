@@ -227,6 +227,8 @@ def _locked_root(state_dir, *, create=False, exclusive=False):
             pcompat.harden_private_path(root, is_dir=True)
         else:
             _need(root.is_dir() and not pcompat.is_reparse_or_symlink(root), _MISSING)
+        _need(pcompat.verify_windows_owner(state, is_dir=True)
+              and pcompat.verify_windows_owner(root, is_dir=True), _UNSAFE_DIR)
         with pcompat.file_lock(root / '.store.lock', blocking=True):
             yield state, root
         return
@@ -323,20 +325,26 @@ def _read_yaml_path_windows(path):
     _need(not path.startswith('\\\\') and not path.startswith('//')
           and len(path) >= 4 and path[0].isalpha() and path[1] == ':' and path[2] in ('\\', '/'), _YAML_PATH)
     p = Path(path)
-    _need('..' not in p.parts and p.suffix.lower() in {'.yaml', '.yml'}, _YAML_PATH)
+    _need('..' not in p.parts and not pcompat.has_windows_short_name(p)
+          and p.suffix.lower() in {'.yaml', '.yml'}, _YAML_PATH)
     try:
         for parent in reversed((p,) + tuple(p.parents)):
             _need(not pcompat.is_reparse_or_symlink(parent), _UNSAFE_YAML)
         resolved = p.resolve(strict=True)
         _need(os.path.normcase(str(resolved)) == os.path.normcase(str(p)), _UNSAFE_YAML)
-        st = resolved.lstat()
-        _need(stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and 0 <= st.st_size <= MAX_INPUT_BYTES, _UNSAFE_YAML)
-        raw = resolved.read_bytes()
-        _need(len(raw) == st.st_size and len(raw) <= MAX_INPUT_BYTES, _UNSAFE_YAML)
+        fd = pcompat.open_nofollow(resolved, os.O_RDONLY)
+        try:
+            st = os.fstat(fd)
+            _need(stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and 0 <= st.st_size <= MAX_INPUT_BYTES, _UNSAFE_YAML)
+            with os.fdopen(fd, 'rb', closefd=False) as stream:
+                raw = stream.read(MAX_INPUT_BYTES + 1)
+            _need(len(raw) == st.st_size and len(raw) <= MAX_INPUT_BYTES, _UNSAFE_YAML)
+        finally:
+            os.close(fd)
         return raw.decode('utf-8')
     except VPNStoreError:
         raise
-    except (OSError, UnicodeError):
+    except (OSError, UnicodeError, ValueError):
         raise VPNStoreError(_UNSAFE_YAML) from None
 
 
@@ -372,11 +380,17 @@ def _read_record(fd, name):
     if pcompat.IS_WINDOWS:
         target = Path(fd) / name
         _need(not pcompat.is_reparse_or_symlink(target), _UNSAFE_FILE)
-        initial = target.lstat()
-        _need(stat.S_ISREG(initial.st_mode) and initial.st_nlink == 1
-              and 0 <= initial.st_size <= _MAX_RECORD_BYTES, _UNSAFE_FILE)
-        raw = target.read_bytes()
-        _need(len(raw) == initial.st_size, _UNSAFE_FILE)
+        _need(pcompat.verify_windows_owner(target, is_dir=False), _UNSAFE_FILE)
+        rfd = pcompat.open_nofollow(target, os.O_RDONLY)
+        try:
+            initial = os.fstat(rfd)
+            _need(stat.S_ISREG(initial.st_mode) and initial.st_nlink == 1
+                  and 0 <= initial.st_size <= _MAX_RECORD_BYTES, _UNSAFE_FILE)
+            with os.fdopen(rfd, 'rb', closefd=False) as stream:
+                raw = stream.read(_MAX_RECORD_BYTES + 1)
+            _need(len(raw) == initial.st_size, _UNSAFE_FILE)
+        finally:
+            os.close(rfd)
         try:
             record = json.loads(raw.decode('utf-8'), object_pairs_hook=_strict_pairs,
                                 parse_int=_parse_int, parse_float=_parse_float, parse_constant=_invalid_constant)
@@ -459,33 +473,25 @@ def _publish_record(state, fd, name, record, *, previous=None):
         root = Path(fd)
         target = root / name
         _need(not pcompat.is_reparse_or_symlink(target), _UNSAFE_FILE)
-        if previous is None:
-            try:
-                stage = os.open(str(target), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            except FileExistsError:
-                raise VPNStoreError(_COLLISION) from None
-            try:
-                with os.fdopen(stage, 'wb') as stream:
-                    stream.write(raw)
-                    stream.flush()
-                    os.fsync(stream.fileno())
-                pcompat.harden_private_path(target, is_dir=False)
-            except BaseException:
-                try:
-                    target.unlink()
-                except OSError:
-                    pass
-                raise
-            return
         tmp = root / ('.ticket-' + uuid.uuid4().hex + '.tmp')
-        stage = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        stage = pcompat.open_nofollow(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         try:
             with os.fdopen(stage, 'wb') as stream:
                 stream.write(raw)
                 stream.flush()
                 os.fsync(stream.fileno())
             pcompat.harden_private_path(tmp, is_dir=False)
-            os.replace(str(tmp), str(target))
+            if previous is None:
+                try:
+                    os.link(str(tmp), str(target))
+                except FileExistsError:
+                    raise VPNStoreError(_COLLISION) from None
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+            else:
+                pcompat.safe_replace(tmp, target)
             pcompat.harden_private_path(target, is_dir=False)
         finally:
             if tmp.exists():

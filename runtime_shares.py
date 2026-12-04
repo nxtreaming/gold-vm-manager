@@ -12,7 +12,6 @@ import os
 from pathlib import Path
 import re
 import stat
-import sys
 import unicodedata
 import uuid
 
@@ -92,8 +91,12 @@ def _clean_path(value):
         if any(ord(c) < 32 or ord(c) == 127 or c in ",*?\"<>|" for c in value) or ":" in value[2:]:
             _fail("unsafe_path_syntax", "路径包含不安全字符或控制字符")
         path = Path(value)
-        if ".." in path.parts:
-            _fail("noncanonical_path", "请使用规范的绝对目录路径")
+        if ".." in path.parts or pcompat.has_windows_short_name(path):
+            _fail("noncanonical_path", "请使用规范的完整绝对目录路径（不支持短文件名或相对片段）")
+        if any(part[-1] in (" ", ".") for part in path.parts[1:] if part):
+            _fail("noncanonical_path", "目录名不能以空格或点结尾")
+        if len(path.parts) <= 1:
+            _fail("protected_directory", "不能共享整个磁盘根目录")
         return path
     if not value.startswith("/") or value.startswith("//"):
         _fail("absolute_path_required", "必须使用绝对目录路径")
@@ -156,6 +159,7 @@ def _protected_paths():
         }
         trees = [
             win_dir, pf, pf86, pdata,
+            Path(sysdrive) / "Users" / "Public",
             home / "AppData",
             home / ".ssh",
             Path(STATE_DIR),
@@ -222,8 +226,14 @@ def _share_directory(value):
     for key in {_key(path), _key(canonical)}:
         if (key in roots or _host_private_location(key)
                 or any(_is_within(key, p) or _is_within(p, key) for p in trees)):
-            _fail("protected_directory", "不能共享系统、宿主工具、密钥、应用数据目录（~/Library 或 AppData）、"
-                                         "家目录下的隐藏配置目录、虚拟机或管理控制目录及其上级目录")
+            msg = (
+                "不能共享磁盘根目录、系统目录、Program Files、AppData、家目录下的隐藏配置目录或管理控制目录及其上级目录"
+                if pcompat.IS_WINDOWS
+                else "不能共享系统、宿主工具（/usr、/opt、/bin、/sbin、~/Applications）、密钥、~/Library、"
+                     "家目录下的隐藏配置目录、虚拟机或管理控制目录及其上级目录；"
+                     "iCloud 云盘或云存储服务内的项目子目录除外"
+            )
+            _fail("protected_directory", msg)
     return str(canonical)
 
 

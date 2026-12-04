@@ -45,8 +45,14 @@ def _open_tigervnc(viewer: Path, port: int, password: str, *, state_dir: Path | 
         block = vnc_auth.obfuscate_vnc_password(password)
         if pcompat.IS_WINDOWS:
             # Windows vncviewer does not support /dev/stdin; use a private user-ACL temp file
-            # and unlink it automatically once TigerVNC finishes reading it.
+            # inside already-hardened tmp_root, clean any stale files, and retry unlink.
             tmp_base = artifacts.tmp_root(state_dir or registry.STATE_DIR)
+            for stale in tmp_base.glob('.vncpass-*'):
+                try:
+                    if time.time() - stale.stat().st_mtime > 30:
+                        stale.unlink()
+                except OSError:
+                    pass
             fd, tmp_name = tempfile.mkstemp(prefix='.vncpass-', dir=str(tmp_base))
             tmp_path = Path(tmp_name)
             try:
@@ -67,13 +73,21 @@ def _open_tigervnc(viewer: Path, port: int, password: str, *, state_dir: Path | 
                 raise
 
             def _cleanup() -> None:
-                # Give vncviewer a brief window to open & read the 8-byte file, then erase it.
-                time.sleep(4.0)
+                # Wait briefly for vncviewer to read the 8-byte file, then retry unlink up to 15s.
+                for delay in (2.0, 2.0, 3.0, 4.0, 4.0):
+                    time.sleep(delay)
+                    try:
+                        tmp_path.unlink()
+                        break
+                    except FileNotFoundError:
+                        break
+                    except OSError:
+                        continue
+                proc.wait()
                 try:
                     tmp_path.unlink()
                 except OSError:
                     pass
-                proc.wait()
 
             threading.Thread(target=_cleanup, daemon=True).start()
             return
@@ -173,10 +187,13 @@ class DebianController:
             if any(Path(a).name.lower() in ('qemu-system-x86_64.exe', 'qemu-system-x86_64') for a in argv):
                 norm_qcow2 = os.path.normcase(expected_qcow2)
                 norm_raw = os.path.normcase(expected_raw)
-                return any(
-                    norm_qcow2 in os.path.normcase(a) or norm_raw in os.path.normcase(a)
-                    for a in argv
-                )
+                for i in range(len(argv) - 1):
+                    if argv[i] == '-drive':
+                        for part in argv[i + 1].split(','):
+                            if part.startswith('file='):
+                                target = os.path.normcase(part[5:])
+                                if target in (norm_qcow2, norm_raw):
+                                    return True
             return False
 
         return self._pid_probe(status.get('vm_pid'), _matches)
@@ -467,8 +484,9 @@ class DebianController:
                             'Windows 虚拟机监控程序平台（WHPX）未启用；请在 Windows 功能中开启后重启电脑',
                         )
                     if (artifacts.locate_qemu_binary(self.state_dir, source_dir=self.source_dir) is None
+                            or artifacts.locate_qemu_img_binary(self.state_dir, source_dir=self.source_dir) is None
                             or artifacts.locate_ovmf_firmware(self.state_dir, source_dir=self.source_dir) is None):
-                        raise artifacts.DebianArtifactError('qemu_missing', '缺少 QEMU 或 OVMF UEFI 固件组件')
+                        raise artifacts.DebianArtifactError('qemu_missing', '缺少 QEMU、qemu-img 或 OVMF UEFI 固件组件')
                     artifacts.ensure_debian_gvproxy(
                         self.state_dir,
                         allow_download=allow_dl_gvproxy,
@@ -657,10 +675,17 @@ class DebianController:
                 return {'ok': True, 'message': '已请求 Debian 正常关机；如长时间未响应请手动选择强制停止'}
 
             if act == 'force-stop':
+                if pcompat.IS_WINDOWS and vm_state == 'unknown':
+                    # If launcher crashed leaving an orphan verified QEMU process, allow force-stop recovery!
+                    v_kind, orphan_vm_pid = self._vm_child_probe(vm_id, status)
+                    if v_kind == 'match' and orphan_vm_pid is not None:
+                        pcompat.terminate_pid(orphan_vm_pid)
+                        self._emit(name, 'force-stop', '已强制终止孤儿 QEMU 虚拟机进程（用户明确确认）')
+                        return {'ok': True, 'message': '已强制终止残留的 Debian 虚拟机进程'}
                 if vm_state not in ('starting', 'running', 'stopping') or pid is None:
                     raise DebianControllerError('此 VM 未在运行中', 'wrong_state', 409)
                 if pcompat.IS_WINDOWS:
-                    registry.write_private(dreg.vm_dir(self.state_dir, vm_id) / 'forcestop.request', {'requested_at': time.time()})
+                    registry.write_private(dreg.vm_dir(self.state_dir, vm_id) / 'forcestop.request', {'requested_at': time.time(), 'launcher_pid': pid})
                 else:
                     os.kill(pid, signal.SIGTERM)
                 self._emit(name, 'force-stop', '已发送强制停止信号（用户明确确认）')

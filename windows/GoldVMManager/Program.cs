@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using System.Security.Principal;
 using System.Text;
 using Microsoft.Web.WebView2.Core;
 using Microsoft.Web.WebView2.WinForms;
@@ -8,8 +9,15 @@ namespace GoldVMManager;
 
 internal static class Program
 {
-    private const string MutexName = @"Local\GoldVMManager_SingleInstance_v1";
     private const int ControllerPort = 18765;
+
+    private static readonly string[] AllowedChildEnvVars =
+    {
+        "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "PATHEXT",
+        "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "LOCALAPPDATA", "APPDATA",
+        "TEMP", "TMP", "PROGRAMFILES", "PROGRAMFILES(X86)",
+        "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE",
+    };
 
     [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
     private static extern IntPtr FindWindow(string? lpClassName, string lpWindowName);
@@ -25,16 +33,18 @@ internal static class Program
     {
         ApplicationConfiguration.Initialize();
 
-        using var singleInstance = new Mutex(true, MutexName, out bool createdNew);
-        if (!createdNew)
-        {
-            FocusExistingWindow();
-            return;
-        }
-
         if (args.Any(a => string.Equals(a, "--browser", StringComparison.OrdinalIgnoreCase)))
         {
             LaunchInDefaultBrowser();
+            return;
+        }
+
+        string userSid = WindowsIdentity.GetCurrent().User?.Value ?? "current";
+        string mutexName = $@"Local\GoldVMManager_SingleInstance_{userSid}";
+        using var singleInstance = new Mutex(true, mutexName, out bool createdNew);
+        if (!createdNew)
+        {
+            FocusExistingWindow();
             return;
         }
 
@@ -56,9 +66,11 @@ internal static class Program
         string baseDir = AppContext.BaseDirectory;
         string appDir = Path.Combine(baseDir, "app");
         string bootstrap = Path.Combine(appDir, "bootstrap.py");
+        string bundledPython = Path.Combine(baseDir, "python", "python.exe");
+
+#if DEBUG
         if (!File.Exists(bootstrap))
         {
-            // Dev fallback when launched from source tree.
             string? probe = baseDir;
             for (int i = 0; i < 6 && probe is not null; i++)
             {
@@ -72,20 +84,24 @@ internal static class Program
                 probe = Directory.GetParent(probe)?.FullName;
             }
         }
-
-        string bundledPython = Path.Combine(baseDir, "python", "python.exe");
         string pythonExe = File.Exists(bundledPython) ? bundledPython : "python.exe";
         return (pythonExe, bootstrap, appDir);
+#else
+        // Release builds fail closed: never search upward parent directories or PATH for Python/bootstrap.
+        return (bundledPython, bootstrap, appDir);
+#endif
     }
 
-    internal static Uri? StartAndResolveControllerUrl(out string errorMessage)
+    internal static async Task<(Uri? url, string errorMessage)> StartAndResolveControllerUrlAsync()
     {
-        errorMessage = string.Empty;
         var (pythonExe, bootstrapPath, appDir) = ResolveBundledPaths();
+        if (!File.Exists(pythonExe))
+        {
+            return (null, "未找到内置 Python 运行时（python\\python.exe），请重新安装官方安装包。");
+        }
         if (!File.Exists(bootstrapPath))
         {
-            errorMessage = "未找到内置管理脚本 bootstrap.py，请检查安装包完整性。";
-            return null;
+            return (null, "未找到内置管理脚本（app\\bootstrap.py），请检查安装包完整性。");
         }
 
         var psi = new ProcessStartInfo
@@ -99,9 +115,24 @@ internal static class Program
             StandardOutputEncoding = Encoding.UTF8,
             StandardErrorEncoding = Encoding.UTF8,
         };
+        // Isolate Python from user/system PYTHON* env vars (-E -s -B) and sanitize environment.
+        psi.ArgumentList.Add("-E");
+        psi.ArgumentList.Add("-s");
         psi.ArgumentList.Add("-B");
         psi.ArgumentList.Add(bootstrapPath);
         psi.ArgumentList.Add("--emit-url");
+
+        psi.Environment.Clear();
+        foreach (string key in AllowedChildEnvVars)
+        {
+            string? val = Environment.GetEnvironmentVariable(key);
+            if (val is not null)
+            {
+                psi.Environment[key] = val;
+            }
+        }
+        string sysRoot = Environment.GetEnvironmentVariable("SYSTEMROOT") ?? @"C:\Windows";
+        psi.Environment["PATH"] = $@"{sysRoot}\System32;{sysRoot}";
         psi.Environment["PYTHONNOUSERSITE"] = "1";
         psi.Environment["PYTHONDONTWRITEBYTECODE"] = "1";
         psi.Environment["PYTHONUTF8"] = "1";
@@ -111,25 +142,33 @@ internal static class Program
             using var proc = Process.Start(psi);
             if (proc is null)
             {
-                errorMessage = "无法启动本机管理控制器进程。";
-                return null;
+                return (null, "无法启动本机管理控制器进程。");
             }
 
-            string stdout = proc.StandardOutput.ReadToEnd();
-            string stderr = proc.StandardError.ReadToEnd();
-            if (!proc.WaitForExit(20000))
+            // Read stdout and stderr concurrently with a real 20s timeout (no pipe deadlock!).
+            Task<string> stdoutTask = proc.StandardOutput.ReadToEndAsync();
+            Task<string> stderrTask = proc.StandardError.ReadToEndAsync();
+
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+            try
+            {
+                await proc.WaitForExitAsync(cts.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
             {
                 try { proc.Kill(entireProcessTree: true); } catch { }
-                errorMessage = "连接本机管理服务超时（20 秒）。";
-                return null;
+                return (null, "连接本机管理服务超时（20 秒）。");
             }
+
+            string stdout = await stdoutTask.ConfigureAwait(false);
+            string stderr = await stderrTask.ConfigureAwait(false);
 
             if (proc.ExitCode != 0)
             {
-                errorMessage = string.IsNullOrWhiteSpace(stderr)
+                string msg = string.IsNullOrWhiteSpace(stderr)
                     ? "本机管理服务未能就绪，请检查状态目录中的 controller.log。"
                     : stderr.Trim();
-                return null;
+                return (null, msg);
             }
 
             string line = stdout.Trim();
@@ -140,22 +179,20 @@ internal static class Program
                 || string.IsNullOrEmpty(uri.Fragment)
                 || !uri.Fragment.StartsWith("#token=", StringComparison.Ordinal))
             {
-                errorMessage = "本机管理服务返回了无效的连接地址，已拒绝加载。";
-                return null;
+                return (null, "本机管理服务返回了无效的连接地址，已拒绝加载。");
             }
 
-            return uri;
+            return (uri, string.Empty);
         }
         catch (Exception ex)
         {
-            errorMessage = $"无法启动本机管理服务：{ex.Message}";
-            return null;
+            return (null, $"无法启动本机管理服务：{ex.Message}");
         }
     }
 
     internal static void LaunchInDefaultBrowser()
     {
-        Uri? url = StartAndResolveControllerUrl(out string err);
+        var (url, err) = StartAndResolveControllerUrlAsync().GetAwaiter().GetResult();
         if (url is null)
         {
             MessageBox.Show(err, "Gold VM Manager", MessageBoxButtons.OK, MessageBoxIcon.Error);
@@ -174,12 +211,12 @@ internal static class Program
     internal static bool IsAllowedExternalUrl(Uri uri)
     {
         if (uri.Scheme != "https") return false;
-        if (string.Equals(uri.Host, "github.com", StringComparison.OrdinalIgnoreCase))
-        {
-            return uri.AbsolutePath.StartsWith("/login/device", StringComparison.OrdinalIgnoreCase)
-                || uri.AbsolutePath.StartsWith("/wbw20000/gold-vm-manager", StringComparison.OrdinalIgnoreCase);
-        }
-        return false;
+        if (!string.Equals(uri.Host, "github.com", StringComparison.OrdinalIgnoreCase)) return false;
+        string path = uri.AbsolutePath;
+        return string.Equals(path, "/login/device", StringComparison.OrdinalIgnoreCase)
+            || path.StartsWith("/login/device/", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(path, "/wbw20000/gold-vm-manager", StringComparison.OrdinalIgnoreCase)
+            || path.StartsWith("/wbw20000/gold-vm-manager/", StringComparison.OrdinalIgnoreCase);
     }
 
     internal static bool IsLocalControllerUrl(Uri uri)
@@ -311,12 +348,7 @@ internal sealed class MainWindow : Form
 
         try
         {
-            (Uri? url, string err) = await Task.Run(() =>
-            {
-                Uri? resolved = Program.StartAndResolveControllerUrl(out string msg);
-                return (resolved, msg);
-            });
-
+            var (url, err) = await Program.StartAndResolveControllerUrlAsync();
             if (url is null)
             {
                 ShowFailure(err, allowBrowserFallback: false);
@@ -357,8 +389,9 @@ internal sealed class MainWindow : Form
             "webview2");
         Directory.CreateDirectory(userDataFolder);
 
-        // Bypass host proxy software (e.g. Clash) strictly for loopback controller traffic.
-        var options = new CoreWebView2EnvironmentOptions("--proxy-bypass-list=<-loopback>;127.0.0.1");
+        // Disable all proxy servers in WebView2: the shell only loads 127.0.0.1:18765,
+        // so host proxy software (e.g. Clash) can never intercept or log the Bearer token.
+        var options = new CoreWebView2EnvironmentOptions("--no-proxy-server");
         CoreWebView2Environment env = await CoreWebView2Environment.CreateAsync(null, userDataFolder, options);
         await _webView.EnsureCoreWebView2Async(env);
 
@@ -368,9 +401,24 @@ internal sealed class MainWindow : Form
         core.Settings.AreDefaultContextMenusEnabled = false;
         core.Settings.AreDefaultScriptDialogsEnabled = true;
 
+        // Deny all browser hardware/storage permissions and cancel unexpected downloads.
+        core.PermissionRequested += (_, args) =>
+        {
+            args.State = CoreWebView2PermissionState.Deny;
+        };
+        core.DownloadStarting += (_, args) =>
+        {
+            args.Cancel = true;
+        };
+
         core.NavigationStarting += (_, args) =>
         {
             if (!Uri.TryCreate(args.Uri, UriKind.Absolute, out Uri? target))
+            {
+                args.Cancel = true;
+                return;
+            }
+            if (target.Scheme is "file" or "data" or "javascript")
             {
                 args.Cancel = true;
                 return;
