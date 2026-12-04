@@ -501,9 +501,15 @@ def locate_tigervnc_windows(state_dir: Path, *, source_dir: Path | None = None) 
     return None
 
 
-def _windows_gvproxy_matches_pin(path: Path) -> bool:
+def _windows_gvproxy_matches_pin(path: Path, *, require_private_owner: bool = False) -> bool:
     try:
-        info = _verify_regular_owned(path, executable=False)
+        if require_private_owner:
+            info = _verify_regular_owned(path, executable=False)
+        else:
+            registry.safe_path(path, must_exist=True)
+            info = path.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                return False
         if info.st_size != GVPROXY_WINDOWS_AMD64.size_bytes:
             return False
         return sha256_file(path) == GVPROXY_WINDOWS_AMD64.sha256
@@ -520,7 +526,7 @@ def locate_gvproxy_windows(state_dir: Path, *, source_dir: Path | None = None) -
             if cand.is_file() and not pcompat.is_reparse_or_symlink(cand):
                 candidates.append(cand.resolve())
     for cand in candidates:
-        if _windows_gvproxy_matches_pin(cand):
+        if _windows_gvproxy_matches_pin(cand, require_private_owner=False):
             return cand
     return None
 
@@ -538,7 +544,8 @@ def ensure_windows_gvproxy(
     registry.private_dir(bin_dir)
     target = bin_dir / GVPROXY_WINDOWS_AMD64.filename
 
-    if target.is_file() and not pcompat.is_reparse_or_symlink(target) and _windows_gvproxy_matches_pin(target):
+    if (target.is_file() and not pcompat.is_reparse_or_symlink(target)
+            and _windows_gvproxy_matches_pin(target, require_private_owner=True)):
         return target
 
     bundled = locate_gvproxy_windows(state_dir, source_dir=source_dir)
