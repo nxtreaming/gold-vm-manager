@@ -203,7 +203,13 @@ def build_bundle(
     if shell_exe is not None:
         shutil.copy2(shell_exe, output_dir / 'GoldVMManager.exe')
     if python_dir is not None:
-        shutil.copytree(python_dir, output_dir / 'python', symlinks=False)
+        dst_py = output_dir / 'python'
+        shutil.copytree(python_dir, dst_py, symlinks=False)
+        for pth in dst_py.glob('python*._pth'):
+            lines = [ln.strip() for ln in pth.read_text(encoding='utf-8').splitlines() if ln.strip()]
+            if '..\\app' not in lines:
+                lines.append('..\\app')
+                pth.write_text('\r\n'.join(lines) + '\r\n', encoding='utf-8')
     if bin_dir is not None:
         shutil.copytree(bin_dir, output_dir / 'bin', symlinks=False)
 
