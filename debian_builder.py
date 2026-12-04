@@ -483,7 +483,7 @@ def _build_golden_windows_qemu(
                 '-drive', f'if=pflash,format=raw,file={efi}',
                 '-drive', f'if=virtio,format=qcow2,file={disk}',
                 '-drive', f'id=cd-seed,if=none,media=cdrom,readonly=on,format=raw,file={seed_iso}',
-                '-device', 'ide-cd,drive=cd-seed',
+                '-device', 'ide-cd,bus=ide.0,drive=cd-seed',
                 '-netdev', f'socket,id=net0,connect=127.0.0.1:{relay.listen_port}',
                 '-device', f'virtio-net-pci,netdev=net0,mac={GUEST_MAC}',
                 '-device', 'virtio-rng-pci',

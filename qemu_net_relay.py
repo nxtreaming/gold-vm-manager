@@ -282,25 +282,36 @@ class QmpClient:
         self._sock: socket.socket | None = None
         self._buf = bytearray()
 
+    def attach(self, sock: socket.socket) -> dict:
+        """Attach an already-connected (e.g. peer-PID-verified) socket and complete QMP handshake."""
+        self.close()
+        sock.settimeout(self._timeout)
+        self._sock = sock
+        try:
+            greeting = self._read_msg()
+            if 'QMP' not in greeting:
+                raise RuntimeError('Unexpected QMP greeting')
+            self.execute('qmp_capabilities')
+            return greeting
+        except Exception:
+            self.close()
+            raise
+
     def connect(self, *, deadline_seconds: float = 10.0) -> dict:
         deadline = time.monotonic() + deadline_seconds
         last_err: OSError | None = None
         while time.monotonic() < deadline:
             try:
                 if self._unix_path is not None:
+                    if not hasattr(socket, 'AF_UNIX'):
+                        raise RuntimeError('AF_UNIX QMP sockets are not supported on this Python build')
                     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
                     sock.settimeout(1.0)
                     sock.connect(str(self._unix_path))
                 else:
                     assert self._port is not None
                     sock = socket.create_connection(('127.0.0.1', self._port), timeout=1.0)
-                sock.settimeout(self._timeout)
-                self._sock = sock
-                greeting = self._read_msg()
-                if 'QMP' not in greeting:
-                    raise RuntimeError('Unexpected QMP greeting')
-                self.execute('qmp_capabilities')
-                return greeting
+                return self.attach(sock)
             except OSError as exc:
                 last_err = exc
                 self.close()
@@ -364,6 +375,64 @@ class QmpClient:
                 pass
             self._sock = None
         self._buf.clear()
+
+
+class QmpReverseServer:
+    """Private reverse-connect QMP listener on 127.0.0.1 with SO_EXCLUSIVEADDRUSE + peer-PID verification.
+
+    Instead of QEMU opening an unauthenticated listening QMP port (or relying on AF_UNIX which
+    CPython on Windows does not expose), the launcher binds a single-use exclusive loopback
+    listener BEFORE starting QEMU, QEMU connects out to it (`-chardev socket,host=127.0.0.1,port=...`),
+    the launcher verifies the connecting PID matches the spawned QEMU child, closes the listener
+    immediately, and performs the QMP handshake.
+    """
+
+    def __init__(self, *, timeout: float = 5.0, peer_pid_lookup_fn=None) -> None:
+        self._timeout = float(timeout)
+        self._peer_pid_lookup_fn = peer_pid_lookup_fn
+        self._listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        pcompat.exclusive_socket_options(self._listener)
+        self._listener.bind(('127.0.0.1', 0))
+        self._listener.listen(4)
+        self._listener.settimeout(0.25)
+        self.listen_port = int(self._listener.getsockname()[1])
+
+    def accept_client(
+        self,
+        *,
+        expected_pid: int | None = None,
+        deadline_seconds: float = 15.0,
+    ) -> QmpClient:
+        if self._listener is None:
+            raise RuntimeError('QmpReverseServer listener is already closed')
+        deadline = time.monotonic() + deadline_seconds
+        while time.monotonic() < deadline:
+            try:
+                conn, addr = self._listener.accept()
+            except socket.timeout:
+                continue
+            if addr[0] != '127.0.0.1':
+                conn.close()
+                continue
+            if self._peer_pid_lookup_fn is not None and expected_pid is not None:
+                actual_pid = self._peer_pid_lookup_fn(self.listen_port, int(addr[1]))
+                if actual_pid != expected_pid:
+                    conn.close()
+                    continue
+            self.close()
+            client = QmpClient(self.listen_port, timeout=self._timeout)
+            client.attach(conn)
+            return client
+        self.close()
+        raise RuntimeError(f'Timed out waiting for QEMU QMP reverse connection on 127.0.0.1:{self.listen_port}')
+
+    def close(self) -> None:
+        if self._listener is not None:
+            try:
+                self._listener.close()
+            except OSError:
+                pass
+            self._listener = None
 
 
 def reserve_loopback_port() -> int:

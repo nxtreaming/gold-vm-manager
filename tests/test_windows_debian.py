@@ -393,6 +393,49 @@ class QemuNetRelayAndPolicyTests(unittest.TestCase):
         self.assertEqual([c['execute'] for c in commands], ['qmp_capabilities', 'eject', 'system_powerdown', 'quit'])
         self.assertEqual(commands[1]['arguments'], {'id': 'cd-secrets', 'force': True})
 
+    def test_qmp_reverse_server_enforces_peer_pid_and_handshakes(self):
+        seen_cmds: list[dict] = []
+        allowed_port = [0]
+        srv = qemu_net_relay.QmpReverseServer(
+            timeout=3.0,
+            peer_pid_lookup_fn=lambda lport, pport: 4242 if pport == allowed_port[0] else 9999,
+        )
+
+        def fake_qemu_clients():
+            bad = socket.create_connection(('127.0.0.1', srv.listen_port), timeout=3)
+            time.sleep(0.1)
+            bad.close()
+            good = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            good.bind(('127.0.0.1', 0))
+            allowed_port[0] = int(good.getsockname()[1])
+            good.connect(('127.0.0.1', srv.listen_port))
+            try:
+                good.sendall(b'{"QMP":{"version":{"qemu":{"major":11}}}}\r\n')
+                for _ in range(3):
+                    line = b''
+                    while not line.endswith(b'\n'):
+                        ch = good.recv(1)
+                        if not ch:
+                            return
+                        line += ch
+                    seen_cmds.append(json.loads(line.decode('utf-8')))
+                    good.sendall(b'{"return":{}}\r\n')
+            finally:
+                good.close()
+
+        t = threading.Thread(target=fake_qemu_clients, daemon=True)
+        t.start()
+        try:
+            qmp = srv.accept_client(expected_pid=4242, deadline_seconds=5.0)
+            qmp.cont()
+            qmp.eject_device('dev-secrets', force=True)
+            qmp.close()
+            t.join(timeout=3)
+            self.assertEqual([c['execute'] for c in seen_cmds], ['qmp_capabilities', 'cont', 'eject'])
+            self.assertIsNone(srv._listener)
+        finally:
+            srv.close()
+
 
 class WinShareServerTests(unittest.TestCase):
     def test_webdav_auth_readonly_jail_and_symlink_blocking(self):
@@ -511,7 +554,7 @@ class WindowsQemuCommandBuilderAndClosureTests(unittest.TestCase):
             cpus=4,
             memory_mib=4096,
             relay_port=51000,
-            qmp_socket=Path(r'C:\State\qmp.sock'),
+            qmp_port=51001,
             serial_log=Path(r'C:\State\serial.log'),
         )
         joined = ' '.join(cmd)
@@ -519,9 +562,11 @@ class WindowsQemuCommandBuilderAndClosureTests(unittest.TestCase):
         self.assertIn('-monitor none', joined)
         self.assertIn('-no-user-config', joined)
         self.assertIn('-S', cmd)
-        self.assertIn('id=cd-secrets', joined)
+        self.assertIn('bus=ide.0,id=dev-seed,drive=cd-seed', joined)
+        self.assertIn('bus=ide.1,id=dev-secrets,drive=cd-secrets', joined)
         self.assertIn('connect=127.0.0.1:51000', joined)
-        self.assertIn('qmp.sock', joined)
+        self.assertIn('socket,id=qmp0,host=127.0.0.1,port=51001', joined)
+        self.assertNotIn('server=on', joined)
         self.assertNotIn('-nographic', cmd)
         self.assertNotIn('-qmp', cmd)
 

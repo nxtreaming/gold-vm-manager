@@ -382,7 +382,8 @@ def build_qemu_vm_command(
     cpus: int,
     memory_mib: int,
     relay_port: int,
-    qmp_socket: Path,
+    qmp_socket: Path | None = None,
+    qmp_port: int | None = None,
     serial_log: Path,
     accel: str | None = None,
     cpu: str | None = None,
@@ -390,10 +391,18 @@ def build_qemu_vm_command(
 ) -> list[str]:
     """Construct the hardened QEMU command line for a Windows Debian 13 AMD64 VM.
 
-    Uses a private ACL-hardened AF_UNIX QMP socket (never unauthenticated loopback TCP),
-    disables HMP monitor (`-monitor none`), disables user config (`-no-user-config`),
-    and starts paused (`-S`) until QMP connects and issues `cont`.
+    Uses either a reverse-connect loopback QMP client (`qmp_port`, accepted exclusively from
+    the spawned QEMU PID via `QmpReverseServer` — never an unauthenticated QEMU server port)
+    or a private AF_UNIX QMP socket (`qmp_socket`), disables HMP monitor (`-monitor none`),
+    disables user config (`-no-user-config`), and starts paused (`-S`) until QMP connects and
+    issues `cont`.
     """
+    if qmp_port is not None:
+        qmp_chardev = f'socket,id=qmp0,host=127.0.0.1,port={int(qmp_port)}'
+    elif qmp_socket is not None:
+        qmp_chardev = f'socket,id=qmp0,path={qmp_socket},server=on,wait=off'
+    else:
+        raise ValueError('Either qmp_port or qmp_socket is required')
     eff_accel = pcompat.windows_qemu_accel() if accel is None else accel
     eff_cpu = pcompat.windows_qemu_cpu() if cpu is None else cpu
     cmd = [
@@ -410,13 +419,13 @@ def build_qemu_vm_command(
         '-drive', f'if=pflash,format=raw,file={efi_vars}',
         '-drive', f'if=virtio,format={disk_format},file={disk_path}',
         '-drive', f'id=cd-seed,if=none,media=cdrom,readonly=on,format=raw,file={seed_iso}',
-        '-device', 'ide-cd,drive=cd-seed',
+        '-device', 'ide-cd,bus=ide.0,id=dev-seed,drive=cd-seed',
         '-drive', f'id=cd-secrets,if=none,media=cdrom,readonly=on,format=raw,file={secrets_iso}',
-        '-device', 'ide-cd,drive=cd-secrets',
+        '-device', 'ide-cd,bus=ide.1,id=dev-secrets,drive=cd-secrets',
         '-netdev', f'socket,id=net0,connect=127.0.0.1:{relay_port}',
         '-device', f'virtio-net-pci,netdev=net0,mac={mac}',
         '-device', 'virtio-rng-pci',
-        '-chardev', f'socket,id=qmp0,path={qmp_socket},server=on,wait=off',
+        '-chardev', qmp_chardev,
         '-mon', 'chardev=qmp0,mode=control',
         '-serial', f'file:{serial_log}',
     ]
@@ -514,6 +523,7 @@ def _run_vm_windows_qemu(
     child: subprocess.Popen | None = None
     job_obj = pcompat.WindowsJobObject()
     relay: qemu_net_relay.QemuPacketRelay | None = None
+    qmp_srv: qemu_net_relay.QmpReverseServer | None = None
     qmp: qemu_net_relay.QmpClient | None = None
     share_server: win_share_server.LoopbackShareServer | None = None
     backend_log = None
@@ -627,7 +637,10 @@ def _run_vm_windows_qemu(
         )
 
         gv_port = qemu_net_relay.reserve_loopback_port()
-        qmp_sock = run_dir / 'qmp.sock'
+        qmp_srv = qemu_net_relay.QmpReverseServer(
+            timeout=5.0,
+            peer_pid_lookup_fn=pcompat.lookup_loopback_peer_pid if pcompat.IS_WINDOWS else None,
+        )
         serial_log = vdir / 'serial.log'
 
         gv_cfg = run_dir / 'gv.yaml'
@@ -676,7 +689,7 @@ def _run_vm_windows_qemu(
             cpus=cpus,
             memory_mib=memory_mib,
             relay_port=relay.listen_port,
-            qmp_socket=qmp_sock,
+            qmp_port=qmp_srv.listen_port,
             serial_log=serial_log,
             accel=pcompat.windows_qemu_accel(),
             cpu=pcompat.windows_qemu_cpu(),
@@ -687,8 +700,7 @@ def _run_vm_windows_qemu(
         status.update(state='starting', vm_pid=child.pid, gvproxy_pid=backend.pid)
         _write_status(vdir, status)
 
-        qmp = qemu_net_relay.QmpClient(qmp_sock, timeout=5.0)
-        qmp.connect(deadline_seconds=12.0)
+        qmp = qmp_srv.accept_client(expected_pid=child.pid, deadline_seconds=15.0)
         qmp.cont()
         status['state'] = 'running'
         _write_status(vdir, status)
@@ -718,7 +730,7 @@ def _run_vm_windows_qemu(
             ejected_secrets = True
             try:
                 assert qmp is not None
-                qmp.eject_device('cd-secrets', force=True)
+                qmp.eject_device('dev-secrets', force=True)
             except Exception:
                 pass
             if secrets_iso is not None and secrets_iso.exists():
@@ -801,6 +813,8 @@ def _run_vm_windows_qemu(
         probe_stop.set()
         if qmp is not None:
             qmp.close()
+        if qmp_srv is not None:
+            qmp_srv.close()
         if relay is not None:
             relay.close()
         if child is not None and child.poll() is None:
