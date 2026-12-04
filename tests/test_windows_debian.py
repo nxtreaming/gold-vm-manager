@@ -16,6 +16,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -28,6 +29,7 @@ import debian_builder
 import debian_launcher
 import debian_policy
 import iso9660_builder
+import platform_compat as pcompat
 import packet_policy
 import qemu_net_relay
 import safe_yaml
@@ -100,7 +102,7 @@ class VncAuthTests(unittest.TestCase):
 class Iso9660BuilderTests(unittest.TestCase):
     def test_builds_valid_cidata_and_secrets_iso_and_extracts_exact_bytes(self):
         with tempfile.TemporaryDirectory() as td:
-            iso_path = Path(td).resolve() / 'secrets.iso'
+            iso_path = Path(td).resolve() / 'private' / 'secrets.iso'
             payloads = {
                 'meta-data': b'instance-id: test-1\nlocal-hostname: gold-win\n',
                 'user-data': b'#cloud-config\nruncmd:\n  - [echo, ok]\n',
@@ -585,6 +587,103 @@ class WindowsQemuCommandBuilderAndClosureTests(unittest.TestCase):
         self.assertIn('WebView2RuntimeNotFoundException', cs)
         self.assertIn('IsLocalControllerUrl', cs)
         self.assertIn('IsAllowedExternalUrl', cs)
+        self.assertIn('GVM_WINDOWS_ACCEL', cs)
+
+    def test_windows_tcg_accel_opt_in_is_explicit_only(self):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop('GVM_WINDOWS_ACCEL', None)
+            self.assertFalse(pcompat.windows_tcg_dev_enabled())
+            self.assertEqual(pcompat.windows_qemu_accel(), 'whpx,kernel-irqchip=off')
+            self.assertEqual(pcompat.windows_qemu_cpu(), 'max')
+
+        with mock.patch.dict(os.environ, {'GVM_WINDOWS_ACCEL': 'kvm'}, clear=False):
+            self.assertFalse(pcompat.windows_tcg_dev_enabled())
+            self.assertEqual(pcompat.windows_qemu_accel(), 'whpx,kernel-irqchip=off')
+
+        with mock.patch.dict(os.environ, {'GVM_WINDOWS_ACCEL': 'tcg'}, clear=False):
+            self.assertTrue(pcompat.windows_tcg_dev_enabled())
+            self.assertEqual(pcompat.windows_qemu_accel(), 'tcg')
+            self.assertEqual(pcompat.windows_qemu_cpu(), 'qemu64')
+            cmd = debian_launcher.build_qemu_vm_command(
+                qemu_bin=Path(r'C:\QEMU\qemu-system-x86_64.exe'),
+                ovmf_code=Path(r'C:\QEMU\OVMF_CODE.fd'),
+                efi_vars=Path(r'C:\State\efi-vars.bin'),
+                disk_path=Path(r'C:\State\disk.qcow2'),
+                disk_format='qcow2',
+                seed_iso=Path(r'C:\State\seed.iso'),
+                secrets_iso=Path(r'C:\State\secrets.iso'),
+                mac='52:54:00:12:34:56',
+                cpus=2,
+                memory_mib=2048,
+                relay_port=51001,
+                qmp_socket=Path(r'C:\State\qmp.sock'),
+                serial_log=Path(r'C:\State\serial.log'),
+            )
+            joined = ' '.join(cmd)
+            self.assertIn('q35,accel=tcg', joined)
+            self.assertIn('-cpu qemu64', joined)
+
+    @unittest.skipUnless(sys.platform == 'win32', 'Live Win32 API smoke test runs on Windows')
+    def test_windows_win32_primitives_live(self):
+        import bootstrap
+        import managed_registry as registry
+        import manager
+        import process_identity
+
+        self.assertTrue(hasattr(manager, 'Controller'))
+        self.assertTrue(hasattr(bootstrap, 'main'))
+
+        sid = pcompat.current_user_sid_windows()
+        self.assertTrue(sid.startswith('S-1-'), f'Unexpected SID: {sid!r}')
+        self.assertTrue(pcompat.is_pid_alive(os.getpid()))
+        self.assertTrue(pcompat.is_pid_owned_by_current_user(os.getpid()))
+        argv = process_identity.arguments(os.getpid())
+        self.assertIsNotNone(argv)
+        self.assertGreaterEqual(len(argv), 1)
+        mem = pcompat.host_memory_gib()
+        self.assertIsInstance(mem, int)
+        self.assertGreater(mem, 0)
+
+        with tempfile.TemporaryDirectory() as td:
+            priv = Path(td).resolve() / 'priv-dir'
+            registry.private_dir(priv)
+            self.assertTrue(pcompat.verify_windows_owner(priv, is_dir=True))
+
+            cfg_path = priv / 'state.json'
+            registry.write_private(cfg_path, {'hello': 'windows', 'n': 42})
+            self.assertTrue(pcompat.verify_windows_owner(cfg_path, is_dir=False))
+            self.assertEqual(registry.read_private(cfg_path), {'hello': 'windows', 'n': 42})
+
+            # Verify binary O_BINARY open_nofollow round-trip (must not translate LF <-> CRLF).
+            bin_path = priv / 'raw.bin'
+            raw_bytes = b'line1\nline2\r\n\x00\x1a\xff'
+            fd = pcompat.open_nofollow(bin_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC)
+            try:
+                os.write(fd, raw_bytes)
+            finally:
+                os.close(fd)
+            pcompat.harden_private_path(bin_path, is_dir=False)
+            self.assertEqual(bin_path.read_bytes(), raw_bytes)
+            self.assertGreaterEqual(pcompat.allocated_disk_mib(bin_path), 0.0)
+
+            # Verify exclusive file lock + is_file_locked detection.
+            lock_path = priv / 'test.lock'
+            with pcompat.file_lock(lock_path, blocking=True):
+                self.assertTrue(pcompat.is_file_locked(lock_path))
+            self.assertFalse(pcompat.is_file_locked(lock_path))
+
+        # Verify Windows Job Object lifecycle (close without crashing).
+        job = pcompat.WindowsJobObject()
+        job.close()
+
+        # Verify Win32 clipboard API succeeds cleanly.
+        pcompat.copy_to_clipboard('gold-vm-manager-smoke-123')
+
+        # Verify clean_subprocess_env propagates GVM_WINDOWS_ACCEL only when set to 'tcg'.
+        with mock.patch.dict(os.environ, {'GVM_WINDOWS_ACCEL': 'tcg'}, clear=False):
+            self.assertEqual(pcompat.clean_subprocess_env().get('GVM_WINDOWS_ACCEL'), 'tcg')
+        with mock.patch.dict(os.environ, {'GVM_WINDOWS_ACCEL': 'other'}, clear=False):
+            self.assertNotIn('GVM_WINDOWS_ACCEL', pcompat.clean_subprocess_env())
 
 
 if __name__ == '__main__':

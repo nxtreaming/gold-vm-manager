@@ -949,9 +949,13 @@ def golden_status(state_dir: Path, *, source_dir: Path | None = None) -> dict:
         qemu_img = locate_qemu_img_binary(state_dir, source_dir=source_dir)
         ovmf = locate_ovmf_firmware(state_dir, source_dir=source_dir)
         whpx = pcompat.check_whpx_available()
+        tcg_dev = pcompat.windows_tcg_dev_enabled()
         gvproxy = locate_gvproxy_windows(state_dir, source_dir=source_dir)
         viewer = locate_tigervnc_windows(state_dir, source_dir=source_dir)
-        helper_ready = bool(qemu is not None and qemu_img is not None and ovmf is not None and whpx and gvproxy is not None)
+        helper_ready = bool(
+            qemu is not None and qemu_img is not None and ovmf is not None
+            and (whpx or tcg_dev) and gvproxy is not None
+        )
         return {
             'engine': 'debian-qemu',
             'platform': 'windows',
@@ -963,6 +967,7 @@ def golden_status(state_dir: Path, *, source_dir: Path | None = None) -> dict:
             'qemu_ready': qemu is not None and qemu_img is not None,
             'ovmf_ready': ovmf is not None,
             'whpx_available': whpx,
+            'accel_mode': 'tcg-dev' if tcg_dev else 'whpx',
             'viewer_ready': viewer is not None,
             'gvproxy_ready': gvproxy is not None,
             'mihomo_ready': mihomo_ready,

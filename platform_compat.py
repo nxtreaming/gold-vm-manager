@@ -271,7 +271,11 @@ def default_state_dir(home: Path | None = None) -> Path:
         if local_app_data:
             base = Path(local_app_data)
             if base.is_absolute():
+                if base.exists():
+                    base = base.resolve()
                 return base / 'GoldVMManager'
+        if h.exists():
+            h = h.resolve()
         return h / 'AppData' / 'Local' / 'GoldVMManager'
     return h / 'Library' / 'Application Support' / 'GoldVMManager'
 
@@ -1052,6 +1056,25 @@ def check_whpx_available() -> bool:
     return hr == 0 and bool(present.value)
 
 
+def windows_tcg_dev_enabled() -> bool:
+    """Return True ONLY when the explicit dev opt-in GVM_WINDOWS_ACCEL=tcg is set."""
+    return os.environ.get('GVM_WINDOWS_ACCEL', '').strip().lower() == 'tcg'
+
+
+def windows_qemu_accel() -> str:
+    """Return QEMU -machine accel=... value (WHPX by default; TCG only with explicit dev opt-in)."""
+    if windows_tcg_dev_enabled():
+        return 'tcg'
+    return 'whpx,kernel-irqchip=off'
+
+
+def windows_qemu_cpu() -> str:
+    """Return QEMU -cpu model (qemu64 under software TCG dev mode, max under WHPX)."""
+    if windows_tcg_dev_enabled():
+        return 'qemu64'
+    return 'max'
+
+
 def host_memory_gib() -> int | None:
     """Return total physical host RAM in whole GiB (floored)."""
     if IS_WINDOWS:
@@ -1106,6 +1129,8 @@ def clean_subprocess_env(*, extra_path_entries: list[str] | None = None) -> dict
         env['PYTHONNOUSERSITE'] = '1'
         env['PYTHONDONTWRITEBYTECODE'] = '1'
         env['PYTHONUTF8'] = '1'
+        if windows_tcg_dev_enabled():
+            env['GVM_WINDOWS_ACCEL'] = 'tcg'
         return env
 
     path_parts = ['/usr/bin', '/bin', '/usr/sbin', '/sbin', '/opt/homebrew/bin', *(extra_path_entries or [])]

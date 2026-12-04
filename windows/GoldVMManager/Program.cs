@@ -136,6 +136,11 @@ internal static class Program
         psi.Environment["PYTHONNOUSERSITE"] = "1";
         psi.Environment["PYTHONDONTWRITEBYTECODE"] = "1";
         psi.Environment["PYTHONUTF8"] = "1";
+        string? accelOverride = Environment.GetEnvironmentVariable("GVM_WINDOWS_ACCEL");
+        if (string.Equals(accelOverride?.Trim(), "tcg", StringComparison.OrdinalIgnoreCase))
+        {
+            psi.Environment["GVM_WINDOWS_ACCEL"] = "tcg";
+        }
 
         try
         {

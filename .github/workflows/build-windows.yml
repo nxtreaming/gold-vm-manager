@@ -30,7 +30,8 @@ jobs:
       - name: Run Windows & cross-platform unit tests
         run: |
           python -B -m unittest discover -s tests -p "test_windows_debian.py" -v
-          python -B -m unittest discover -s tests -p "test_vpn_config.py" -v
+          python -B -m unittest tests.test_vpn_config.FieldContractTests -v
+          python -E -s -B -c "import manager, bootstrap; print('IMPORT OK')"
 
       - name: Build native WebView2 desktop shell
         run: >

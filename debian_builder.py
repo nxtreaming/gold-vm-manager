@@ -373,8 +373,10 @@ def _build_golden_windows_qemu(
     proxy_port: int | None,
     report,
 ) -> dict:
-    report('preparing_tools', 5, '正在检查 QEMU 虚拟化引擎、OVMF 固件与 WHPX 加速')
-    if pcompat.IS_WINDOWS and not pcompat.check_whpx_available():
+    tcg_dev = pcompat.windows_tcg_dev_enabled()
+    accel_label = 'TCG 软件模拟（开发测试模式）' if tcg_dev else 'WHPX 加速'
+    report('preparing_tools', 5, f'正在检查 QEMU 虚拟化引擎、OVMF 固件与 {accel_label}')
+    if pcompat.IS_WINDOWS and not tcg_dev and not pcompat.check_whpx_available():
         raise artifacts.DebianArtifactError(
             'whpx_unavailable',
             'Windows 虚拟机监控程序平台（WHPX）未启用；请在“启用或关闭 Windows 功能”中开启后重启电脑',
@@ -465,12 +467,13 @@ def _build_golden_windows_qemu(
                 peer_pid_lookup_fn=pcompat.lookup_loopback_peer_pid if pcompat.IS_WINDOWS else None,
             )
             relay.connect_backend(timeout=15.0, expected_backend_pid=backend.pid)
-            report('installing_desktop_claude', 45, '正在启动隔离 QEMU VM 安装桌面环境、Chromium 与官方 Claude Desktop（约 4 分钟）')
+            eta_hint = '（TCG 软件模拟开发模式，耗时较长）' if tcg_dev else '（约 4 分钟）'
+            report('installing_desktop_claude', 45, f'正在启动隔离 QEMU VM 安装桌面环境、Chromium 与官方 Claude Desktop{eta_hint}')
             qemu_cmd = [
                 str(qemu_bin),
                 '-no-user-config',
-                '-machine', 'q35,accel=whpx,kernel-irqchip=off',
-                '-cpu', 'max',
+                '-machine', f'q35,accel={pcompat.windows_qemu_accel()}',
+                '-cpu', pcompat.windows_qemu_cpu(),
                 '-smp', '4',
                 '-m', '4096',
                 '-nodefaults',
@@ -489,7 +492,7 @@ def _build_golden_windows_qemu(
             child = subprocess.Popen(qemu_cmd, stdin=subprocess.DEVNULL, cwd=str(qemu_bin.parent), **pcompat.popen_hidden_kwargs())
             job_obj.assign(child.pid)
 
-            t_end = time.monotonic() + 1500.0
+            t_end = time.monotonic() + (3600.0 if tcg_dev else 1500.0)
             last_step = ''
             last_poll = time.monotonic() - 2
             received = 0

@@ -384,7 +384,8 @@ def build_qemu_vm_command(
     relay_port: int,
     qmp_socket: Path,
     serial_log: Path,
-    accel: str = 'whpx,kernel-irqchip=off',
+    accel: str | None = None,
+    cpu: str | None = None,
     start_paused: bool = True,
 ) -> list[str]:
     """Construct the hardened QEMU command line for a Windows Debian 13 AMD64 VM.
@@ -393,11 +394,13 @@ def build_qemu_vm_command(
     disables HMP monitor (`-monitor none`), disables user config (`-no-user-config`),
     and starts paused (`-S`) until QMP connects and issues `cont`.
     """
+    eff_accel = pcompat.windows_qemu_accel() if accel is None else accel
+    eff_cpu = pcompat.windows_qemu_cpu() if cpu is None else cpu
     cmd = [
         str(qemu_bin),
         '-no-user-config',
-        '-machine', f'q35,accel={accel}',
-        '-cpu', 'max',
+        '-machine', f'q35,accel={eff_accel}',
+        '-cpu', eff_cpu,
         '-smp', str(cpus),
         '-m', str(memory_mib),
         '-nodefaults',
@@ -525,7 +528,8 @@ def _run_vm_windows_qemu(
         if not isinstance(config, dict) or config.get('vm_id') != vm_id:
             raise RuntimeError('Invalid Debian VM config.json')
 
-        if pcompat.IS_WINDOWS and not pcompat.check_whpx_available():
+        tcg_dev = pcompat.windows_tcg_dev_enabled()
+        if pcompat.IS_WINDOWS and not tcg_dev and not pcompat.check_whpx_available():
             raise RuntimeError('Windows Hypervisor Platform (WHPX) is not enabled')
 
         qemu_bin = artifacts.locate_qemu_binary(state_dir, source_dir=source_dir)
@@ -674,6 +678,8 @@ def _run_vm_windows_qemu(
             relay_port=relay.listen_port,
             qmp_socket=qmp_sock,
             serial_log=serial_log,
+            accel=pcompat.windows_qemu_accel(),
+            cpu=pcompat.windows_qemu_cpu(),
             start_paused=True,
         )
         child = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, cwd=str(qemu_bin.parent), **pcompat.popen_hidden_kwargs())

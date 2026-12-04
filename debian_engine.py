@@ -478,7 +478,7 @@ class DebianController:
             staged = Path(payload['staged_mihomo_gz']) if isinstance(payload.get('staged_mihomo_gz'), str) else None
             try:
                 if pcompat.IS_WINDOWS:
-                    if not pcompat.check_whpx_available():
+                    if not pcompat.windows_tcg_dev_enabled() and not pcompat.check_whpx_available():
                         raise artifacts.DebianArtifactError(
                             'whpx_unavailable',
                             'Windows 虚拟机监控程序平台（WHPX）未启用；请在 Windows 功能中开启后重启电脑',
