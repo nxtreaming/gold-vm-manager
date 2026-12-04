@@ -355,6 +355,111 @@ class QemuNetRelayAndPolicyTests(unittest.TestCase):
                 c.close()
             gv_srv.close()
 
+    def test_loopback_relay_handles_clean_vm_close_and_reset_without_crashing(self):
+        gv_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        gv_srv.bind(('127.0.0.1', 0))
+        gv_srv.listen(1)
+        gv_port = gv_srv.getsockname()[1]
+        gv_holder: list[socket.socket] = []
+        accepted = threading.Event()
+
+        def _hold_gv():
+            conn, _ = gv_srv.accept()
+            gv_holder.append(conn)
+            accepted.set()
+
+        threading.Thread(target=_hold_gv, daemon=True).start()
+
+        relay = qemu_net_relay.QemuPacketRelay(
+            gvproxy_port=gv_port,
+            policy=None,
+            expected_peer_pid_fn=lambda: 7777,
+            peer_pid_lookup_fn=lambda _lp, _pp: 7777,
+        )
+        try:
+            relay.connect_backend(timeout=5.0)
+            accepted.wait(timeout=2.0)
+            vm_sock = socket.create_connection(('127.0.0.1', relay.listen_port), timeout=2.0)
+            try:
+                # Accept VM peer
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline and not relay.connected:
+                    relay.step(timeout=0.02)
+                self.assertTrue(relay.connected)
+                self.assertFalse(relay.vm_closed)
+
+                # Simulate QEMU TCP RST on shutdown (WinError 10054 on Windows) via SO_LINGER(1, 0)
+                linger_fmt = 'HH' if sys.platform == 'win32' else 'ii'
+                vm_sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack(linger_fmt, 1, 0))
+            finally:
+                vm_sock.close()
+
+            # Stepping must record vm_closed without raising ConnectionResetError
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and not relay.vm_closed:
+                relay.step(timeout=0.02)
+            self.assertTrue(relay.vm_closed)
+            self.assertIsNotNone(relay.vm_closed_at)
+
+            # Closing gvproxy AFTER vm_closed must also not crash, and empty selector must stay safe
+            for c in gv_holder:
+                c.close()
+            gv_holder.clear()
+            for _ in range(5):
+                relay.step(timeout=0.01)
+        finally:
+            relay.close()
+            for c in gv_holder:
+                c.close()
+            gv_srv.close()
+
+    def test_loopback_relay_fails_closed_if_gvproxy_dies_while_vm_running(self):
+        gv_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        gv_srv.bind(('127.0.0.1', 0))
+        gv_srv.listen(1)
+        gv_port = gv_srv.getsockname()[1]
+        gv_holder: list[socket.socket] = []
+        accepted = threading.Event()
+
+        def _hold_gv():
+            conn, _ = gv_srv.accept()
+            gv_holder.append(conn)
+            accepted.set()
+
+        threading.Thread(target=_hold_gv, daemon=True).start()
+
+        relay = qemu_net_relay.QemuPacketRelay(
+            gvproxy_port=gv_port,
+            policy=None,
+            expected_peer_pid_fn=lambda: 8888,
+            peer_pid_lookup_fn=lambda _lp, _pp: 8888,
+        )
+        try:
+            relay.connect_backend(timeout=5.0)
+            accepted.wait(timeout=2.0)
+            vm_sock = socket.create_connection(('127.0.0.1', relay.listen_port), timeout=2.0)
+            try:
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline and not relay.connected:
+                    relay.step(timeout=0.02)
+                self.assertTrue(relay.connected)
+
+                # gvproxy dies while VM is still alive -> MUST raise ConnectionResetError!
+                for c in gv_holder:
+                    c.close()
+                gv_holder.clear()
+                with self.assertRaises(ConnectionResetError):
+                    deadline = time.monotonic() + 2.0
+                    while time.monotonic() < deadline:
+                        relay.step(timeout=0.02)
+            finally:
+                vm_sock.close()
+        finally:
+            relay.close()
+            for c in gv_holder:
+                c.close()
+            gv_srv.close()
+
     def test_qmp_client_negotiates_powerdown_and_eject(self):
         commands: list[dict] = []
         srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)

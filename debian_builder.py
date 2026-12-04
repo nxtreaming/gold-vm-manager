@@ -16,6 +16,7 @@ import base64
 from datetime import datetime, timezone
 import errno
 import hashlib
+import http.client
 import os
 from pathlib import Path
 import secrets
@@ -28,6 +29,8 @@ import sys
 import tarfile
 import tempfile
 import time
+import traceback
+import urllib.error
 
 import debian_artifacts as artifacts
 import iso9660_builder
@@ -127,33 +130,48 @@ def ensure_debian_base_image(
     os.close(fd)
     tmp_path = Path(tmp_name)
     try:
-        with artifacts.pinned_urlopen(artifact, timeout=300, proxy_port=proxy_port) as resp, tmp_path.open('wb') as out:
-            h = hashlib.new(artifact.hash_algo)
-            total = 0
-            last_report = time.monotonic()
-            last_total = 0
-            while True:
-                chunk = resp.read(512 * 1024)
-                if not chunk:
-                    break
-                total += len(chunk)
-                if total > artifact.size_bytes + 4096:
-                    raise artifacts.DebianArtifactError('debian_size_exceeded', 'Debian 镜像下载体积超出预期')
-                h.update(chunk)
-                out.write(chunk)
-                now = time.monotonic()
-                if callable(progress_cb) and (now - last_report >= 1.5 or total == artifact.size_bytes):
-                    fraction = min(1.0, total / artifact.size_bytes)
-                    pct = 26 + int(11 * fraction)
-                    speed = (total - last_total) / max(now - last_report, 0.001) / 1048576
-                    mib = total / (1024 * 1024)
-                    arch_label = (arch or artifacts.active_guest_arch()).upper()
-                    progress_cb('downloading_debian', pct, f'正在下载官方 Debian 13 {arch_label} 镜像（{fraction:.1%}，{mib:.1f} / {artifact.size_bytes / 1048576:.1f} MiB，{speed:.2f} MiB/s）')
-                    last_report = now
-                    last_total = total
-            out.flush()
-            os.fsync(out.fileno())
-        if total != artifact.size_bytes or h.hexdigest() != artifact.sha256:
+        max_attempts = 3
+        total = 0
+        digest = ''
+        for attempt in range(1, max_attempts + 1):
+            try:
+                with artifacts.pinned_urlopen(artifact, timeout=300, proxy_port=proxy_port) as resp, tmp_path.open('wb') as out:
+                    h = hashlib.new(artifact.hash_algo)
+                    total = 0
+                    last_report = time.monotonic()
+                    last_total = 0
+                    while True:
+                        chunk = resp.read(512 * 1024)
+                        if not chunk:
+                            break
+                        total += len(chunk)
+                        if total > artifact.size_bytes + 4096:
+                            raise artifacts.DebianArtifactError('debian_size_exceeded', 'Debian 镜像下载体积超出预期')
+                        h.update(chunk)
+                        out.write(chunk)
+                        now = time.monotonic()
+                        if callable(progress_cb) and (now - last_report >= 1.5 or total == artifact.size_bytes):
+                            fraction = min(1.0, total / artifact.size_bytes)
+                            pct = 26 + int(11 * fraction)
+                            speed = (total - last_total) / max(now - last_report, 0.001) / 1048576
+                            mib = total / (1024 * 1024)
+                            arch_label = (arch or artifacts.active_guest_arch()).upper()
+                            progress_cb('downloading_debian', pct, f'正在下载官方 Debian 13 {arch_label} 镜像（{fraction:.1%}，{mib:.1f} / {artifact.size_bytes / 1048576:.1f} MiB，{speed:.2f} MiB/s）')
+                            last_report = now
+                            last_total = total
+                    out.flush()
+                    os.fsync(out.fileno())
+                    digest = h.hexdigest()
+                break
+            except artifacts.DebianArtifactError:
+                raise
+            except (ConnectionResetError, ConnectionAbortedError, TimeoutError, urllib.error.URLError, http.client.HTTPException, OSError):
+                if attempt >= max_attempts:
+                    raise
+                if callable(progress_cb):
+                    progress_cb('downloading_debian', 26, f'镜像下载连接中断，正在重试（第 {attempt + 1}/{max_attempts} 次）')
+                time.sleep(2.0 * attempt)
+        if total != artifact.size_bytes or digest != artifact.sha256:
             raise artifacts.DebianArtifactError('debian_digest_mismatch', 'Debian 13 官方镜像校验和不匹配')
         pcompat.harden_private_path(tmp_path, is_dir=False)
         os.replace(str(tmp_path), str(target))
@@ -206,10 +224,10 @@ def _make_builder_seed(
         setup_io = (
             'exec > >(tee /dev/ttyS0) 2>&1\n'
             'stage=setup\n'
-            f'trap \'rc=$?; if ((rc)); then echo "GVM_FAILED={build_nonce} $stage $rc"; sync; poweroff; fi\' EXIT\n'
-            'emit_step() { echo "GVM_STEP=$1"; }\n'
-            'emit_apt() { echo "GVM_APT=$1 $2 $3"; }\n'
-            f'emit_ok() {{ sync; echo "GVM_BUILD_OK={build_nonce}"; sync; }}\n'
+            f'trap \'rc=$?; if ((rc)); then echo "GVM_FAILED={build_nonce} $stage $rc" > /dev/ttyS0; sync; sleep 1; poweroff; fi\' EXIT\n'
+            'emit_step() { echo "GVM_STEP=$1" > /dev/ttyS0; }\n'
+            'emit_apt() { echo "GVM_APT=$1 $2 $3" > /dev/ttyS0; }\n'
+            f'emit_ok() {{ sync; echo "GVM_BUILD_OK={build_nonce}" > /dev/ttyS0; sync; sleep 1; }}\n'
         )
     else:
         setup_io = (
@@ -554,6 +572,24 @@ def _build_golden_windows_qemu(
             )
             report('completed', 100, f'Debian 13 AMD64 母镜像已构建完成（实占 {meta["allocated_mib"]} MiB）')
             return meta
+        except Exception:
+            try:
+                cur_step, _apt, fail_m, ok_m = _parse_serial_markers(serial_log, build_nonce)
+                print(
+                    f'[debian_builder] Diagnostic: backend_rc={backend.poll()} child_rc={child.poll() if child else None} '
+                    f'relay_connected={relay.connected if relay else None} vm_closed={relay.vm_closed if relay else None} '
+                    f'step={cur_step!r} failed_marker={fail_m!r} ok_matched={ok_m}',
+                    file=sys.stderr,
+                    flush=True,
+                )
+                gv_log_path = work / 'gvproxy.log'
+                if gv_log_path.is_file():
+                    gv_tail = gv_log_path.read_text(encoding='utf-8', errors='replace')[-2000:]
+                    if gv_tail.strip():
+                        print(f'[debian_builder] gvproxy.log tail:\n{gv_tail}', file=sys.stderr, flush=True)
+            except Exception:
+                pass
+            raise
         finally:
             if relay is not None:
                 relay.close()
@@ -815,6 +851,8 @@ def main(argv: list[str] | None = None) -> int:
             job_id=args.job_id,
         )
     except Exception as exc:
+        if not isinstance(exc, artifacts.DebianArtifactError):
+            traceback.print_exc(file=sys.stderr)
         print(f'[debian_builder] Failed: {exc}', file=sys.stderr, flush=True)
         return 1
     print(meta)

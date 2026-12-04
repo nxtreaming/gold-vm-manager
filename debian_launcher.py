@@ -788,6 +788,15 @@ def _run_vm_windows_qemu(
 
             relay.step(timeout=0.05)
 
+            if (
+                relay.vm_closed
+                and not graceful_requested
+                and relay.vm_closed_at is not None
+                and (time.monotonic() - relay.vm_closed_at) > 15.0
+                and child.poll() is None
+            ):
+                raise RuntimeError('VM network peer closed unexpectedly while VM is still running')
+
         if force_stop and child.poll() is None:
             try:
                 if qmp is not None:

@@ -91,6 +91,9 @@ class _SendQueue:
     def pending(self) -> bool:
         return bool(self._chunks)
 
+    def clear(self) -> None:
+        self._chunks.clear()
+
     def flush(self, sock: socket.socket) -> None:
         while self._chunks:
             head = self._chunks[0]
@@ -143,6 +146,8 @@ class QemuPacketRelay:
         self._to_gv = _SendQueue()
         self._to_vm = _SendQueue()
         self.connected = False
+        self.vm_closed = False
+        self.vm_closed_at: float | None = None
         self.bytes_from_gv = 0
         self.bytes_from_vm = 0
 
@@ -211,8 +216,40 @@ class QemuPacketRelay:
         self._sel.register(conn, selectors.EVENT_READ, 'vm')
         self.connected = True
 
+    def _close_vm_peer(self) -> None:
+        if self._vm_sock is not None:
+            try:
+                self._sel.unregister(self._vm_sock)
+            except (KeyError, ValueError):
+                pass
+            try:
+                self._vm_sock.close()
+            except OSError:
+                pass
+            self._vm_sock = None
+        self._to_vm.clear()
+        if not self.vm_closed:
+            self.vm_closed = True
+            self.vm_closed_at = time.monotonic()
+
+    def _close_gv_peer(self) -> None:
+        if self._gv_sock is not None:
+            try:
+                self._sel.unregister(self._gv_sock)
+            except (KeyError, ValueError):
+                pass
+            try:
+                self._gv_sock.close()
+            except OSError:
+                pass
+            self._gv_sock = None
+        self._to_gv.clear()
+
     def step(self, timeout: float = 0.05) -> int:
         """Pump one non-blocking selector iteration. Returns bytes received from gvproxy."""
+        if not self._sel.get_map():
+            time.sleep(max(0.0, timeout))
+            return 0
         received_gv = 0
         for key, mask in self._sel.select(timeout=timeout):
             tag = key.data
@@ -226,7 +263,21 @@ class QemuPacketRelay:
                     data = sock.recv(65536)
                 except BlockingIOError:
                     data = None
+                except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError) as exc:
+                    if tag == 'vm':
+                        self._close_vm_peer()
+                        continue
+                    if self.vm_closed:
+                        self._close_gv_peer()
+                        continue
+                    raise ConnectionResetError(f'QEMU relay peer ({tag}) reset connection: {exc}') from None
                 if data == b'':
+                    if tag == 'vm':
+                        self._close_vm_peer()
+                        continue
+                    if self.vm_closed:
+                        self._close_gv_peer()
+                        continue
                     raise ConnectionResetError(f'QEMU relay peer ({tag}) closed connection')
                 if data:
                     if tag == 'vm':
@@ -238,23 +289,45 @@ class QemuPacketRelay:
                         for frame in self._gv_dec.feed(data):
                             self.bytes_from_gv += len(frame)
                             received_gv += len(frame)
-                            if self._policy is None or self._policy.allow_inbound(frame):
+                            if self._vm_sock is not None and (
+                                self._policy is None or self._policy.allow_inbound(frame)
+                            ):
                                 self._to_vm.enqueue(encode_qemu_frame(frame))
 
             if mask & selectors.EVENT_WRITE:
-                if tag == 'gv':
-                    self._to_gv.flush(sock)
-                elif tag == 'vm':
-                    self._to_vm.flush(sock)
+                if tag == 'gv' and self._gv_sock is not None:
+                    try:
+                        self._to_gv.flush(sock)
+                    except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError) as exc:
+                        if self.vm_closed:
+                            self._close_gv_peer()
+                        else:
+                            raise ConnectionResetError(f'QEMU relay peer (gv) send failed: {exc}') from None
+                elif tag == 'vm' and self._vm_sock is not None:
+                    try:
+                        self._to_vm.flush(sock)
+                    except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError):
+                        self._close_vm_peer()
 
         if self._gv_sock is not None:
             if self._to_gv.pending():
-                self._to_gv.flush(self._gv_sock)
-            self._update_interest(self._gv_sock, 'gv', self._to_gv.pending())
+                try:
+                    self._to_gv.flush(self._gv_sock)
+                except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError) as exc:
+                    if self.vm_closed:
+                        self._close_gv_peer()
+                    else:
+                        raise ConnectionResetError(f'QEMU relay peer (gv) send failed: {exc}') from None
+            if self._gv_sock is not None:
+                self._update_interest(self._gv_sock, 'gv', self._to_gv.pending())
         if self._vm_sock is not None:
             if self._to_vm.pending():
-                self._to_vm.flush(self._vm_sock)
-            self._update_interest(self._vm_sock, 'vm', self._to_vm.pending())
+                try:
+                    self._to_vm.flush(self._vm_sock)
+                except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError):
+                    self._close_vm_peer()
+            if self._vm_sock is not None:
+                self._update_interest(self._vm_sock, 'vm', self._to_vm.pending())
         return received_gv
 
     def close(self) -> None:
