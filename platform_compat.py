@@ -482,6 +482,7 @@ def harden_private_path(path: Path, *, is_dir: bool = False) -> None:
     OWNER_SECURITY_INFORMATION = 0x00000001
     DACL_SECURITY_INFORMATION = 0x00000004
     PROTECTED_DACL_SECURITY_INFORMATION = 0x80000000
+    READ_CONTROL = 0x00020000
     WRITE_DAC = 0x00040000
     WRITE_OWNER = 0x00080000
 
@@ -506,12 +507,16 @@ def harden_private_path(path: Path, *, is_dir: bool = False) -> None:
             raise ctypes.WinError(ctypes.get_last_error())
 
         # Operate on a handle opened with FILE_FLAG_OPEN_REPARSE_POINT (never follows junctions!).
+        # Include READ_CONTROL: Windows 11 26H2 requires READ_CONTROL on handles passed to
+        # SetSecurityInfo(..., PROTECTED_DACL_SECURITY_INFORMATION, ...).
         try:
-            handle, _ = _open_windows_handle_nofollow(path, WRITE_DAC | WRITE_OWNER, is_dir=is_dir)
+            handle, _ = _open_windows_handle_nofollow(
+                path, READ_CONTROL | WRITE_DAC | WRITE_OWNER, is_dir=is_dir
+            )
             sec_flags = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION
         except OSError:
-            # Non-elevated users cannot set WRITE_OWNER if already owned; fallback to WRITE_DAC only.
-            handle, _ = _open_windows_handle_nofollow(path, WRITE_DAC, is_dir=is_dir)
+            # Non-elevated users cannot request WRITE_OWNER if already owned; fallback to READ_CONTROL | WRITE_DAC.
+            handle, _ = _open_windows_handle_nofollow(path, READ_CONTROL | WRITE_DAC, is_dir=is_dir)
             sec_flags = DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION
             owner_sid = None
         try:
