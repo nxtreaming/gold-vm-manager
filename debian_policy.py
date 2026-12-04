@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import ipaddress
 import math
+import struct
 import threading
 import time
 from collections import Counter
@@ -93,6 +94,75 @@ class DebianPacketPolicy(packet_policy.PacketPolicy):
         self._lock = threading.RLock()
         self._last_now = -math.inf
         self._next_gc = -math.inf
+
+    def _arp(self, frame: bytes, outbound: bool, eth_dst: bytes) -> None:
+        if self._host_share_port is None:
+            super()._arp(frame, outbound, eth_dst)
+            return
+        packet_policy._require(len(frame) >= 42, 'arp_length')
+        self._padding(frame, 42)
+        htype, ptype, hlen, plen, op = struct.unpack_from('!HHBBH', frame, 14)
+        packet_policy._require((htype, ptype, hlen, plen) == (1, 0x0800, 6, 4) and op in (1, 2), 'arp_header')
+        sha, spa, tha, tpa = frame[22:28], frame[28:32], frame[32:38], frame[38:42]
+        packet_policy._require(sha == (self.guest_mac if outbound else self.gateway_mac), 'arp_sender_mac')
+        allowed_peers = (self.gateway_ip, self.host_ip)
+        if outbound:
+            if op == 1:
+                known_peer = (
+                    spa == self.guest_ip
+                    and tpa in allowed_peers
+                    and tha == self.gateway_mac
+                    and eth_dst == self.gateway_mac
+                )
+                packet_policy._require(
+                    (tha == packet_policy.ZERO_MAC and eth_dst in (packet_policy.BROADCAST_MAC, self.gateway_mac))
+                    or known_peer,
+                    'arp_request_target',
+                )
+                packet_policy._require(
+                    (spa == packet_policy.ZERO_IP and tpa == self.guest_ip and eth_dst == packet_policy.BROADCAST_MAC)
+                    or (
+                        spa == self.guest_ip
+                        and tpa in (self.guest_ip, *allowed_peers)
+                        and (tpa != self.guest_ip or eth_dst == packet_policy.BROADCAST_MAC)
+                    ),
+                    'arp_addresses',
+                )
+            else:
+                normal = (
+                    spa == self.guest_ip
+                    and tpa in allowed_peers
+                    and tha == self.gateway_mac
+                    and eth_dst == self.gateway_mac
+                )
+                gratuitous = (
+                    spa == tpa == self.guest_ip
+                    and eth_dst == packet_policy.BROADCAST_MAC
+                    and tha in (self.guest_mac, packet_policy.BROADCAST_MAC)
+                )
+                packet_policy._require(normal or gratuitous, 'arp_addresses')
+        else:
+            packet_policy._require(spa in allowed_peers, 'arp_gateway_ip')
+            if op == 1:
+                known_guest = (
+                    tpa == self.guest_ip
+                    and tha == self.guest_mac
+                    and eth_dst == self.guest_mac
+                )
+                packet_policy._require(
+                    (tha == packet_policy.ZERO_MAC and tpa in (self.guest_ip, spa))
+                    or known_guest,
+                    'arp_addresses',
+                )
+                packet_policy._require(tpa != spa or eth_dst == packet_policy.BROADCAST_MAC, 'arp_addresses')
+            else:
+                normal = tpa == self.guest_ip and tha == self.guest_mac and eth_dst == self.guest_mac
+                gratuitous = (
+                    tpa == spa
+                    and eth_dst == packet_policy.BROADCAST_MAC
+                    and tha in (self.gateway_mac, packet_policy.BROADCAST_MAC)
+                )
+                packet_policy._require(normal or gratuitous, 'arp_addresses')
 
     def _data(self, p: packet_policy._Packet, outbound: bool, now: float) -> None:
         packet_policy._require(p.sport != 53 and p.dport != 53, 'dns')

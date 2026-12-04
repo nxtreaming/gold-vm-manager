@@ -369,7 +369,7 @@
         : '第一次使用要下载并安装 Debian 系统、桌面、Chromium 浏览器和 Claude，通常几分钟，取决于网速。准备好以后，新建一台电脑只要几秒。',
       advanced: [
         { name: 'disk_gib', label: '系统模板磁盘容量（GiB）', type: 'number', value: 16, min: 12, max: 64, hint: '默认 16。实际只占用写进去的部分（通常 3–4 GiB）。' },
-        { name: 'proxy_port', label: '下载时用的本机代理端口（可选）', type: 'number', value: '', min: 1024, max: 65535, required: false, placeholder: '例如 7897', hint: '下载很慢或失败时，填你 Mac 上代理软件的端口。只在准备时用，不影响电脑运行时的网络。' },
+        { name: 'proxy_port', label: '下载时用的本机代理端口（可选）', type: 'number', value: '', min: 1024, max: 65535, required: false, placeholder: '例如 7897', hint: `下载很慢或失败时，填你 ${hostLabel()} 上代理软件的端口。只在准备时用，不影响电脑运行时的网络。` },
       ],
       submitLabel: '开始准备',
       onSubmit: async (v) => {
@@ -638,7 +638,7 @@
   function handleDelete(vm) {
     openModal({
       title: `删除「${vm.name}」？`,
-      description: '会永久删除这台电脑里的所有内容，不能恢复。共享进去的 Mac 文件夹不会被删除。',
+      description: `会永久删除这台电脑里的所有内容，不能恢复。共享进去的 ${hostLabel()} 文件夹不会被删除。`,
       submitLabel: '永久删除',
       danger: true,
       onSubmit: async () => {

@@ -573,7 +573,8 @@ class DebianController:
             except dreg.DebianRegistryError as exc:
                 raise DebianControllerError(str(exc), exc.code, exc.status) from None
             vm_state, _, _ = self._live_state(entry['vm_id'])
-            msg = '共享配置已保存；关机后下次启动生效' if vm_state != 'stopped' else '共享配置已保存，下次启动时通过 VirtioFS 挂载'
+            share_via = '隔离共享通道' if pcompat.IS_WINDOWS else 'VirtioFS'
+            msg = '共享配置已保存；关机后下次启动生效' if vm_state != 'stopped' else f'共享配置已保存，下次启动时通过 {share_via} 挂载'
             self._emit(name, 'shares', '已更新 Debian VM 共享目录配置')
             return {'ok': True, 'shares': shares, 'message': msg}
 

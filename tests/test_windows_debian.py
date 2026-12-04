@@ -262,6 +262,33 @@ class QemuNetRelayAndPolicyTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             debian_policy.DebianPacketPolicy(mac, (), offline=True, vnc_port=5901, host_share_port=5901)
 
+    def test_debian_policy_allows_host_ip_arp_only_when_share_port_enabled(self):
+        mac = '52:54:00:aa:bb:cc'
+        gw_mac = '5a:94:ef:e4:0c:dd'
+        sm = bytes.fromhex(mac.replace(':', ''))
+        gm = bytes.fromhex(gw_mac.replace(':', ''))
+        bcast = b'\xff' * 6
+        zero = b'\x00' * 6
+        guest_ip = ipaddress.IPv4Address('192.168.127.2').packed
+        host_ip = ipaddress.IPv4Address('192.168.127.254').packed
+        other_ip = ipaddress.IPv4Address('192.168.127.99').packed
+
+        def _arp(eth_dst, eth_src, op, sha, spa, tha, tpa):
+            return eth_dst + eth_src + struct.pack('!HHHBBH', 0x0806, 1, 0x0800, 6, 4, op) + sha + spa + tha + tpa
+
+        arp_req_host = _arp(bcast, sm, 1, sm, guest_ip, zero, host_ip)
+        arp_rep_host = _arp(sm, gm, 2, gm, host_ip, sm, guest_ip)
+        arp_req_other = _arp(bcast, sm, 1, sm, guest_ip, zero, other_ip)
+
+        pol_with_share = debian_policy.DebianPacketPolicy(mac, (), offline=True, host_share_port=45123)
+        self.assertTrue(pol_with_share.allow_outbound(arp_req_host))
+        self.assertTrue(pol_with_share.allow_inbound(arp_rep_host))
+        self.assertFalse(pol_with_share.allow_outbound(arp_req_other))
+
+        pol_no_share = debian_policy.DebianPacketPolicy(mac, (), offline=True, host_share_port=None)
+        self.assertFalse(pol_no_share.allow_outbound(arp_req_host))
+        self.assertFalse(pol_no_share.allow_inbound(arp_rep_host))
+
     def test_loopback_relay_filters_frames_and_enforces_peer_pid(self):
         mac = '52:54:00:11:22:33'
         pol = debian_policy.DebianPacketPolicy(

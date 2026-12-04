@@ -120,6 +120,8 @@ mount -t iso9660 -o ro LABEL=GVMSECRETS /run/gold-secrets 2>/dev/null || true"""
                 'if [ -f /run/gold-secrets/dav-secret ] && command -v mount.davfs >/dev/null; then\n'
                 '  mkdir -p /etc/davfs2\n'
                 '  chmod 0700 /etc/davfs2\n'
+                '  touch /etc/davfs2/davfs2.conf\n'
+                '  grep -qxF "use_locks 0" /etc/davfs2/davfs2.conf || echo "use_locks 0" >> /etc/davfs2/davfs2.conf\n'
                 '  DAV_PASS="$(tr -d "\\r\\n" < /run/gold-secrets/dav-secret)"\n'
                 '  : > /etc/davfs2/secrets\n'
                 '  chmod 0600 /etc/davfs2/secrets'
@@ -132,7 +134,8 @@ mount -t iso9660 -o ro LABEL=GVMSECRETS /run/gold-secrets 2>/dev/null || true"""
                 q_url = shlex.quote(f'http://{HOST_IP}:{share_port}/{safe_name}/')
                 mount_lines.append(
                     f'  printf "%s goldshare %s\\n" {q_dest} "$DAV_PASS" >> /etc/davfs2/secrets\n'
-                    f'  mkdir -p {q_dest} && (mount -t davfs -o {opts},uid=golduser,gid=golduser,file_mode=0644,dir_mode=0755,use_locks=0 {q_url} {q_dest} '
+                    f'  mkdir -p {q_dest} && (mount -t davfs -o {opts},uid=golduser,gid=golduser,file_mode=0644,dir_mode=0755 {q_url} {q_dest} '
+                    f'&& ([ -w /dev/ttyS0 ] && echo "gold-share-mounted: {safe_name}" > /dev/ttyS0 || true) '
                     f'|| ([ -w /dev/ttyS0 ] && echo "gold-share-mount-failed: {safe_name}" > /dev/ttyS0 || true))'
                 )
             mount_lines.append('  unset DAV_PASS\nfi')
