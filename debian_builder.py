@@ -18,6 +18,7 @@ import errno
 import hashlib
 import os
 from pathlib import Path
+import secrets
 import selectors
 import shutil
 import socket
@@ -29,7 +30,10 @@ import tempfile
 import time
 
 import debian_artifacts as artifacts
+import iso9660_builder
 import managed_registry as registry
+import platform_compat as pcompat
+import qemu_net_relay
 
 GUEST_MAC = '52:54:00:12:34:5e'
 
@@ -93,35 +97,38 @@ def _report_progress(
     })
 
 
-def ensure_debian_base_tar(
+def ensure_debian_base_image(
     state_dir: Path,
     *,
-    staged_tar: Path | None = None,
+    arch: str | None = None,
+    staged_file: Path | None = None,
     proxy_port: int | None = None,
     progress_cb=None,
 ) -> Path:
+    artifact = artifacts.select_debian_image(arch)
     cdir = artifacts.cache_dir(state_dir)
     registry.private_dir(artifacts.debian_root(state_dir))
     registry.private_dir(cdir)
-    target = cdir / artifacts.DEBIAN_13_IMAGE.filename
-    if staged_tar is not None:
+    target = cdir / artifact.filename
+    if staged_file is not None:
         try:
-            return artifacts.copy_staged_verified(staged_tar, cdir, artifacts.DEBIAN_13_IMAGE)
+            return artifacts.copy_staged_verified(staged_file, cdir, artifact)
         except artifacts.DebianArtifactError as exc:
             raise artifacts.DebianArtifactError('debian_digest_mismatch', str(exc)) from None
 
-    if target.is_file() and not target.is_symlink():
-        if target.stat().st_size == artifacts.DEBIAN_13_IMAGE.size_bytes and artifacts.sha256_file(target) == artifacts.DEBIAN_13_IMAGE.sha256:
+    if target.is_file() and not pcompat.is_reparse_or_symlink(target):
+        if (target.stat().st_size == artifact.size_bytes
+                and artifacts.hash_file(target, artifact.hash_algo) == artifact.sha256):
             if callable(progress_cb):
-                progress_cb('downloading_debian', 37, '已命中本地缓存且 SHA-256 校验通过的 Debian 13 官方镜像')
+                progress_cb('downloading_debian', 37, f'已命中本地缓存且校验通过的 Debian 13 ({arch or artifacts.active_guest_arch()}) 官方镜像')
             return target
 
-    fd, tmp_name = tempfile.mkstemp(prefix='.debian13-', suffix='.tar.xz.part', dir=str(cdir))
+    fd, tmp_name = tempfile.mkstemp(prefix='.debian13-', suffix='.part', dir=str(cdir))
     os.close(fd)
     tmp_path = Path(tmp_name)
     try:
-        with artifacts.pinned_urlopen(artifacts.DEBIAN_13_IMAGE, timeout=300, proxy_port=proxy_port) as resp, tmp_path.open('wb') as out:
-            h = hashlib.sha256()
+        with artifacts.pinned_urlopen(artifact, timeout=300, proxy_port=proxy_port) as resp, tmp_path.open('wb') as out:
+            h = hashlib.new(artifact.hash_algo)
             total = 0
             last_report = time.monotonic()
             last_total = 0
@@ -130,25 +137,28 @@ def ensure_debian_base_tar(
                 if not chunk:
                     break
                 total += len(chunk)
-                if total > artifacts.DEBIAN_13_IMAGE.size_bytes + 4096:
+                if total > artifact.size_bytes + 4096:
                     raise artifacts.DebianArtifactError('debian_size_exceeded', 'Debian 镜像下载体积超出预期')
                 h.update(chunk)
                 out.write(chunk)
                 now = time.monotonic()
-                if callable(progress_cb) and (now - last_report >= 1.5 or total == artifacts.DEBIAN_13_IMAGE.size_bytes):
-                    fraction = min(1.0, total / artifacts.DEBIAN_13_IMAGE.size_bytes)
+                if callable(progress_cb) and (now - last_report >= 1.5 or total == artifact.size_bytes):
+                    fraction = min(1.0, total / artifact.size_bytes)
                     pct = 26 + int(11 * fraction)
                     speed = (total - last_total) / max(now - last_report, 0.001) / 1048576
                     mib = total / (1024 * 1024)
-                    progress_cb('downloading_debian', pct, f'正在下载官方 Debian 13 ARM64 镜像（{fraction:.1%}，{mib:.1f} / {artifacts.DEBIAN_13_IMAGE.size_bytes / 1048576:.1f} MiB，{speed:.2f} MiB/s）')
+                    arch_label = (arch or artifacts.active_guest_arch()).upper()
+                    progress_cb('downloading_debian', pct, f'正在下载官方 Debian 13 {arch_label} 镜像（{fraction:.1%}，{mib:.1f} / {artifact.size_bytes / 1048576:.1f} MiB，{speed:.2f} MiB/s）')
                     last_report = now
                     last_total = total
             out.flush()
             os.fsync(out.fileno())
-        if total != artifacts.DEBIAN_13_IMAGE.size_bytes or h.hexdigest() != artifacts.DEBIAN_13_IMAGE.sha256:
+        if total != artifact.size_bytes or h.hexdigest() != artifact.sha256:
             raise artifacts.DebianArtifactError('debian_digest_mismatch', 'Debian 13 官方镜像校验和不匹配')
-        os.chmod(tmp_path, 0o600)
+        pcompat.harden_private_path(tmp_path, is_dir=False)
         os.replace(str(tmp_path), str(target))
+        if pcompat.IS_WINDOWS:
+            pcompat.harden_private_path(target, is_dir=False)
         return target
     finally:
         if tmp_path.exists():
@@ -158,9 +168,31 @@ def ensure_debian_base_tar(
                 pass
 
 
-def _make_builder_seed(seed_iso: Path, *, work_root: Path, proxy_port: int | None) -> None:
-    tmp = Path(tempfile.mkdtemp(prefix='seed-', dir=str(work_root)))
-    os.chmod(tmp, 0o700)
+def ensure_debian_base_tar(
+    state_dir: Path,
+    *,
+    staged_tar: Path | None = None,
+    proxy_port: int | None = None,
+    progress_cb=None,
+) -> Path:
+    return ensure_debian_base_image(
+        state_dir,
+        arch='arm64',
+        staged_file=staged_tar,
+        proxy_port=proxy_port,
+        progress_cb=progress_cb,
+    )
+
+
+def _make_builder_seed(
+    seed_iso: Path,
+    *,
+    work_root: Path,
+    proxy_port: int | None,
+    guest_arch: str = 'arm64',
+    use_serial_markers: bool = False,
+    build_nonce: str = '',
+) -> None:
     proxy_lines = ''
     if proxy_port:
         proxy_lines = (
@@ -169,15 +201,31 @@ def _make_builder_seed(seed_iso: Path, *, work_root: Path, proxy_port: int | Non
             'export HTTP_PROXY="$http_proxy"\n'
             'export HTTPS_PROXY="$https_proxy"\n'
         )
+    extra_pkgs = ' davfs2' if use_serial_markers else ''
+    if use_serial_markers:
+        setup_io = (
+            'exec > >(tee /dev/ttyS0) 2>&1\n'
+            'stage=setup\n'
+            'trap \'rc=$?; if ((rc)); then echo "GVM_FAILED=$stage $rc"; sync; poweroff; fi\' EXIT\n'
+            'emit_step() { echo "GVM_STEP=$1"; }\n'
+            'emit_apt() { echo "GVM_APT=$1 $2 $3"; }\n'
+            f'emit_ok() {{ sync; echo "GVM_BUILD_OK={build_nonce}"; sync; }}\n'
+        )
+    else:
+        setup_io = (
+            'mkdir -p /mnt/gvm-out\n'
+            'mount -t virtiofs gvm-out /mnt/gvm-out\n'
+            'exec > >(tee /mnt/gvm-out/build.log /dev/hvc0) 2>&1\n'
+            '# Notify the host even when cloud-init leaves the VM running after a failed command.\n'
+            'stage=setup\n'
+            'trap \'rc=$?; if ((rc)); then echo "$stage $rc" > /mnt/gvm-out/failed.tmp; mv /mnt/gvm-out/failed.tmp /mnt/gvm-out/failed; poweroff; fi\' EXIT\n'
+            'emit_step() { echo "STEP=$1" > /mnt/gvm-out/step.txt; }\n'
+            'emit_apt() { echo "$1 $2 $3" > /mnt/gvm-out/apt.tmp; mv /mnt/gvm-out/apt.tmp /mnt/gvm-out/apt; }\n'
+            'emit_ok() { sync; echo "OK" > /mnt/gvm-out/BUILD_OK; sync; }\n'
+        )
     script = f"""#!/usr/bin/env bash
 set -euo pipefail
-mkdir -p /mnt/gvm-out
-mount -t virtiofs gvm-out /mnt/gvm-out
-exec > >(tee /mnt/gvm-out/build.log /dev/hvc0) 2>&1
-# Notify the host even when cloud-init leaves the VM running after a failed command.
-stage=setup
-trap 'rc=$?; if ((rc)); then echo "$stage $rc" > /mnt/gvm-out/failed.tmp; mv /mnt/gvm-out/failed.tmp /mnt/gvm-out/failed; poweroff; fi' EXIT
-export DEBIAN_FRONTEND=noninteractive
+{setup_io}export DEBIAN_FRONTEND=noninteractive
 {proxy_lines}
 cat <<'APTCFG' > /etc/apt/apt.conf.d/80gold-retries
 Acquire::Retries "5";
@@ -187,23 +235,22 @@ APTCFG
 install_packages() {{
   apt-get -o APT::Status-Fd=3 install -y "$@" 3> >(while IFS=: read -r kind pkg pct rest; do
     if [[ $kind == dlstatus || $kind == pmstatus ]]; then
-      echo "$stage $kind $pct" > /mnt/gvm-out/apt.tmp
-      mv /mnt/gvm-out/apt.tmp /mnt/gvm-out/apt
+      emit_apt "$stage" "$kind" "$pct"
     fi
   done)
 }}
 
 stage=gui_deps
-echo "STEP=gui_deps" > /mnt/gvm-out/step.txt
+emit_step gui_deps
 apt-get update -y
 install_packages --no-install-recommends \\
   ca-certificates curl gnupg dbus-x11 xauth x11-xserver-utils \\
   openbox tint2 lxterminal tigervnc-standalone-server tigervnc-tools \\
-  {' '.join(artifacts.PINYIN_PACKAGES)} chromium xdg-utils fonts-liberation fonts-dejavu-core fonts-noto-cjk \\
+  {' '.join(artifacts.PINYIN_PACKAGES)}{extra_pkgs} chromium xdg-utils fonts-liberation fonts-dejavu-core fonts-noto-cjk \\
   libnss3 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 libgbm1 libasound2t64 libgtk-3-0
 
 stage=signing_key
-echo "STEP=claude_desktop" > /mnt/gvm-out/step.txt
+emit_step claude_desktop
 mkdir -p /etc/apt/keyrings
 curl --connect-timeout 15 --max-time 90 --retry 2 -fsSL https://downloads.claude.ai/claude-desktop/key.asc -o /tmp/anthropic.asc
 # Enforce exact single primary key fingerprint matching pinned Anthropic signing key
@@ -221,7 +268,7 @@ Types: deb
 URIs: https://downloads.claude.ai/claude-desktop/apt/stable
 Suites: stable
 Components: main
-Architectures: arm64
+Architectures: {guest_arch}
 Signed-By: /etc/apt/keyrings/anthropic-claude.gpg
 REPO
 
@@ -230,7 +277,7 @@ apt-get update -y
 install_packages claude-desktop
 
 stage=claude_cli
-echo "STEP=claude_cli" > /mnt/gvm-out/step.txt
+emit_step claude_cli
 id -u golduser >/dev/null 2>&1 || useradd -m -s /bin/bash golduser
 su - golduser -c 'curl -fsSL https://claude.ai/install.sh | bash'
 su - golduser -c 'export PATH="$HOME/.local/bin:$PATH"; command -v claude >/dev/null'
@@ -249,31 +296,274 @@ update-desktop-database /usr/share/applications 2>/dev/null || true
 
 apt-get clean
 rm -rf /var/lib/apt/lists/*
-sync
-echo "OK" > /mnt/gvm-out/BUILD_OK
-sync
+emit_ok
 poweroff
 """
-    try:
-        (tmp / 'meta-data').write_text(f'instance-id: gold-build-{int(time.time())}\nlocal-hostname: gold-golden\n', encoding='utf-8')
-        b64 = base64.b64encode(script.encode('utf-8')).decode('ascii')
-        (tmp / 'user-data').write_text(
-            '#cloud-config\n'
-            'write_files:\n'
-            '  - path: /usr/local/bin/gold-build-golden.sh\n'
-            "    permissions: '0755'\n"
-            '    encoding: b64\n'
-            f'    content: {b64}\n'
-            'runcmd:\n'
-            '  - [bash, /usr/local/bin/gold-build-golden.sh]\n',
-            encoding='utf-8',
+    meta_data = f'instance-id: gold-build-{int(time.time())}\nlocal-hostname: gold-golden\n'
+    b64 = base64.b64encode(script.encode('utf-8')).decode('ascii')
+    user_data = (
+        '#cloud-config\n'
+        'write_files:\n'
+        '  - path: /usr/local/bin/gold-build-golden.sh\n'
+        "    permissions: '0755'\n"
+        '    encoding: b64\n'
+        f'    content: {b64}\n'
+        'runcmd:\n'
+        '  - [bash, /usr/local/bin/gold-build-golden.sh]\n'
+    )
+    if use_serial_markers or pcompat.IS_WINDOWS or not Path('/usr/bin/hdiutil').is_file():
+        iso9660_builder.write_iso_file(
+            seed_iso,
+            'cidata',
+            {
+                'meta-data': meta_data.encode('utf-8'),
+                'user-data': user_data.encode('utf-8'),
+            },
         )
+        return
+    tmp = Path(tempfile.mkdtemp(prefix='seed-', dir=str(work_root)))
+    os.chmod(tmp, 0o700)
+    try:
+        (tmp / 'meta-data').write_text(meta_data, encoding='utf-8')
+        (tmp / 'user-data').write_text(user_data, encoding='utf-8')
         subprocess.run(
             ['/usr/bin/hdiutil', 'makehybrid', '-iso', '-joliet', '-default-volume-name', 'cidata', '-o', str(seed_iso), str(tmp)],
             check=True, capture_output=True, text=True,
         )
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _parse_serial_markers(serial_path: Path, expected_nonce: str) -> tuple[str, str | None, str | None, bool]:
+    """Parse structured GVM_* markers from builder serial log.
+
+    Returns (last_step, last_apt, failed_marker, ok_matched).
+    """
+    if not serial_path.is_file():
+        return '', None, None, False
+    last_step = ''
+    last_apt: str | None = None
+    failed_marker: str | None = None
+    ok_matched = False
+    ok_token = f'GVM_BUILD_OK={expected_nonce}'
+    try:
+        with serial_path.open('r', encoding='utf-8', errors='replace') as fin:
+            for raw in fin:
+                line = raw.strip()
+                if line.startswith('GVM_STEP='):
+                    last_step = 'STEP=' + line.removeprefix('GVM_STEP=').strip()
+                elif line.startswith('GVM_APT='):
+                    last_apt = line.removeprefix('GVM_APT=').strip()
+                elif line.startswith('GVM_FAILED='):
+                    failed_marker = line.removeprefix('GVM_FAILED=').strip()
+                elif line == ok_token:
+                    ok_matched = True
+    except OSError:
+        pass
+    return last_step, last_apt, failed_marker, ok_matched
+
+
+def _build_golden_windows_qemu(
+    state_dir: Path,
+    source_dir: Path,
+    *,
+    staged_file: Path | None,
+    disk_gib: int,
+    proxy_port: int | None,
+    report,
+) -> dict:
+    report('preparing_tools', 5, '正在检查 QEMU 虚拟化引擎、OVMF 固件与 WHPX 加速')
+    if pcompat.IS_WINDOWS and not pcompat.check_whpx_available():
+        raise artifacts.DebianArtifactError(
+            'whpx_unavailable',
+            'Windows 虚拟机监控程序平台（WHPX）未启用；请在“启用或关闭 Windows 功能”中开启后重启电脑',
+        )
+    qemu_bin = artifacts.locate_qemu_binary(state_dir, source_dir=source_dir)
+    qemu_img = artifacts.locate_qemu_img_binary(state_dir, source_dir=source_dir)
+    ovmf = artifacts.locate_ovmf_firmware(state_dir, source_dir=source_dir)
+    if qemu_bin is None or qemu_img is None or ovmf is None:
+        raise artifacts.DebianArtifactError('qemu_missing', '缺少 QEMU 或 OVMF UEFI 固件组件')
+    ovmf_code, ovmf_vars_tpl = ovmf
+
+    report('preparing_tools', 12, '正在校验并准备官方 Windows gvproxy 网络后端')
+    gvproxy_bin = artifacts.ensure_debian_gvproxy(
+        state_dir, allow_download=True, source_dir=source_dir, proxy_port=proxy_port
+    )
+
+    report('preparing_tools', 20, '正在下载并校验官方 Linux AMD64 Mihomo 核心')
+    artifacts.ensure_mihomo_linux(state_dir, allow_download=True, proxy_port=proxy_port, arch='amd64')
+
+    report('downloading_debian', 26, '正在获取并校验官方 Debian 13 AMD64 镜像')
+    base_qcow2 = ensure_debian_base_image(
+        state_dir, arch='amd64', staged_file=staged_file, proxy_port=proxy_port, progress_cb=report
+    )
+
+    work_base = artifacts.tmp_root(state_dir)
+    work = Path(tempfile.mkdtemp(prefix='gold-deb-builder-', dir=str(work_base))).resolve(strict=True)
+    pcompat.harden_private_path(work, is_dir=True)
+    try:
+        report('extracting_disk', 38, f'正在准备 qcow2 系统盘并调整容量至 {disk_gib} GiB')
+        disk = work / 'disk.qcow2'
+        efi = work / 'efi-vars.bin'
+        shutil.copyfile(base_qcow2, disk)
+        shutil.copyfile(ovmf_vars_tpl, efi)
+        pcompat.harden_private_path(disk, is_dir=False)
+        pcompat.harden_private_path(efi, is_dir=False)
+
+        resize_res = subprocess.run(
+            [str(qemu_img), 'resize', str(disk), f'{disk_gib}G'],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60, check=False,
+            **pcompat.popen_hidden_kwargs(),
+        )
+        if resize_res.returncode != 0:
+            raise artifacts.DebianArtifactError('qcow2_resize_failed', '无法调整 Debian qcow2 磁盘容量')
+
+        build_nonce = secrets.token_hex(16)
+        seed_iso = work / 'seed.iso'
+        _make_builder_seed(
+            seed_iso,
+            work_root=work,
+            proxy_port=proxy_port,
+            guest_arch='amd64',
+            use_serial_markers=True,
+            build_nonce=build_nonce,
+        )
+
+        gv_port = qemu_net_relay.reserve_loopback_port()
+        api_port = qemu_net_relay.reserve_loopback_port()
+        gv_cfg = work / 'gv.yaml'
+        gv_cfg.write_text(
+            'stack:\n'
+            '  subnet: "192.168.127.0/24"\n'
+            '  gatewayIP: "192.168.127.1"\n'
+            '  deviceIP: "192.168.127.2"\n'
+            '  hostIP: "192.168.127.254"\n'
+            '  gatewayMacAddress: "5a:94:ef:e4:0c:dd"\n'
+            '  dhcpStaticLeases:\n'
+            f'    "192.168.127.2": "{GUEST_MAC}"\n',
+            encoding='utf-8',
+        )
+
+        backend_log = (work / 'gvproxy.log').open('wb')
+        backend = subprocess.Popen(
+            [str(gvproxy_bin), '--config', str(gv_cfg),
+             '--listen-qemu', f'tcp://127.0.0.1:{gv_port}',
+             '--services', f'tcp://127.0.0.1:{api_port}',
+             '--mtu', '1500'],
+            stdin=subprocess.DEVNULL, stdout=backend_log, stderr=subprocess.STDOUT,
+            **pcompat.popen_hidden_kwargs(),
+        )
+        relay: qemu_net_relay.QemuPacketRelay | None = None
+        child: subprocess.Popen | None = None
+        serial_log = work / 'serial.log'
+        try:
+            relay = qemu_net_relay.QemuPacketRelay(
+                gvproxy_port=gv_port,
+                policy=None,
+                expected_peer_pid_fn=lambda: child.pid if child is not None else None,
+                peer_pid_lookup_fn=pcompat.lookup_loopback_peer_pid if pcompat.IS_WINDOWS else None,
+            )
+            relay.connect_backend(timeout=15.0)
+            report('installing_desktop_claude', 45, '正在启动隔离 QEMU VM 安装桌面环境、Chromium 与官方 Claude Desktop（约 4 分钟）')
+            qemu_cmd = [
+                str(qemu_bin),
+                '-machine', 'q35,accel=whpx,kernel-irqchip=off',
+                '-cpu', 'max',
+                '-smp', '4',
+                '-m', '4096',
+                '-nodefaults',
+                '-nographic',
+                '-display', 'none',
+                '-drive', f'if=pflash,format=raw,readonly=on,file={ovmf_code}',
+                '-drive', f'if=pflash,format=raw,file={efi}',
+                '-drive', f'if=virtio,format=qcow2,file={disk}',
+                '-drive', f'id=cd-seed,if=none,media=cdrom,readonly=on,format=raw,file={seed_iso}',
+                '-device', 'ide-cd,drive=cd-seed',
+                '-netdev', f'socket,id=net0,connect=127.0.0.1:{relay.listen_port}',
+                '-device', f'virtio-net-pci,netdev=net0,mac={GUEST_MAC}',
+                '-device', 'virtio-rng-pci',
+                '-serial', f'file:{serial_log}',
+            ]
+            child = subprocess.Popen(qemu_cmd, stdin=subprocess.DEVNULL, **pcompat.popen_hidden_kwargs())
+
+            t_end = time.monotonic() + 1500.0
+            last_step = ''
+            last_poll = time.monotonic() - 2
+            received = 0
+            while child.poll() is None and time.monotonic() < t_end:
+                received += relay.step(timeout=0.05)
+                now = time.monotonic()
+                if now - last_poll >= 1.0:
+                    cur, apt_line, failed_marker, _ok = _parse_serial_markers(serial_log, build_nonce)
+                    if failed_marker is not None:
+                        fields = failed_marker.split()
+                        stages = {'setup': '初始化', 'gui_deps': '桌面依赖安装', 'signing_key': 'Anthropic 签名密钥下载或校验',
+                                  'claude_desktop': 'Claude Desktop 软件包安装', 'claude_cli': 'Claude Code CLI 安装及收尾'}
+                        stage = stages.get(fields[0], '环境准备') if fields else '环境准备'
+                        code = fields[1] if len(fields) == 2 and fields[1].isdigit() else '未知'
+                        raise artifacts.DebianArtifactError('golden_build_failed', f'{stage}失败（退出码 {code}）')
+                    if cur in BUILD_STEPS:
+                        pct, message = BUILD_STEPS[cur]
+                        if apt_line:
+                            fields = apt_line.split()
+                            if len(fields) == 3 and fields[0] == cur.removeprefix('STEP='):
+                                try:
+                                    percent = float(fields[2])
+                                except ValueError:
+                                    percent = -1
+                                if 0 <= percent <= 100 and fields[1] in ('dlstatus', 'pmstatus'):
+                                    action = '软件包下载' if fields[1] == 'dlstatus' else '软件包安装'
+                                    message += f' · {action} {percent:.1f}%'
+                        rate = received / (now - last_poll) / 1048576
+                        message += f' · 虚拟机接收 {rate:.2f} MiB/s'
+                        if message != last_step:
+                            report('installing_desktop_claude', pct, message)
+                            last_step = message
+                    received = 0
+                    last_poll = now
+
+            if child.poll() is None:
+                child.terminate()
+                child.wait(timeout=15)
+                raise artifacts.DebianArtifactError('golden_build_timeout', 'Debian 13 母镜像构建超时，未发布不完整磁盘')
+
+            _cur, _apt, failed_marker, ok_matched = _parse_serial_markers(serial_log, build_nonce)
+            if failed_marker is not None:
+                raise artifacts.DebianArtifactError('golden_build_failed', 'Debian 13 母镜像构建阶段报告失败')
+            if child.returncode != 0 or not ok_matched:
+                raise artifacts.DebianArtifactError('golden_build_failed', 'Debian 13 母镜像构建未正常完成，已保留上一代模板')
+
+            report('importing_golden', 95, '正在发布新代际 Debian 13 AMD64 母镜像并原子切换')
+            meta = artifacts.import_golden_template(
+                state_dir,
+                disk,
+                efi,
+                disk_format='qcow2',
+                guest_os='debian-13-amd64',
+                logical_gib_override=float(disk_gib),
+            )
+            report('completed', 100, f'Debian 13 AMD64 母镜像已构建完成（实占 {meta["allocated_mib"]} MiB）')
+            return meta
+        finally:
+            if relay is not None:
+                relay.close()
+            if child and child.poll() is None:
+                child.terminate()
+                try:
+                    child.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    child.wait(timeout=5)
+            if backend.poll() is None:
+                backend.terminate()
+                try:
+                    backend.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    backend.kill()
+                    backend.wait(timeout=5)
+            backend_log.close()
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
 
 
 def build_golden_template(
@@ -300,6 +590,15 @@ def build_golden_template(
         )
 
     try:
+        if pcompat.IS_WINDOWS:
+            return _build_golden_windows_qemu(
+                state_dir,
+                source_dir,
+                staged_file=staged_tar,
+                disk_gib=disk_gib,
+                proxy_port=proxy_port,
+                report=report,
+            )
         report('preparing_tools', 5, '正在编译并签名原生虚拟化引擎 GoldDebianVM')
         helper_bin = artifacts.ensure_helper_binary(source_dir, artifacts.debian_root(state_dir) / 'bin')
 

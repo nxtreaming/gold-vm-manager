@@ -12,8 +12,11 @@ import os
 from pathlib import Path
 import re
 import stat
+import sys
 import unicodedata
 import uuid
+
+import platform_compat as pcompat
 
 VM_IDS = ("gold", "gold-backup", "gold-fresh")
 
@@ -26,8 +29,8 @@ def allowed_vm_ids():
         return set(VM_IDS)
     return managed_registry.allowed_vm_ids()
 HOST_HOME = Path.home()
-CONFIG_PATH = HOST_HOME / "Library/Application Support/GoldVMManager/config.json"
-STATE_DIR = CONFIG_PATH.parent
+STATE_DIR = pcompat.default_state_dir(HOST_HOME)
+CONFIG_PATH = STATE_DIR / "config.json"
 # Protect the active module's source/deployment directory, not an unrelated checkout.
 MANAGER_SOURCE_DIR = Path(__file__).resolve().parent
 MANAGER_INSTALL_DIR = HOST_HOME / "Applications/Gold VM Manager.app"
@@ -80,6 +83,18 @@ def _vm_id(value):
 def _clean_path(value):
     if type(value) is not str or not value or len(value) > 4096:
         _fail("invalid_path", "共享目录路径无效")
+    if pcompat.IS_WINDOWS:
+        # Windows drive-letter absolute path (e.g. C:\Users\alice\Projects); reject UNC \\server\share and device paths.
+        if value.startswith("\\\\") or value.startswith("//"):
+            _fail("absolute_path_required", "不支持网络共享（UNC）或设备路径，请使用本地盘符绝对路径")
+        if len(value) < 3 or not value[0].isalpha() or value[1] != ":" or value[2] not in ("\\", "/"):
+            _fail("absolute_path_required", "必须使用带盘符的绝对目录路径（例如 C:\\Users\\...）")
+        if any(ord(c) < 32 or ord(c) == 127 or c in ",*?\"<>|" for c in value) or ":" in value[2:]:
+            _fail("unsafe_path_syntax", "路径包含不安全字符或控制字符")
+        path = Path(value)
+        if ".." in path.parts:
+            _fail("noncanonical_path", "请使用规范的绝对目录路径")
+        return path
     if not value.startswith("/") or value.startswith("//"):
         _fail("absolute_path_required", "必须使用绝对目录路径")
     if any(ord(c) < 32 or ord(c) == 127 or c in ":," for c in value):
@@ -91,7 +106,7 @@ def _clean_path(value):
 
 
 def _no_symlink_components(path, missing_ok=False):
-    """Reject even parent-component symlinks; do not follow /tmp aliases etc."""
+    """Reject even parent-component symlinks/reparse points; do not follow /tmp aliases etc."""
     current = Path(path.anchor)
     for component in path.parts[1:]:
         current = current / component
@@ -103,8 +118,8 @@ def _no_symlink_components(path, missing_ok=False):
             _fail("path_missing", "目录或配置路径不存在")
         except OSError:
             _fail("path_unreadable", "无法安全检查目录或配置路径")
-        if stat.S_ISLNK(info.st_mode):
-            _fail("symlink_not_allowed", "不能使用符号链接路径")
+        if stat.S_ISLNK(info.st_mode) or pcompat.is_reparse_or_symlink(current):
+            _fail("symlink_not_allowed", "不能使用符号链接或目录联接路径")
     return True
 
 
@@ -128,6 +143,26 @@ def _is_within(path, root):
 def _protected_paths():
     """Normalized keys; computed at call time so patched constants apply."""
     home = Path(HOST_HOME)
+    if pcompat.IS_WINDOWS:
+        sysdrive = os.environ.get("SystemDrive", "C:") + "\\"
+        win_dir = Path(os.environ.get("SystemRoot", sysdrive + "Windows"))
+        pf = Path(os.environ.get("ProgramFiles", sysdrive + "Program Files"))
+        pf86 = Path(os.environ.get("ProgramFiles(x86)", sysdrive + "Program Files (x86)"))
+        pdata = Path(os.environ.get("ProgramData", sysdrive + "ProgramData"))
+        roots = {
+            _key(Path(sysdrive)),
+            _key(Path(sysdrive) / "Users"),
+            _key(home),
+        }
+        trees = [
+            win_dir, pf, pf86, pdata,
+            home / "AppData",
+            home / ".ssh",
+            Path(STATE_DIR),
+            Path(CONFIG_PATH).parent,
+            Path(MANAGER_SOURCE_DIR),
+        ]
+        return roots, [_key(p) for p in trees]
     roots = {_key(p) for p in PROTECTED_ROOTS}
     roots.add(_key(home))
     trees = list(PROTECTED_SUBTREES) + list(NETWORK_CONTROLLER_DIRS) + list(MANAGER_EXTRA_DIRS)
@@ -141,9 +176,9 @@ def _protected_paths():
 def _host_private_location(path):
     """Home locations a guest must never write to or read from.
 
-    A read-write share of ~/Library (LaunchAgents, Application Support,
-    Preferences) or of a home dot-directory (shell/tool configs, credentials)
-    lets guest software plant code that the host user later runs.
+    A read-write share of ~/Library / ~/AppData or of a home dot-directory
+    (shell/tool configs, credentials) lets guest software plant code that the
+    host user later runs.
     """
     home = _key(HOST_HOME)
     path = path if type(path) is tuple else _key(path)
@@ -152,6 +187,8 @@ def _host_private_location(path):
     relative = path[len(home):]
     if relative[0].startswith("."):
         return True
+    if pcompat.IS_WINDOWS:
+        return relative[0] == _fold("AppData")
     if relative[0] != _fold("Library"):
         return False
     for root, minimum_extra in CLOUD_DOCUMENT_ROOTS:
@@ -169,11 +206,14 @@ def _share_directory(value):
         info = path.stat()
     except OSError:
         _fail("directory_unreadable", "无法读取共享目录信息")
-    if canonical != path:
+    if pcompat.IS_WINDOWS:
+        if os.path.normcase(str(canonical)) != os.path.normcase(str(path)):
+            _fail("noncanonical_path", "请使用规范的绝对目录路径")
+    elif canonical != path:
         _fail("noncanonical_path", "请使用规范的绝对目录路径")
     if not stat.S_ISDIR(info.st_mode):
         _fail("directory_required", "共享目标必须是目录")
-    if info.st_uid != os.getuid():
+    if not pcompat.IS_WINDOWS and info.st_uid != os.getuid():
         _fail("directory_owner", "共享目录必须属于当前宿主用户")
     roots, trees = _protected_paths()
     # Compare normalized components (case- and Unicode-insensitive) and check
@@ -182,9 +222,8 @@ def _share_directory(value):
     for key in {_key(path), _key(canonical)}:
         if (key in roots or _host_private_location(key)
                 or any(_is_within(key, p) or _is_within(p, key) for p in trees)):
-            _fail("protected_directory", "不能共享系统、宿主工具（/usr、/opt、/bin、/sbin、~/Applications）、密钥、~/Library、"
-                                         "家目录下的隐藏配置目录、虚拟机或管理控制目录及其上级目录；"
-                                         "iCloud 云盘或云存储服务内的项目子目录除外")
+            _fail("protected_directory", "不能共享系统、宿主工具、密钥、应用数据目录（~/Library 或 AppData）、"
+                                         "家目录下的隐藏配置目录、虚拟机或管理控制目录及其上级目录")
     return str(canonical)
 
 

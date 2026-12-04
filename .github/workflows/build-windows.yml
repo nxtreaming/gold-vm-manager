@@ -1,0 +1,51 @@
+name: Windows Build & Tests
+
+on:
+  push:
+    branches:
+      - feat/windows-debian
+  pull_request:
+    branches:
+      - main
+
+jobs:
+  windows-verify-and-build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Set up .NET 8 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Verify Windows bundle closure
+        run: python -B windows/build_windows_bundle.py --verify-only
+
+      - name: Run Windows & cross-platform unit tests
+        run: |
+          python -B -m unittest discover -s tests -p "test_windows_debian.py" -v
+          python -B -m unittest discover -s tests -p "test_vpn_config.py" -v
+
+      - name: Build native WebView2 desktop shell
+        run: >
+          dotnet publish windows/GoldVMManager/GoldVMManager.csproj
+          -c Release -r win-x64 --self-contained true
+          -o build/win-shell
+
+      - name: Assemble portable Windows bundle
+        run: >
+          python -B windows/build_windows_bundle.py
+          --output dist/GoldVMManager
+          --shell-exe build/win-shell/GoldVMManager.exe
+
+      - name: Upload Windows portable bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: gold-vm-manager-windows-x64
+          path: dist/GoldVMManager

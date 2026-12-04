@@ -20,10 +20,16 @@ import urllib.parse
 import urllib.request
 import uuid
 
-import host_artifacts
-import host_tools
 import managed_registry as registry
-import quarantine_policy
+import platform_compat as pcompat
+if not pcompat.IS_WINDOWS:
+    import host_artifacts
+    import host_tools
+    import quarantine_policy
+else:
+    host_artifacts = None  # type: ignore[assignment]
+    host_tools = None  # type: ignore[assignment]
+    quarantine_policy = None  # type: ignore[assignment]
 
 
 class DebianArtifactError(ValueError):
@@ -43,6 +49,7 @@ class PinnedArtifact:
     sha256: str
     filename: str
     allowed_hosts: tuple[str, ...]
+    hash_algo: str = 'sha256'
 
 
 DEBIAN_13_IMAGE = PinnedArtifact(
@@ -55,6 +62,17 @@ DEBIAN_13_IMAGE = PinnedArtifact(
     allowed_hosts=('cloud.debian.org', 'cdimage.debian.org', 'deb.debian.org', 'ftp.acc.umu.se', '.ftp.acc.umu.se'),
 )
 
+DEBIAN_13_IMAGE_AMD64 = PinnedArtifact(
+    key='debian-13-genericcloud-amd64',
+    version='13-trixie-20261130-2678',
+    url='https://cloud.debian.org/images/cloud/trixie/20261130-2678/debian-13-genericcloud-amd64-20261130-2678.qcow2',
+    size_bytes=343998464,
+    sha256='f5bb8e84eb2b99de53f38b2cfaad68364bdcebace3007235c367678f03b628d18b09fc20ee214c25c85a6f3e6eb4cdb68fce9978337e8939ca1f35d76ecf8407',
+    filename='debian-13-genericcloud-amd64-20261130-2678.qcow2',
+    allowed_hosts=('cloud.debian.org', 'cdimage.debian.org', 'deb.debian.org', 'ftp.acc.umu.se', '.ftp.acc.umu.se'),
+    hash_algo='sha512',
+)
+
 MIHOMO_LINUX_ARM64 = PinnedArtifact(
     key='mihomo-linux-arm64',
     version='v1.19.34',
@@ -64,6 +82,61 @@ MIHOMO_LINUX_ARM64 = PinnedArtifact(
     filename='mihomo-linux-arm64-v1.19.34.gz',
     allowed_hosts=('github.com', 'release-assets.githubusercontent.com', 'objects.githubusercontent.com'),
 )
+
+MIHOMO_LINUX_AMD64 = PinnedArtifact(
+    key='mihomo-linux-amd64',
+    version='v1.19.34',
+    url='https://github.com/MetaCubeX/mihomo/releases/download/v1.19.34/mihomo-linux-amd64-v1.19.34.gz',
+    size_bytes=22731319,
+    sha256='223fab877e5795ce780ba39902e5f0b1113c1256ae244a7160f1165e017e9ccc',
+    filename='mihomo-linux-amd64-v1.19.34.gz',
+    allowed_hosts=('github.com', 'release-assets.githubusercontent.com', 'objects.githubusercontent.com'),
+)
+
+GVPROXY_WINDOWS_AMD64 = PinnedArtifact(
+    key='gvproxy-windows-amd64',
+    version='v0.9.1',
+    url='https://github.com/containers/gvisor-tap-vsock/releases/download/v0.9.1/gvproxy-windows.exe',
+    size_bytes=13983232,
+    sha256='67d39fd25bb883814c4d0e6d914d717e3795719a08818c516391f032a2d171dc',
+    filename='gvproxy-windows.exe',
+    allowed_hosts=('github.com', 'release-assets.githubusercontent.com', 'objects.githubusercontent.com'),
+)
+
+
+def active_engine_name() -> str:
+    return 'debian-qemu' if pcompat.IS_WINDOWS else 'debian-vz'
+
+
+def active_guest_arch() -> str:
+    return 'amd64' if pcompat.IS_WINDOWS else 'arm64'
+
+
+def active_guest_os() -> str:
+    return f'debian-13-{active_guest_arch()}'
+
+
+def active_disk_format() -> str:
+    return 'qcow2' if pcompat.IS_WINDOWS else 'raw'
+
+
+def active_disk_filename(disk_format: str | None = None) -> str:
+    fmt = disk_format or active_disk_format()
+    return 'disk.qcow2' if fmt == 'qcow2' else 'disk.raw'
+
+
+def select_debian_image(arch: str | None = None) -> PinnedArtifact:
+    target = arch or active_guest_arch()
+    if target == 'amd64':
+        return DEBIAN_13_IMAGE_AMD64
+    return DEBIAN_13_IMAGE
+
+
+def select_mihomo_linux(arch: str | None = None) -> PinnedArtifact:
+    target = arch or active_guest_arch()
+    if target == 'amd64':
+        return MIHOMO_LINUX_AMD64
+    return MIHOMO_LINUX_ARM64
 
 ANTHROPIC_APT_GPG_FPR = '31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE'
 PINYIN_PACKAGES = ('fcitx5', 'fcitx5-pinyin', 'fcitx5-frontend-gtk3', 'fcitx5-frontend-gtk4')
@@ -120,12 +193,18 @@ def pinned_urlopen(artifact: PinnedArtifact, *, timeout: int = 180, proxy_port: 
     return opener.open(req, timeout=timeout)
 
 
-def sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
+def hash_file(path: Path, algo: str = 'sha256') -> str:
+    if algo not in ('sha256', 'sha512'):
+        raise ValueError(f'Unsupported hash algorithm: {algo}')
+    h = hashlib.new(algo)
     with path.open('rb') as stream:
         for chunk in iter(lambda: stream.read(1024 * 1024), b''):
             h.update(chunk)
     return h.hexdigest()
+
+
+def sha256_file(path: Path) -> str:
+    return hash_file(path, 'sha256')
 
 
 def copy_staged_verified(staged_src: Path, dst_dir: Path, expected: PinnedArtifact) -> Path:
@@ -139,7 +218,7 @@ def copy_staged_verified(staged_src: Path, dst_dir: Path, expected: PinnedArtifa
     os.close(fd)
     tmp = Path(tmp_name)
     try:
-        h = hashlib.sha256()
+        h = hashlib.new(expected.hash_algo)
         total = 0
         with src.open('rb') as fin, tmp.open('wb') as fout:
             while True:
@@ -155,9 +234,11 @@ def copy_staged_verified(staged_src: Path, dst_dir: Path, expected: PinnedArtifa
             os.fsync(fout.fileno())
         if total != expected.size_bytes or h.hexdigest() != expected.sha256:
             raise DebianArtifactError(f'{expected.key}_digest_mismatch', '本地制品校验和不匹配，已拒绝使用')
-        os.chmod(tmp, 0o600)
+        pcompat.harden_private_path(tmp, is_dir=False)
         final_path = dst_dir / expected.filename
         os.replace(str(tmp), str(final_path))
+        if pcompat.IS_WINDOWS:
+            pcompat.harden_private_path(final_path, is_dir=False)
         registry.sync_directory(dst_dir)
         return final_path
     finally:
@@ -171,10 +252,13 @@ def copy_staged_verified(staged_src: Path, dst_dir: Path, expected: PinnedArtifa
 def _verify_regular_owned(path: Path, *, executable: bool = False) -> os.stat_result:
     registry.safe_path(path, must_exist=True)
     info = path.lstat()
-    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
         raise DebianArtifactError('unsafe_file', '文件权限或归属不符合安全要求')
-    if executable and not (info.st_mode & stat.S_IXUSR):
-        raise DebianArtifactError('not_executable', '目标可执行文件缺少运行权限')
+    if not pcompat.IS_WINDOWS:
+        if info.st_uid != os.getuid():
+            raise DebianArtifactError('unsafe_file', '文件权限或归属不符合安全要求')
+        if executable and not (info.st_mode & stat.S_IXUSR):
+            raise DebianArtifactError('not_executable', '目标可执行文件缺少运行权限')
     return info
 
 
@@ -327,8 +411,186 @@ def locate_gvproxy(state_dir: Path, *, full_verify: bool = False, require_execut
     return None
 
 
-def ensure_debian_gvproxy(state_dir: Path, *, allow_download: bool = False) -> Path:
-    """Ensure a Red Hat verified, owner-executable gvproxy copy exists in debian/bin/gvproxy."""
+def _windows_bundle_roots(source_dir: Path | None, state_dir: Path) -> list[Path]:
+    """Return candidate directories for bundled or installed Windows tools."""
+    roots: list[Path] = []
+    roots.append(debian_root(state_dir) / 'bin')
+    if source_dir is not None:
+        src = Path(source_dir).resolve()
+        roots.append(src / 'bin')
+        roots.append(src.parent / 'bin')
+    if pcompat.IS_WINDOWS:
+        pf = Path(os.environ.get('ProgramFiles', r'C:\Program Files'))
+        roots.extend([pf / 'qemu', pf / 'TigerVNC'])
+    return roots
+
+
+def locate_qemu_binary(state_dir: Path, *, source_dir: Path | None = None) -> Path | None:
+    """Locate qemu-system-x86_64.exe from bundled app/state dirs or Program Files."""
+    names = ('qemu-system-x86_64.exe',) if pcompat.IS_WINDOWS else ('qemu-system-x86_64',)
+    for root in _windows_bundle_roots(source_dir, state_dir):
+        for sub in (root, root / 'qemu'):
+            for name in names:
+                cand = sub / name
+                if cand.is_file() and not pcompat.is_reparse_or_symlink(cand):
+                    return cand.resolve()
+    return None
+
+
+def locate_qemu_img_binary(state_dir: Path, *, source_dir: Path | None = None) -> Path | None:
+    """Locate qemu-img.exe alongside qemu-system-x86_64.exe."""
+    qemu = locate_qemu_binary(state_dir, source_dir=source_dir)
+    name = 'qemu-img.exe' if pcompat.IS_WINDOWS else 'qemu-img'
+    if qemu is not None:
+        sibling = qemu.parent / name
+        if sibling.is_file() and not pcompat.is_reparse_or_symlink(sibling):
+            return sibling
+    for root in _windows_bundle_roots(source_dir, state_dir):
+        for sub in (root, root / 'qemu'):
+            cand = sub / name
+            if cand.is_file() and not pcompat.is_reparse_or_symlink(cand):
+                return cand.resolve()
+    return None
+
+
+def locate_ovmf_firmware(state_dir: Path, *, source_dir: Path | None = None) -> tuple[Path, Path] | None:
+    """Locate (OVMF_CODE, OVMF_VARS_template) firmware pair shipped with QEMU."""
+    search_dirs: list[Path] = []
+    qemu = locate_qemu_binary(state_dir, source_dir=source_dir)
+    if qemu is not None:
+        search_dirs.extend([
+            qemu.parent / 'share',
+            qemu.parent / 'share' / 'qemu',
+            qemu.parent.parent / 'share' / 'qemu',
+            qemu.parent / 'ovmf',
+        ])
+    for root in _windows_bundle_roots(source_dir, state_dir):
+        search_dirs.extend([root / 'ovmf', root / 'qemu' / 'share'])
+
+    pairs = (
+        ('edk2-x86_64-code.fd', 'edk2-i386-vars.fd'),
+        ('OVMF_CODE.fd', 'OVMF_VARS.fd'),
+    )
+    for d in search_dirs:
+        if not d.is_dir():
+            continue
+        for code_name, vars_name in pairs:
+            code = d / code_name
+            vtmp = d / vars_name
+            if (code.is_file() and not pcompat.is_reparse_or_symlink(code)
+                    and vtmp.is_file() and not pcompat.is_reparse_or_symlink(vtmp)):
+                return code.resolve(), vtmp.resolve()
+    return None
+
+
+def locate_tigervnc_windows(state_dir: Path, *, source_dir: Path | None = None) -> Path | None:
+    """Locate Windows TigerVNC vncviewer.exe from bundled app/state dirs or Program Files."""
+    for root in _windows_bundle_roots(source_dir, state_dir):
+        for sub in (root, root / 'tigervnc'):
+            cand = sub / 'vncviewer.exe'
+            if cand.is_file() and not pcompat.is_reparse_or_symlink(cand):
+                return cand.resolve()
+    return None
+
+
+def _windows_gvproxy_matches_pin(path: Path) -> bool:
+    try:
+        info = _verify_regular_owned(path, executable=False)
+        if info.st_size != GVPROXY_WINDOWS_AMD64.size_bytes:
+            return False
+        return sha256_file(path) == GVPROXY_WINDOWS_AMD64.sha256
+    except (ValueError, OSError, DebianArtifactError):
+        return False
+
+
+def locate_gvproxy_windows(state_dir: Path, *, source_dir: Path | None = None) -> Path | None:
+    """Locate a SHA-256-pinned official gvproxy-windows.exe binary."""
+    candidates: list[Path] = []
+    for root in _windows_bundle_roots(source_dir, state_dir):
+        for name in ('gvproxy-windows.exe', 'gvproxy.exe'):
+            cand = root / name
+            if cand.is_file() and not pcompat.is_reparse_or_symlink(cand):
+                candidates.append(cand.resolve())
+    for cand in candidates:
+        if _windows_gvproxy_matches_pin(cand):
+            return cand
+    return None
+
+
+def ensure_windows_gvproxy(
+    state_dir: Path,
+    *,
+    source_dir: Path | None = None,
+    allow_download: bool = False,
+    proxy_port: int | None = None,
+) -> Path:
+    """Ensure a SHA-256-verified official gvproxy-windows.exe exists under state_dir/debian/bin/."""
+    bin_dir = debian_root(state_dir) / 'bin'
+    registry.private_dir(debian_root(state_dir))
+    registry.private_dir(bin_dir)
+    target = bin_dir / GVPROXY_WINDOWS_AMD64.filename
+
+    if target.is_file() and not pcompat.is_reparse_or_symlink(target) and _windows_gvproxy_matches_pin(target):
+        return target
+
+    bundled = locate_gvproxy_windows(state_dir, source_dir=source_dir)
+    if bundled is not None:
+        return copy_staged_verified(bundled, bin_dir, GVPROXY_WINDOWS_AMD64)
+
+    if not allow_download:
+        raise DebianArtifactError('gvproxy_missing', '缺少经过 SHA-256 校验的官方 Windows gvproxy 后端')
+
+    fd, tmp_name = tempfile.mkstemp(prefix='.gvproxy-win-', suffix='.exe.part', dir=str(bin_dir))
+    os.close(fd)
+    tmp_exe = Path(tmp_name)
+    try:
+        with pinned_urlopen(GVPROXY_WINDOWS_AMD64, timeout=180, proxy_port=proxy_port) as resp, tmp_exe.open('wb') as out:
+            h = hashlib.sha256()
+            total = 0
+            while True:
+                chunk = resp.read(256 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > GVPROXY_WINDOWS_AMD64.size_bytes + 1024:
+                    raise DebianArtifactError('gvproxy_size_exceeded', 'gvproxy 下载体积超出预期')
+                h.update(chunk)
+                out.write(chunk)
+            out.flush()
+            os.fsync(out.fileno())
+        if total != GVPROXY_WINDOWS_AMD64.size_bytes or h.hexdigest() != GVPROXY_WINDOWS_AMD64.sha256:
+            raise DebianArtifactError('gvproxy_digest_mismatch', 'gvproxy 下载校验和不匹配，已拒绝使用')
+        pcompat.harden_private_path(tmp_exe, is_dir=False)
+        os.replace(str(tmp_exe), str(target))
+        if pcompat.IS_WINDOWS:
+            pcompat.harden_private_path(target, is_dir=False)
+        registry.sync_directory(bin_dir)
+        registry.write_private(bin_dir / 'gvproxy-windows.receipt.json', {
+            'version': GVPROXY_WINDOWS_AMD64.version,
+            'sha256': GVPROXY_WINDOWS_AMD64.sha256,
+            'size_bytes': GVPROXY_WINDOWS_AMD64.size_bytes,
+        })
+        return target
+    finally:
+        if tmp_exe.exists():
+            try:
+                tmp_exe.unlink()
+            except OSError:
+                pass
+
+
+def ensure_debian_gvproxy(
+    state_dir: Path,
+    *,
+    allow_download: bool = False,
+    source_dir: Path | None = None,
+    proxy_port: int | None = None,
+) -> Path:
+    """Ensure a verified gvproxy binary exists for the current host OS."""
+    if pcompat.IS_WINDOWS:
+        return ensure_windows_gvproxy(
+            state_dir, source_dir=source_dir, allow_download=allow_download, proxy_port=proxy_port
+        )
     state_dir = Path(state_dir)
     bin_dir = debian_root(state_dir) / 'bin'
     registry.private_dir(debian_root(state_dir))
@@ -388,42 +650,44 @@ def ensure_mihomo_linux(
     allow_download: bool = False,
     staged_gz: Path | None = None,
     proxy_port: int | None = None,
+    arch: str | None = None,
 ) -> Path:
-    """Verify and unpack the pinned official Mihomo Linux ARM64 binary."""
+    """Verify and unpack the pinned official Mihomo Linux binary for the target guest arch."""
+    artifact = select_mihomo_linux(arch)
     cdir = cache_dir(state_dir)
     registry.private_dir(debian_root(state_dir))
     registry.private_dir(cdir)
-    target = cdir / 'mihomo-linux-arm64'
-    receipt_path = cdir / 'mihomo-linux-arm64.json'
+    target = cdir / artifact.key
+    receipt_path = cdir / (artifact.key + '.json')
 
-    if target.is_file() and not target.is_symlink() and receipt_path.is_file():
+    if target.is_file() and not pcompat.is_reparse_or_symlink(target) and receipt_path.is_file():
         try:
             rec = registry.read_private(receipt_path)
             if (isinstance(rec, dict)
-                    and rec.get('archive_sha256') == MIHOMO_LINUX_ARM64.sha256
-                    and rec.get('version') == MIHOMO_LINUX_ARM64.version
+                    and rec.get('archive_sha256') == artifact.sha256
+                    and rec.get('version') == artifact.version
                     and rec.get('binary_sha256') == sha256_file(target)):
-                _verify_regular_owned(target, executable=True)
+                _verify_regular_owned(target, executable=not pcompat.IS_WINDOWS)
                 return target
         except (ValueError, OSError, DebianArtifactError):
             pass
 
-    archive = cdir / MIHOMO_LINUX_ARM64.filename
+    archive = cdir / artifact.filename
     if staged_gz is not None:
         try:
-            archive = copy_staged_verified(staged_gz, cdir, MIHOMO_LINUX_ARM64)
+            archive = copy_staged_verified(staged_gz, cdir, artifact)
         except DebianArtifactError as exc:
             raise DebianArtifactError('mihomo_digest_mismatch', str(exc)) from None
-    elif not (archive.is_file() and not archive.is_symlink()
-              and archive.stat().st_size == MIHOMO_LINUX_ARM64.size_bytes
-              and sha256_file(archive) == MIHOMO_LINUX_ARM64.sha256):
+    elif not (archive.is_file() and not pcompat.is_reparse_or_symlink(archive)
+              and archive.stat().st_size == artifact.size_bytes
+              and sha256_file(archive) == artifact.sha256):
         if not allow_download:
-            raise DebianArtifactError('mihomo_missing', '缺少已校验的 Linux ARM64 Mihomo 核心文件')
+            raise DebianArtifactError('mihomo_missing', f'缺少已校验的 Linux {arch or active_guest_arch()} Mihomo 核心文件')
         fd, tmp_name = tempfile.mkstemp(prefix='.mihomo-', suffix='.gz.part', dir=str(cdir))
         os.close(fd)
         tmp_gz = Path(tmp_name)
         try:
-            with pinned_urlopen(MIHOMO_LINUX_ARM64, timeout=120, proxy_port=proxy_port) as resp, tmp_gz.open('wb') as out:
+            with pinned_urlopen(artifact, timeout=120, proxy_port=proxy_port) as resp, tmp_gz.open('wb') as out:
                 h = hashlib.sha256()
                 total = 0
                 while True:
@@ -431,15 +695,15 @@ def ensure_mihomo_linux(
                     if not chunk:
                         break
                     total += len(chunk)
-                    if total > MIHOMO_LINUX_ARM64.size_bytes + 1024:
+                    if total > artifact.size_bytes + 1024:
                         raise DebianArtifactError('mihomo_size_exceeded', 'Mihomo 下载体积超出预期')
                     h.update(chunk)
                     out.write(chunk)
                 out.flush()
                 os.fsync(out.fileno())
-            if total != MIHOMO_LINUX_ARM64.size_bytes or h.hexdigest() != MIHOMO_LINUX_ARM64.sha256:
+            if total != artifact.size_bytes or h.hexdigest() != artifact.sha256:
                 raise DebianArtifactError('mihomo_digest_mismatch', 'Mihomo 下载校验和不匹配，已拒绝使用')
-            os.chmod(tmp_gz, 0o600)
+            pcompat.harden_private_path(tmp_gz, is_dir=False)
             os.replace(str(tmp_gz), str(archive))
         finally:
             if tmp_gz.exists():
@@ -456,12 +720,17 @@ def ensure_mihomo_linux(
             shutil.copyfileobj(gz, out, length=512 * 1024)
             out.flush()
             os.fsync(out.fileno())
-        os.chmod(tmp_bin, 0o700)
+        if not pcompat.IS_WINDOWS:
+            os.chmod(tmp_bin, 0o700)
+        else:
+            pcompat.harden_private_path(tmp_bin, is_dir=False)
         os.replace(str(tmp_bin), str(target))
+        if pcompat.IS_WINDOWS:
+            pcompat.harden_private_path(target, is_dir=False)
         registry.sync_directory(cdir)
         registry.write_private(receipt_path, {
-            'version': MIHOMO_LINUX_ARM64.version,
-            'archive_sha256': MIHOMO_LINUX_ARM64.sha256,
+            'version': artifact.version,
+            'archive_sha256': artifact.sha256,
             'binary_sha256': sha256_file(target),
             'size_bytes': target.stat().st_size,
         })
@@ -478,28 +747,54 @@ def apfs_clone_file(src: Path, dst: Path) -> None:
     """Copy a disk image using APFS copy-on-write (cp -c) with safe fallback."""
     src = registry.safe_path(src, must_exist=True)
     registry.safe_path(dst, must_exist=False)
+    if not pcompat.IS_WINDOWS:
+        res = subprocess.run(
+            ['/bin/cp', '-c', str(src), str(dst)],
+            stdin=subprocess.DEVNULL, capture_output=True, timeout=60, check=False,
+        )
+        if res.returncode != 0:
+            shutil.copyfile(src, dst)
+        os.chmod(dst, 0o600)
+        return
+    shutil.copyfile(src, dst)
+    pcompat.harden_private_path(dst, is_dir=False)
+
+
+def qcow2_create_overlay(
+    backing_qcow2: Path,
+    dst_qcow2: Path,
+    *,
+    qemu_img_bin: Path,
+) -> None:
+    """Create an instant copy-on-write qcow2 overlay backed by an immutable golden generation."""
+    backing_qcow2 = registry.safe_path(backing_qcow2, must_exist=True)
+    registry.safe_path(dst_qcow2, must_exist=False)
     res = subprocess.run(
-        ['/bin/cp', '-c', str(src), str(dst)],
-        stdin=subprocess.DEVNULL, capture_output=True, timeout=60, check=False,
+        [str(qemu_img_bin), 'create', '-f', 'qcow2', '-F', 'qcow2', '-b', str(backing_qcow2), str(dst_qcow2)],
+        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60, check=False,
+        **pcompat.popen_hidden_kwargs(),
     )
     if res.returncode != 0:
-        shutil.copyfile(src, dst)
-    os.chmod(dst, 0o600)
+        raise DebianArtifactError('qcow2_clone_failed', '无法基于母镜像创建 qcow2 写时复制磁盘')
+    pcompat.harden_private_path(dst_qcow2, is_dir=False)
 
 
 def resolve_active_golden(state_dir: Path) -> tuple[Path, Path, dict] | None:
     """Return (disk_path, efi_path, meta) from a single immutable published generation."""
     gdir = golden_dir(state_dir)
     current_file = gdir / 'current.json'
-    if current_file.is_file() and not current_file.is_symlink():
+    if current_file.is_file() and not pcompat.is_reparse_or_symlink(current_file):
         try:
             cur = registry.read_private(current_file)
             if isinstance(cur, dict) and cur.get('version') == 1 and GEN_ID_RE.fullmatch(str(cur.get('generation', ''))):
                 gen_dir = gdir / 'releases' / cur['generation']
-                disk = gen_dir / 'disk.raw'
-                efi = gen_dir / 'efi-vars.bin'
                 meta = registry.read_private(gen_dir / 'template.json')
-                if disk.is_file() and efi.is_file() and isinstance(meta, dict):
+                if not isinstance(meta, dict):
+                    return None
+                disk_fmt = str(meta.get('disk_format') or 'raw')
+                disk = gen_dir / active_disk_filename(disk_fmt)
+                efi = gen_dir / 'efi-vars.bin'
+                if disk.is_file() and efi.is_file():
                     return disk, efi, meta
         except (ValueError, OSError):
             return None
@@ -507,7 +802,7 @@ def resolve_active_golden(state_dir: Path) -> tuple[Path, Path, dict] | None:
     # Backwards-compat read for pre-generational golden/disk.raw layout.
     disk = gdir / 'disk.raw'
     efi = gdir / 'efi-vars.bin'
-    if disk.is_file() and not disk.is_symlink() and efi.is_file() and not efi.is_symlink():
+    if disk.is_file() and not pcompat.is_reparse_or_symlink(disk) and efi.is_file() and not pcompat.is_reparse_or_symlink(efi):
         try:
             meta = registry.read_private(gdir / 'template.json')
         except (ValueError, OSError):
@@ -517,9 +812,10 @@ def resolve_active_golden(state_dir: Path) -> tuple[Path, Path, dict] | None:
             meta = {
                 'version': 1,
                 'os': 'debian-13-arm64',
+                'disk_format': 'raw',
                 'label': 'Debian 13 ARM64',
                 'logical_gib': round(st.st_size / (1024 ** 3), 1),
-                'allocated_mib': round((st.st_blocks * 512) / (1024 * 1024), 1),
+                'allocated_mib': pcompat.allocated_disk_mib(disk),
                 'features': {},
             }
         return disk, efi, meta
@@ -531,18 +827,30 @@ def import_golden_template(
     source_disk: Path,
     source_efi: Path,
     *,
-    label: str = 'Debian 13 ARM64 + Claude Desktop + Chromium',
+    label: str | None = None,
     features: dict | None = None,
+    disk_format: str | None = None,
+    guest_os: str | None = None,
+    logical_gib_override: float | None = None,
 ) -> dict:
     """Publish a golden template into a fresh immutable generation directory and atomically
     flip golden/current.json under state_lock. Previous generation stays intact on failure.
     """
     src_disk = registry.safe_path(Path(source_disk), must_exist=True)
     src_efi = registry.safe_path(Path(source_efi), must_exist=True)
-    if not src_disk.is_file() or src_disk.stat().st_size < 512 * 1024 * 1024:
+    fmt = disk_format or ('qcow2' if src_disk.suffix.lower() == '.qcow2' else 'raw')
+    if fmt not in ('raw', 'qcow2'):
+        raise DebianArtifactError('invalid_disk_format', '不支持的母镜像磁盘格式')
+    min_disk_bytes = (64 * 1024 * 1024) if fmt == 'qcow2' else (512 * 1024 * 1024)
+    if not src_disk.is_file() or src_disk.stat().st_size < min_disk_bytes:
         raise DebianArtifactError('invalid_golden_disk', '母镜像磁盘文件无效或过小')
     if not src_efi.is_file() or src_efi.stat().st_size < 4096:
         raise DebianArtifactError('invalid_golden_efi', '母镜像 EFI 变量文件无效')
+
+    target_os = guest_os or active_guest_os()
+    if label is None:
+        arch_label = 'AMD64' if target_os.endswith('amd64') else 'ARM64'
+        label = f'Debian 13 {arch_label} + Claude Desktop + Chromium'
 
     gdir = golden_dir(state_dir)
     releases_dir = gdir / 'releases'
@@ -554,20 +862,25 @@ def import_golden_template(
     gen_dir = releases_dir / gen_id
     registry.private_dir(gen_dir)
     try:
-        dst_disk = gen_dir / 'disk.raw'
+        dst_disk = gen_dir / active_disk_filename(fmt)
         dst_efi = gen_dir / 'efi-vars.bin'
         apfs_clone_file(src_disk, dst_disk)
         shutil.copyfile(src_efi, dst_efi)
-        os.chmod(dst_efi, 0o600)
+        pcompat.harden_private_path(dst_efi, is_dir=False)
         registry.sync_directory(gen_dir)
 
         disk_stat = dst_disk.stat()
-        allocated_mib = round((disk_stat.st_blocks * 512) / (1024 * 1024), 1)
-        logical_gib = round(disk_stat.st_size / (1024 ** 3), 1)
+        allocated_mib = pcompat.allocated_disk_mib(dst_disk)
+        logical_gib = (
+            round(float(logical_gib_override), 1)
+            if logical_gib_override is not None
+            else round(disk_stat.st_size / (1024 ** 3), 1)
+        )
         meta = {
             'version': 1,
             'generation': gen_id,
-            'os': 'debian-13-arm64',
+            'os': target_os,
+            'disk_format': fmt,
             'label': str(label)[:120],
             'logical_gib': logical_gib,
             'allocated_mib': allocated_mib,
@@ -606,31 +919,62 @@ def import_golden_template(
 
 
 def golden_status(state_dir: Path, *, source_dir: Path | None = None) -> dict:
-    """Return read-only readiness summary for the Debian native VZ engine."""
+    """Return read-only readiness summary for the Debian native engine (macOS VZ or Windows QEMU)."""
     active = resolve_active_golden(state_dir)
     template_meta = active[2] if active is not None else None
 
-    mihomo_path = cache_dir(state_dir) / 'mihomo-linux-arm64'
+    mihomo_art = select_mihomo_linux()
+    mihomo_path = cache_dir(state_dir) / mihomo_art.key
     mihomo_ready = False
-    if mihomo_path.is_file() and not mihomo_path.is_symlink():
+    if mihomo_path.is_file() and not pcompat.is_reparse_or_symlink(mihomo_path):
         try:
-            rec = registry.read_private(cache_dir(state_dir) / 'mihomo-linux-arm64.json')
-            mihomo_ready = bool(isinstance(rec, dict) and rec.get('version') == MIHOMO_LINUX_ARM64.version)
+            rec = registry.read_private(cache_dir(state_dir) / (mihomo_art.key + '.json'))
+            mihomo_ready = bool(isinstance(rec, dict) and rec.get('version') == mihomo_art.version)
         except (ValueError, OSError):
             mihomo_ready = False
+
+    if pcompat.IS_WINDOWS:
+        qemu = locate_qemu_binary(state_dir, source_dir=source_dir)
+        qemu_img = locate_qemu_img_binary(state_dir, source_dir=source_dir)
+        ovmf = locate_ovmf_firmware(state_dir, source_dir=source_dir)
+        whpx = pcompat.check_whpx_available()
+        gvproxy = locate_gvproxy_windows(state_dir, source_dir=source_dir)
+        viewer = locate_tigervnc_windows(state_dir, source_dir=source_dir)
+        helper_ready = bool(qemu is not None and qemu_img is not None and ovmf is not None)
+        return {
+            'engine': 'debian-qemu',
+            'platform': 'windows',
+            'guest_arch': active_guest_arch(),
+            'golden_ready': bool(template_meta is not None),
+            'template': template_meta,
+            'helper_ready': helper_ready,
+            'helper_source_present': helper_ready,
+            'qemu_ready': qemu is not None and qemu_img is not None,
+            'ovmf_ready': ovmf is not None,
+            'whpx_available': whpx,
+            'viewer_ready': viewer is not None,
+            'gvproxy_ready': gvproxy is not None,
+            'mihomo_ready': mihomo_ready,
+            'mihomo_version': mihomo_art.version,
+            'debian_version': select_debian_image().version,
+            'tart_required': False,
+        }
 
     helper_bin = debian_root(state_dir) / 'bin' / HELPER_NAME
     helper_ready = helper_bin.is_file() and not helper_bin.is_symlink() and os.access(helper_bin, os.X_OK)
     gvproxy = locate_gvproxy(state_dir, full_verify=False, require_executable=False)
 
     return {
+        'engine': 'debian-vz',
+        'platform': 'macos',
+        'guest_arch': 'arm64',
         'golden_ready': bool(template_meta is not None),
         'template': template_meta,
         'helper_ready': helper_ready,
         'helper_source_present': bool(source_dir and (Path(source_dir) / HELPER_SOURCE).is_file()),
         'gvproxy_ready': gvproxy is not None,
         'mihomo_ready': mihomo_ready,
-        'mihomo_version': MIHOMO_LINUX_ARM64.version,
+        'mihomo_version': mihomo_art.version,
         'debian_version': DEBIAN_13_IMAGE.version,
         'tart_required': False,
     }

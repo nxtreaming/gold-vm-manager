@@ -47,6 +47,9 @@ saved-state/
 
 # Private application/controller state and guest payloads.
 GoldVMManager/
+!/windows/GoldVMManager/
+/windows/GoldVMManager/bin/
+/windows/GoldVMManager/obj/
 Gold*Network/
 /environments/
 /build-jobs/
@@ -80,6 +83,7 @@ shares.last-start.json
 !/examples/vpn/clash.yaml
 # Public build automation, not a VPN configuration.
 !/.github/workflows/update-usage-days.yml
+!/.github/workflows/build-windows.yml
 *.local.json
 .env
 .env.*

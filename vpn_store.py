@@ -7,7 +7,6 @@ own VMs (store_saved); that is still the person's explicit choice.
 """
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
-import fcntl
 import hashlib
 import hmac
 import json
@@ -17,11 +16,15 @@ from pathlib import Path
 import re
 import stat
 import subprocess
+import sys
 from typing import Optional
 import time
 import unicodedata
 import uuid
 
+import platform_compat as pcompat
+if not pcompat.IS_WINDOWS:
+    import fcntl
 from vpn_config import (MAX_INPUT_BYTES, SUPPORTED_TYPES, VPNConfigurationError,
                         _hostname, _NAME_WARNING, _PIN_WARNING, _POLICY_WARNING,
                         _public_ipv4, _WARNINGS, parse_submission)
@@ -33,7 +36,7 @@ _MAX_RECORD_BYTES = MAX_CONFIG_BYTES + 16 * 1024
 _MAX_YAML_PATH_BYTES = 4096
 _ID = re.compile(r'[0-9a-f]{32}\Z')
 _HEX256 = re.compile(r'[0-9a-f]{64}\Z')
-_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+_DIR_FLAGS = os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0) | getattr(os, 'O_NOFOLLOW', 0)
 _VERSION = 2
 _CONSENT = 'explicit_user_submission'
 _RECORD_KEYS = {'version', 'configuration_id', 'created_unix', 'consent',
@@ -93,12 +96,21 @@ def resolve_public_hostname(host):
     """Opt-in DNS only; query a fully qualified hostname in a bounded helper."""
     _need(_hostname(host), 'VPN 服务器域名无效')
     try:
-        result = subprocess.run(
-            ['/usr/bin/python3', '-I', '-B', '-c', _RESOLVE],
-            input=json.dumps(host.lower()).encode('ascii'), stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL, timeout=12, cwd='/',
-            env={'PATH': '/usr/bin:/bin', 'PYTHONNOUSERSITE': '1', 'PYTHONDONTWRITEBYTECODE': '1'},
-        )
+        if pcompat.IS_WINDOWS:
+            result = subprocess.run(
+                [sys.executable, '-I', '-B', '-c', _RESOLVE],
+                input=json.dumps(host.lower()).encode('ascii'), stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL, timeout=12,
+                env=pcompat.clean_subprocess_env(),
+                **pcompat.popen_hidden_kwargs(),
+            )
+        else:
+            result = subprocess.run(
+                ['/usr/bin/python3', '-I', '-B', '-c', _RESOLVE],
+                input=json.dumps(host.lower()).encode('ascii'), stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL, timeout=12, cwd='/',
+                env={'PATH': '/usr/bin:/bin', 'PYTHONNOUSERSITE': '1', 'PYTHONDONTWRITEBYTECODE': '1'},
+            )
         _need(result.returncode == 0 and len(result.stdout) <= 4096, _DNS_ERROR)
         answers = json.loads(result.stdout)
         _need(type(answers) is list and 1 <= len(answers) <= 16, _DNS_ERROR)
@@ -191,6 +203,8 @@ def _open_root(state, *, create=False):
 
 
 def _same_root(state, fd):
+    if pcompat.IS_WINDOWS:
+        return
     current = _open_root(state)
     try:
         _need(_inode(os.fstat(current)) == _inode(os.fstat(fd)), _UNSAFE_DIR)
@@ -201,6 +215,21 @@ def _same_root(state, fd):
 @contextmanager
 def _locked_root(state_dir, *, create=False, exclusive=False):
     state = Path(state_dir)
+    if pcompat.IS_WINDOWS:
+        _need(state.is_absolute() and state.name and '..' not in state.parts and not str(state).startswith('\\\\'), _UNSAFE_DIR)
+        for parent in reversed((state,) + tuple(state.parents)):
+            _need(not pcompat.is_reparse_or_symlink(parent), _UNSAFE_DIR)
+        root = state / 'vpn-inputs'
+        if create:
+            state.mkdir(parents=True, exist_ok=True)
+            pcompat.harden_private_path(state, is_dir=True)
+            root.mkdir(parents=True, exist_ok=True)
+            pcompat.harden_private_path(root, is_dir=True)
+        else:
+            _need(root.is_dir() and not pcompat.is_reparse_or_symlink(root), _MISSING)
+        with pcompat.file_lock(root / '.store.lock', blocking=True):
+            yield state, root
+        return
     _need(state.anchor == '/' and state.name and '..' not in state.parts, _UNSAFE_DIR)
     fd = _open_root(state, create=create)
     try:
@@ -287,7 +316,33 @@ def _same_yaml_path(parts, ancestry, expected):
               _UNSAFE_YAML)
 
 
+def _read_yaml_path_windows(path):
+    _need(type(path) is str and len(path) <= _MAX_YAML_PATH_BYTES, _YAML_PATH)
+    _need(not any(unicodedata.category(c) in {'Cc', 'Cf', 'Cs', 'Zl', 'Zp'} for c in path)
+          and len(path.encode('utf-8')) <= _MAX_YAML_PATH_BYTES, _YAML_PATH)
+    _need(not path.startswith('\\\\') and not path.startswith('//')
+          and len(path) >= 4 and path[0].isalpha() and path[1] == ':' and path[2] in ('\\', '/'), _YAML_PATH)
+    p = Path(path)
+    _need('..' not in p.parts and p.suffix.lower() in {'.yaml', '.yml'}, _YAML_PATH)
+    try:
+        for parent in reversed((p,) + tuple(p.parents)):
+            _need(not pcompat.is_reparse_or_symlink(parent), _UNSAFE_YAML)
+        resolved = p.resolve(strict=True)
+        _need(os.path.normcase(str(resolved)) == os.path.normcase(str(p)), _UNSAFE_YAML)
+        st = resolved.lstat()
+        _need(stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and 0 <= st.st_size <= MAX_INPUT_BYTES, _UNSAFE_YAML)
+        raw = resolved.read_bytes()
+        _need(len(raw) == st.st_size and len(raw) <= MAX_INPUT_BYTES, _UNSAFE_YAML)
+        return raw.decode('utf-8')
+    except VPNStoreError:
+        raise
+    except (OSError, UnicodeError):
+        raise VPNStoreError(_UNSAFE_YAML) from None
+
+
 def _read_yaml_path(path):
+    if pcompat.IS_WINDOWS:
+        return _read_yaml_path_windows(path)
     parts = _yaml_path_parts(path)
     name = parts[-1]
     try:
@@ -314,6 +369,20 @@ def _read_yaml_path(path):
 
 
 def _read_record(fd, name):
+    if pcompat.IS_WINDOWS:
+        target = Path(fd) / name
+        _need(not pcompat.is_reparse_or_symlink(target), _UNSAFE_FILE)
+        initial = target.lstat()
+        _need(stat.S_ISREG(initial.st_mode) and initial.st_nlink == 1
+              and 0 <= initial.st_size <= _MAX_RECORD_BYTES, _UNSAFE_FILE)
+        raw = target.read_bytes()
+        _need(len(raw) == initial.st_size, _UNSAFE_FILE)
+        try:
+            record = json.loads(raw.decode('utf-8'), object_pairs_hook=_strict_pairs,
+                                parse_int=_parse_int, parse_float=_parse_float, parse_constant=_invalid_constant)
+        except (ValueError, RecursionError):
+            raise VPNStoreError(_INVALID_RECORD) from None
+        return record, initial
     initial = _entry(fd, name)
     _private_file(initial)
     current = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
@@ -386,6 +455,45 @@ def _publish_record(state, fd, name, record, *, previous=None):
     record['record_digest'] = _record_digest(record)
     raw = _json_bytes(record) + b'\n'
     _need(len(raw) <= _MAX_RECORD_BYTES, '网络配置过大')
+    if pcompat.IS_WINDOWS:
+        root = Path(fd)
+        target = root / name
+        _need(not pcompat.is_reparse_or_symlink(target), _UNSAFE_FILE)
+        if previous is None:
+            try:
+                stage = os.open(str(target), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            except FileExistsError:
+                raise VPNStoreError(_COLLISION) from None
+            try:
+                with os.fdopen(stage, 'wb') as stream:
+                    stream.write(raw)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                pcompat.harden_private_path(target, is_dir=False)
+            except BaseException:
+                try:
+                    target.unlink()
+                except OSError:
+                    pass
+                raise
+            return
+        tmp = root / ('.ticket-' + uuid.uuid4().hex + '.tmp')
+        stage = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            with os.fdopen(stage, 'wb') as stream:
+                stream.write(raw)
+                stream.flush()
+                os.fsync(stream.fileno())
+            pcompat.harden_private_path(tmp, is_dir=False)
+            os.replace(str(tmp), str(target))
+            pcompat.harden_private_path(target, is_dir=False)
+        finally:
+            if tmp.exists():
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+        return
     temp_id = uuid.uuid4().hex
     _need(_opaque_id(temp_id), _UNSAFE_FILE)
     temporary = '.ticket-' + temp_id + '.tmp'

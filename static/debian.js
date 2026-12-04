@@ -49,6 +49,22 @@
 
   // ---------- small helpers ----------
 
+  function isWindowsHost() {
+    return lastData?.engine?.platform === 'windows';
+  }
+
+  function hostName() {
+    return isWindowsHost() ? 'Windows 电脑' : 'Mac';
+  }
+
+  function syncPlatformCopy() {
+    if (!isWindowsHost()) return;
+    const noteTitle = document.querySelector('.sidebar-note strong');
+    if (noteTitle) noteTitle.textContent = '你的 Windows，你的边界。';
+    const headingSub = document.querySelector('.page-heading p');
+    if (headingSub) headingSub.textContent = '每台都是独立的小电脑，彼此隔开，也和你的 Windows 电脑隔开。';
+  }
+
   function el(tag, className, text) {
     const node = document.createElement(tag);
     if (className) node.className = className;
@@ -407,9 +423,11 @@
     radioLinux.type = 'radio';
     radioLinux.name = 'debian-type';
     radioLinux.value = 'linux';
-    radioLinux.checked = !stateError;
+    radioLinux.checked = isWindowsHost() || !stateError;
     radioLinux.disabled = Boolean(stateError);
-    let linuxNote = '几秒建好，比 macOS 虚拟机省内存和磁盘';
+    let linuxNote = isWindowsHost()
+      ? '基于 QEMU + WHPX 隔离运行，几秒克隆建好，独立代理防泄漏'
+      : '几秒建好，比 macOS 虚拟机省内存和磁盘';
     if (stateError) linuxNote = `读取轻量电脑的状态失败，暂时不能新建：${stateError}`;
     else if (!f.goldenReady) linuxNote = f.building ? `运行环境还在准备（${f.build?.progress ?? 0}%），好了才能新建` : '第一次要先准备运行环境，通常几分钟';
     const linuxText = el('span', 'debian-type-text');
@@ -420,11 +438,15 @@
     radioMac.type = 'radio';
     radioMac.name = 'debian-type';
     radioMac.value = 'macos';
-    radioMac.checked = Boolean(stateError);
+    radioMac.checked = !isWindowsHost() && Boolean(stateError);
     const macText = el('span', 'debian-type-text');
     macText.append(el('strong', '', 'macOS 虚拟机（兼容）'));
     optMac.append(radioMac, macText, el('small', '', '完整 macOS，要下载约 20 GB，新建要很久'));
-    typeBox.append(optLinux, optMac);
+    if (isWindowsHost()) {
+      typeBox.append(optLinux);
+    } else {
+      typeBox.append(optLinux, optMac);
+    }
     form.append(typeBox);
 
     const linuxFields = el('div', 'debian-linux-fields');
@@ -619,10 +641,29 @@
     const path = fieldNode({
       name: 'path',
       label: '配置文件路径',
-      placeholder: '/Users/你的用户名/Downloads/clash.yaml',
-      hint: '在 Finder 里选中文件，按 ⌥⌘C 复制路径，再粘贴到这里。文件只在本机检查，不会上传。',
+      placeholder: isWindowsHost() ? 'C:\\Users\\你的用户名\\Downloads\\clash.yaml' : '/Users/你的用户名/Downloads/clash.yaml',
+      hint: isWindowsHost()
+        ? '可点下方“选择 YAML 文件…”，或在资源管理器按 Shift+右键复制路径。文件只在本机检查，不会上传。'
+        : '可点下方“选择 YAML 文件…”，或在 Finder 选中后按 ⌥⌘C 复制路径。文件只在本机检查，不会上传。',
     });
     const pathInput = path.input;
+    const pickYamlBtn = btn('选择 YAML 文件…', 'button button-secondary', async () => {
+      pickYamlBtn.disabled = true;
+      errorEl.hidden = true;
+      try {
+        const picked = await req('/api/debian/pick-file', 'POST', { kind: 'yaml' });
+        if (!picked.cancelled && picked.path) {
+          pathInput.value = picked.path;
+          pathInput.dispatchEvent(new Event('input'));
+        }
+      } catch (err) {
+        errorEl.textContent = err.message;
+        errorEl.hidden = false;
+      } finally {
+        pickYamlBtn.disabled = false;
+      }
+    });
+    path.wrap.append(pickYamlBtn);
 
     const resolveLabel = el('label', 'checkbox-label');
     const resolveInput = el('input', '');
@@ -709,9 +750,10 @@
   }
 
   function openSharesModal(vm) {
+    const host = hostName();
     const { dialog, form, close } = buildDialogShell(
       `「${vm.name}」的共享文件夹`,
-      '把 Mac 上的文件夹共享给这台电脑，在电脑里的位置是 /mnt/shared/<名称>。不会在 Mac 上新建或删除文件夹；改动下次启动时生效。',
+      `把 ${host} 上的文件夹共享给这台电脑，在电脑里的位置是 /mnt/shared/<名称>。不会在 ${host} 上新建或删除文件夹；改动下次启动时生效。`,
     );
 
     const draft = (Array.isArray(vm.shares) ? vm.shares : []).map((s) => ({
@@ -734,7 +776,7 @@
     ackInput.type = 'checkbox';
     ackLabel.append(ackInput, el('span', '', '我明白风险，允许这台电脑写入新加的读写文件夹'));
     writeWarn.append(
-      el('strong', '', '读写权限下，这台电脑可以修改和删除这个 Mac 文件夹里的文件'),
+      el('strong', '', `读写权限下，这台电脑可以修改和删除这个 ${host} 文件夹里的文件`),
       el('p', '', '不要共享放密钥、系统文件或虚拟机镜像的文件夹。'),
       ackLabel,
     );
@@ -764,7 +806,7 @@
       draft.forEach((item, idx) => {
         const row = el('div', `debian-share-row${item.invalid ? ' invalid' : ''}`);
         const info = el('div', 'debian-share-info');
-        const suffix = item.invalid ? ' · Mac 上的文件夹不见了，请移除' : (item.enabled ? '' : ' · 已停用');
+        const suffix = item.invalid ? ` · ${host} 上的文件夹不见了，请移除` : (item.enabled ? '' : ' · 已停用');
         info.append(
           el('strong', '', `${item.name} · ${item.read_only ? '只读' : '读写'}${suffix}`),
           el('span', 'debian-share-path', `${item.path} → /mnt/shared/${item.name}`),
@@ -791,7 +833,29 @@
 
     const addSection = el('div', 'debian-share-add');
     addSection.append(el('h3', '', '加一个文件夹'));
-    const pathF = fieldNode({ name: 'share-path', label: 'Mac 上的文件夹路径', placeholder: '/Users/你的用户名/Projects/app', required: false, hint: '在 Finder 里选中文件夹，按 ⌥⌘C 复制路径。' });
+    const pathF = fieldNode({
+      name: 'share-path',
+      label: `${host} 上的文件夹路径`,
+      placeholder: isWindowsHost() ? 'C:\\Users\\你的用户名\\Projects\\app' : '/Users/你的用户名/Projects/app',
+      required: false,
+      hint: isWindowsHost() ? '可点下方“选择文件夹…”，或手动填写绝对路径。' : '可点下方“选择文件夹…”，或在 Finder 选中按 ⌥⌘C 复制路径。',
+    });
+    const pickDirBtn = btn('选择文件夹…', 'button button-secondary', async () => {
+      pickDirBtn.disabled = true;
+      addError.hidden = true;
+      try {
+        const picked = await req('/api/debian/pick-directory', 'POST', {});
+        if (!picked.cancelled && picked.path) {
+          pathF.input.value = picked.path;
+        }
+      } catch (err) {
+        addError.textContent = err.message;
+        addError.hidden = false;
+      } finally {
+        pickDirBtn.disabled = false;
+      }
+    });
+    pathF.wrap.append(pickDirBtn);
     const nameF = fieldNode({ name: 'share-name', label: '名称（留空就用文件夹名）', placeholder: '例如 project', required: false });
     const modeField = el('div', 'field');
     const modeLabel = el('label', '', '权限');
@@ -800,7 +864,7 @@
     modeLabel.htmlFor = modeSelect.id;
     const optRo = el('option', '', '只读：电脑里只能看');
     optRo.value = 'ro';
-    const optRw = el('option', '', '读写：电脑里能修改和删除 Mac 上的文件');
+    const optRw = el('option', '', `读写：电脑里能修改和删除 ${host} 上的文件`);
     optRw.value = 'rw';
     modeSelect.append(optRo, optRw);
     modeField.append(modeLabel, modeSelect);
@@ -815,7 +879,7 @@
         addError.hidden = false;
         return;
       }
-      if (!n) n = (p.replace(/\/+$/, '').split('/').pop() || '').replace(/[^\w一-鿿-]+/g, '-').replace(/^-+|-+$/g, '');
+      if (!n) n = (p.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || '').replace(/[^\w一-鿿-]+/g, '-').replace(/^-+|-+$/g, '');
       if (!n) {
         addError.textContent = '请填写名称';
         addError.hidden = false;
@@ -1067,9 +1131,11 @@
     ol.append(stepItem(3, '打开桌面，登录 Claude', '桌面里已经装好 Chromium 浏览器和 Claude。', '').li);
     box.append(ol);
 
-    const alt = el('p', 'debian-setup-alt');
-    alt.append(el('span', '', '需要完整的 macOS？'), btn('新建 macOS 虚拟机（兼容，较慢）', 'text-button', () => openMacOSFlow(null), { key: 'setup:mac' }));
-    box.append(alt);
+    if (!isWindowsHost()) {
+      const alt = el('p', 'debian-setup-alt');
+      alt.append(el('span', '', '需要完整的 macOS？'), btn('新建 macOS 虚拟机（兼容，较慢）', 'text-button', () => openMacOSFlow(null), { key: 'setup:mac' }));
+      box.append(alt);
+    }
     bar.append(box);
   }
 
@@ -1295,10 +1361,17 @@
   let tartUserChose = false;
   let lastJobVisible = false;
   function syncTartGroup() {
+    syncPlatformCopy();
     const group = document.getElementById('tart-group');
     if (!group) return;
     const navLabel = document.querySelector('.nav-label-secondary');
     const nav = document.getElementById('vm-navigation');
+    if (isWindowsHost()) {
+      group.hidden = true;
+      if (navLabel) navLabel.hidden = true;
+      if (nav) nav.hidden = true;
+      return;
+    }
     if (!currentToken()) {
       group.hidden = false;
       if (navLabel) navLabel.hidden = false;

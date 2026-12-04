@@ -3,7 +3,6 @@
 import argparse
 from collections import deque
 from datetime import datetime, timezone
-import fcntl
 import hashlib
 import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -12,6 +11,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import shutil
 import signal
 import socket
 import stat
@@ -23,17 +23,24 @@ import time
 from urllib.parse import urlsplit, unquote
 import uuid
 
+import platform_compat as pcompat
 import runtime_shares as shares_lib
 import managed_registry
-import lifecycle
 import process_identity
-import vm_deletion
-import vm_disk_growth
 import setup_profile
-import oneclick
 import vpn_store
 import github_star
 import debian_engine
+if not pcompat.IS_WINDOWS:
+    import lifecycle
+    import vm_deletion
+    import vm_disk_growth
+    import oneclick
+else:
+    lifecycle = None
+    vm_deletion = None
+    vm_disk_growth = None
+    oneclick = None
 
 APP = 'gold-vm-manager'
 VERSION = '1.7.5'
@@ -50,7 +57,7 @@ PREINSTALL_PHASE_FIELDS = frozenset(('id', 'mode', 'name', 'phase', 'pid', 'prog
 # the guest disk; v3 writes nothing there and shares installers during first setup.
 PROTECTED_VERSIONS = (2, 3)
 HOME = Path.home()
-STATE_DIR = HOME / 'Library/Application Support/GoldVMManager'
+STATE_DIR = pcompat.default_state_dir(HOME)
 CONFIG_PATH = STATE_DIR / 'config.json'
 TART = HOME / 'Applications/tart.app/Contents/MacOS/tart'
 VM_ROOT = HOME / '.tart/vms'
@@ -91,21 +98,25 @@ def now():
 
 
 def private_dir(path):
-    if path.is_symlink():
+    path = Path(path)
+    if pcompat.is_reparse_or_symlink(path):
         raise AppError('应用状态目录不能是符号链接', 'unsafe_state', 500)
     path.mkdir(parents=True, mode=0o700, exist_ok=True)
+    if pcompat.IS_WINDOWS:
+        pcompat.harden_private_path(path, is_dir=True)
     info = path.stat()
-    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+    if not pcompat.is_owned_private_stat(info, is_dir=True):
         raise AppError('应用状态目录必须仅当前用户可访问', 'unsafe_state', 500)
 
 
 def private_json(path, default=None):
-    if path.is_symlink():
+    path = Path(path)
+    if pcompat.is_reparse_or_symlink(path):
         raise AppError('拒绝读取符号链接配置', 'unsafe_config', 500)
     if not path.exists():
         return default
     info = path.stat()
-    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077 or info.st_nlink != 1:
+    if not pcompat.is_owned_private_stat(info, is_dir=False):
         raise AppError('配置文件权限不安全', 'unsafe_config', 500)
     def pairs(items):
         result = {}
@@ -122,8 +133,9 @@ def private_json(path, default=None):
 
 
 def atomic_json(path, value):
+    path = Path(path)
     private_dir(path.parent)
-    if path.is_symlink():
+    if pcompat.is_reparse_or_symlink(path):
         raise AppError('拒绝覆盖符号链接配置', 'unsafe_config', 500)
     fd, name = tempfile.mkstemp(prefix=path.name + '-', suffix='.pending', dir=str(path.parent))
     pending = Path(name)
@@ -134,14 +146,27 @@ def atomic_json(path, value):
             f.write('\n')
             f.flush()
             os.fsync(f.fileno())
+        pcompat.harden_private_path(pending, is_dir=False)
         # Both absolute replacement targets are fixed/validated, not user paths.
-        if pending.parent.resolve() != path.parent.resolve() or path.is_symlink():
+        parent_same = (
+            os.path.normcase(str(pending.parent.resolve())) == os.path.normcase(str(path.parent.resolve()))
+            if pcompat.IS_WINDOWS else pending.parent.resolve() == path.parent.resolve()
+        )
+        if not parent_same or pcompat.is_reparse_or_symlink(path):
             raise AppError('配置路径在写入时发生变化', 'unsafe_config', 500)
         os.replace(str(pending), str(path))
+        if pcompat.IS_WINDOWS:
+            pcompat.harden_private_path(path, is_dir=False)
     finally:
-        if pending.exists() or pending.is_symlink():
+        if pending.exists() or pcompat.is_reparse_or_symlink(pending):
             s = pending.lstat()
-            if (pending.is_symlink() or pending.resolve() != path.parent.resolve() / pending.name
+            expected_pending = path.parent.resolve() / pending.name
+            resolved_pending = pending.resolve()
+            same_pending = (
+                os.path.normcase(str(resolved_pending)) == os.path.normcase(str(expected_pending))
+                if pcompat.IS_WINDOWS else resolved_pending == expected_pending
+            )
+            if (pcompat.is_reparse_or_symlink(pending) or not same_pending
                     or (s.st_dev, s.st_ino) != (identity.st_dev, identity.st_ino)):
                 raise AppError('暂存配置路径身份不符', 'unsafe_config', 500)
             pending.unlink()
@@ -603,6 +628,33 @@ class Controller:
         raise AppError('无法确认扩容是否已持久完成；请先核对磁盘状态，不要直接重试。', 'growth_outcome_uncertain', 500)
 
     def state(self):
+        if pcompat.IS_WINDOWS:
+            du = shutil.disk_usage(str(HOME))
+            memory = pcompat.host_memory_gib()
+            return {
+                'ok': True,
+                'app': {'name': 'Gold VM Manager', 'version': VERSION},
+                'host': {
+                    'cpu_count': os.cpu_count(),
+                    'memory_gib': memory,
+                    'free_disk_gib': round(du.free / (1024 ** 3), 1),
+                    'platform': 'windows',
+                },
+                'vms': [],
+                'events': list(self.events),
+                'build_job': None,
+                'capabilities': {
+                    'native_picker': True,
+                    'create_vm': False,
+                    'rebuild_vm': False,
+                    'offline_validate': False,
+                    'preinstall': False,
+                    'tart': False,
+                    'debian_vz': True,
+                    'debian_qemu': True,
+                    'host_platform': 'windows',
+                },
+            }
         inventory = self.inventory()
         build = self.build_status()
         if build and build.get('mode') == 'preinstall':
@@ -699,9 +751,12 @@ class Controller:
                 memory = None
             return {'ok': True, 'app': {'name': 'Gold VM Manager', 'version': VERSION},
                     'host': {'cpu_count': os.cpu_count(), 'memory_gib': memory,
-                             'free_disk_gib': round(usage.f_bavail * usage.f_frsize / (1024 ** 3), 1)},
+                             'free_disk_gib': round(usage.f_bavail * usage.f_frsize / (1024 ** 3), 1),
+                             'platform': 'macos'},
                     'vms': vms, 'events': list(self.events), 'build_job': build,
-                    'capabilities': {'native_picker': True, 'create_vm': True, 'rebuild_vm': True, 'offline_validate': True, 'preinstall': True, 'debian_vz': True}}
+                    'capabilities': {'native_picker': True, 'create_vm': True, 'rebuild_vm': True,
+                                     'offline_validate': True, 'preinstall': True, 'tart': True,
+                                     'debian_vz': True, 'host_platform': 'macos'}}
 
     def _debian_call(self, fn, *args, **kwargs):
         try:
@@ -719,7 +774,59 @@ class Controller:
         return self._debian_call(self.debian.start_golden_build, payload)
 
     def debian_create(self, payload):
-        return self._debian_call(self.debian.create_vm, payload, existing_other_names=set(self.bases()))
+        other_names = set() if pcompat.IS_WINDOWS else set(self.bases())
+        return self._debian_call(self.debian.create_vm, payload, existing_other_names=other_names)
+
+    def debian_pick_directory(self, payload):
+        if not isinstance(payload, dict) or set(payload):
+            raise AppError('目录选择请求格式错误')
+        if not self.picker_lock.acquire(blocking=False):
+            raise AppError('已有目录选择窗口，请先完成或取消', 'picker_busy', 409)
+        try:
+            if pcompat.IS_WINDOWS:
+                selected = pcompat.pick_windows_directory('选择要共享给虚拟机的目录')
+                if not selected:
+                    return {'ok': True, 'cancelled': True}
+                return {'ok': True, 'path': selected}
+            script = 'POSIX path of (choose folder with prompt "选择要共享的宿主目录")'
+            r = self._run(['/usr/bin/osascript', '-e', script], timeout=180)
+            if r.returncode:
+                if '-128' in r.stderr:
+                    return {'ok': True, 'cancelled': True}
+                raise AppError('目录选择已取消或无法打开；也可以手动填写路径', 'picker_failed')
+            path = r.stdout.rstrip('\r\n')
+            if not path:
+                return {'ok': True, 'cancelled': True}
+            return {'ok': True, 'path': path}
+        finally:
+            self.picker_lock.release()
+
+    def debian_pick_file(self, payload):
+        if not isinstance(payload, dict) or set(payload) - {'kind'}:
+            raise AppError('文件选择请求格式错误')
+        kind = payload.get('kind', 'yaml')
+        if kind not in ('yaml',):
+            raise AppError('不支持的文件选择类型')
+        if not self.picker_lock.acquire(blocking=False):
+            raise AppError('已有文件选择窗口，请先完成或取消', 'picker_busy', 409)
+        try:
+            if pcompat.IS_WINDOWS:
+                selected = pcompat.pick_windows_file('选择本地 Clash YAML 文件')
+                if not selected:
+                    return {'ok': True, 'cancelled': True}
+                return {'ok': True, 'path': selected}
+            script = 'POSIX path of (choose file of type {"yaml", "yml", "public.yaml"} with prompt "选择本地 Clash YAML 文件")'
+            r = self._run(['/usr/bin/osascript', '-e', script], timeout=180)
+            if r.returncode:
+                if '-128' in r.stderr:
+                    return {'ok': True, 'cancelled': True}
+                raise AppError('文件选择已取消或无法打开；也可以手动填写路径', 'picker_failed')
+            path = r.stdout.rstrip('\r\n')
+            if not path:
+                return {'ok': True, 'cancelled': True}
+            return {'ok': True, 'path': path}
+        finally:
+            self.picker_lock.release()
 
     def debian_action(self, vm, payload):
         return self._debian_call(self.debian.action, vm, payload)
@@ -1185,6 +1292,10 @@ class Handler(BaseHTTPRequestHandler):
                 value = self.server.controller.debian_build_golden(payload)
             elif path == '/api/debian/vms/create':
                 value = self.server.controller.debian_create(payload)
+            elif path == '/api/debian/pick-directory':
+                value = self.server.controller.debian_pick_directory(payload)
+            elif path == '/api/debian/pick-file':
+                value = self.server.controller.debian_pick_file(payload)
             elif path.startswith('/api/debian/vms/'):
                 dmatch = re.fullmatch(r'/api/debian/vms/([^/]+)/(action|shares|vpn|delete)', unquote(path, errors='strict'))
                 if not dmatch:
@@ -1231,15 +1342,17 @@ def main():
     args = parser.parse_args()
     if not 1024 <= args.port <= 65535:
         raise SystemExit('Port must be an unprivileged local port')
-    os.umask(0o077)
+    if not pcompat.IS_WINDOWS:
+        os.umask(0o077)
     private_dir(STATE_DIR)
     lockpath = STATE_DIR / 'server.lock'
-    if lockpath.is_symlink():
+    if pcompat.is_reparse_or_symlink(lockpath):
         raise SystemExit('Refusing symlinked server lock')
-    lock = lockpath.open('a+')
+    lock_fd = pcompat.open_nofollow(lockpath, os.O_RDWR | os.O_CREAT, 0o600)
     try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        pcompat.lock_fd_exclusive(lock_fd, blocking=False)
     except BlockingIOError:
+        os.close(lock_fd)
         raise SystemExit('Gold VM Manager is already running')
     token = secrets.token_urlsafe(32)
     instance = uuid.uuid4().hex
@@ -1262,11 +1375,21 @@ def main():
         try:
             value = private_json(info_path, {})
             if value.get('instance') == instance:
-                if info_path.resolve(strict=True) != STATE_DIR.resolve() / 'server.json' or info_path.is_symlink():
+                resolved_info = info_path.resolve(strict=True)
+                expected_info = STATE_DIR.resolve() / 'server.json'
+                same_info = (
+                    os.path.normcase(str(resolved_info)) == os.path.normcase(str(expected_info))
+                    if pcompat.IS_WINDOWS else resolved_info == expected_info
+                )
+                if not same_info or pcompat.is_reparse_or_symlink(info_path):
                     raise RuntimeError('Unexpected server-info cleanup path')
                 info_path.unlink()
         finally:
-            lock.close()
+            try:
+                pcompat.unlock_fd(lock_fd)
+            except OSError:
+                pass
+            os.close(lock_fd)
 
 if __name__ == '__main__':
     main()

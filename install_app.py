@@ -19,6 +19,7 @@ FILES=('manager.py','github_star.py','bootstrap.py','runtime_shares.py','discard
        'preinstall_materials.py','host_artifacts.py','host_tools.py','preinstall_runtime.py',
        'oneclick.py','offline_volume.py','offline_payload.py',
        'guest_app_artifacts.py','guest_app_pins.py','quarantine_policy.py','error_codes.py',
+       'platform_compat.py','iso9660_builder.py','vnc_auth.py','qemu_net_relay.py','win_share_server.py','safe_yaml.py',
        'debian_artifacts.py','debian_policy.py','debian_registry.py','debian_launcher.py','debian_engine.py','debian_builder.py')
 STATIC_FILES=('index.html','style.css','app.js','preinstall.js','preinstall.css','github-star.js','debian.js','debian.css')
 SOURCE_FILES=('CleanVMInstaller.swift','CleanVMInstaller.entitlements.plist',
