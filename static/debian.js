@@ -661,12 +661,42 @@
   function openBindVPNModal(vm) {
     const { dialog, form, close } = buildDialogShell(
       `为「${vm.name}」设置代理节点`,
-      '选择 Clash 配置文件（.yaml）。经代理启动时，虚拟机会通过代理查询出口时区（ipapi.co 或 ipwho.is），并自动设置 Debian 系统时区。节点断开时，虚拟机也会断网。',
+      '可选择本地 Clash 配置文件、直接粘贴 YAML 内容，或手动填写节点参数。经代理启动时，虚拟机会自动通过代理同步系统时区；节点断开时虚拟机自动断网。',
     );
 
+    const makeSelect = (name, labelText, options, hint = '') => {
+      const wrap = el('div', 'field');
+      const label = el('label', '', labelText);
+      const select = el('select', '');
+      const id = `debian-vpn-${name}-${Math.random().toString(36).slice(2, 8)}`;
+      select.id = id;
+      label.htmlFor = id;
+      for (const [value, text] of options) {
+        const opt = el('option', '', text);
+        opt.value = value;
+        select.append(opt);
+      }
+      wrap.append(label, select);
+      if (hint) wrap.append(el('small', '', hint));
+      return { wrap, select };
+    };
+
+    let activeMode = 'yaml_path';
+    const tabBar = el('div', 'debian-vpn-tabs');
+    tabBar.setAttribute('role', 'tablist');
+    const tabSpecs = [
+      ['yaml_path', '选择 YAML 文件'],
+      ['yaml', '手动粘贴 YAML'],
+      ['fields', '手动填写节点'],
+    ];
+    const tabButtons = {};
+
+    // Panel 1: local YAML file path
+    const panelFile = el('div', 'debian-vpn-panel');
     const path = fieldNode({
       name: 'path',
       label: '配置文件路径',
+      required: false,
       placeholder: isWindowsHost() ? 'C:\\Users\\你的用户名\\Downloads\\clash.yaml' : '/Users/你的用户名/Downloads/clash.yaml',
       hint: isWindowsHost()
         ? '可点下方“选择 YAML 文件…”，或在资源管理器按 Shift+右键复制路径。文件只在本机检查，不会上传。'
@@ -691,6 +721,139 @@
       }
     });
     path.wrap.append(pickYamlBtn);
+    panelFile.append(path.wrap);
+
+    // Panel 2: manual paste / type YAML text
+    const panelYaml = el('div', 'debian-vpn-panel');
+    panelYaml.hidden = true;
+    const yamlWrap = el('div', 'field');
+    const yamlLabel = el('label', '', 'Clash YAML 内容');
+    const yamlTextarea = el('textarea', 'debian-vpn-textarea');
+    const yamlId = `debian-vpn-yaml-${Math.random().toString(36).slice(2, 8)}`;
+    yamlTextarea.id = yamlId;
+    yamlLabel.htmlFor = yamlId;
+    yamlTextarea.rows = 8;
+    yamlTextarea.spellcheck = false;
+    yamlTextarea.autocomplete = 'off';
+    yamlTextarea.placeholder = 'proxies:\n  - name: node-1\n    type: vless\n    server: 1.2.3.4\n    port: 443\n    uuid: 00000000-0000-0000-0000-000000000001\n    tls: true\n    servername: example.com';
+    yamlWrap.append(
+      yamlLabel,
+      yamlTextarea,
+      el('small', '', '直接粘贴含 proxies 列表的 Clash YAML（支持 vless / trojan / ss / tuic / hysteria2）。内容只在本机校验并加密保存，不会上传。'),
+    );
+    panelYaml.append(yamlWrap);
+
+    // Panel 3: manual structured node fields
+    const panelFields = el('div', 'debian-vpn-panel');
+    panelFields.hidden = true;
+    const protoSel = makeSelect('protocol', '节点协议', [
+      ['vless', 'VLESS'],
+      ['trojan', 'Trojan'],
+      ['ss', 'Shadowsocks (ss)'],
+      ['tuic', 'TUIC'],
+      ['hysteria2', 'Hysteria2'],
+    ]);
+    const rowEndpoint = el('div', 'debian-vpn-grid');
+    const serverField = fieldNode({ name: 'vpn-server', label: '服务器地址（公网 IPv4 或域名）', required: false, placeholder: '例如 1.2.3.4' });
+    const portField = fieldNode({ name: 'vpn-port', label: '端口', type: 'number', required: false, min: 1, max: 65535, placeholder: '例如 443' });
+    rowEndpoint.append(serverField.wrap, portField.wrap);
+
+    const uuidField = fieldNode({ name: 'vpn-uuid', label: 'UUID', required: false, placeholder: '例如 11111111-2222-3333-4444-555555555555' });
+    const passField = fieldNode({ name: 'vpn-password', label: '密码', type: 'password', required: false, placeholder: '节点密码' });
+    const cipherSel = makeSelect('cipher', '加密方式', [
+      ['aes-256-gcm', 'aes-256-gcm'],
+      ['aes-128-gcm', 'aes-128-gcm'],
+      ['chacha20-ietf-poly1305', 'chacha20-ietf-poly1305'],
+    ]);
+    const sniField = fieldNode({ name: 'vpn-sni', label: 'SNI / Server Name（可选）', required: false, placeholder: '例如 www.example.com' });
+
+    const rowVless = el('div', 'debian-vpn-grid');
+    const vlessSecSel = makeSelect('vless-sec', '传输安全', [
+      ['tls', 'TLS'],
+      ['reality', 'Reality'],
+    ]);
+    const vlessFlowSel = makeSelect('vless-flow', 'Flow（可选）', [
+      ['', '无'],
+      ['xtls-rprx-vision', 'xtls-rprx-vision'],
+    ]);
+    rowVless.append(vlessSecSel.wrap, vlessFlowSel.wrap);
+
+    const rowReality = el('div', 'debian-vpn-grid');
+    const realityKeyField = fieldNode({ name: 'vpn-reality-key', label: 'Reality 公钥 (public-key)', required: false, placeholder: '43 位 URL-safe Base64' });
+    const realityShortField = fieldNode({ name: 'vpn-reality-sid', label: 'Reality Short ID（可选）', required: false, placeholder: '偶数位十六进制，如 a1b2' });
+    rowReality.append(realityKeyField.wrap, realityShortField.wrap);
+
+    const fpSel = makeSelect('fp', 'TLS 指纹（可选）', [
+      ['', '默认'],
+      ['chrome', 'chrome'],
+      ['firefox', 'firefox'],
+      ['safari', 'safari'],
+      ['edge', 'edge'],
+      ['ios', 'ios'],
+      ['android', 'android'],
+    ]);
+
+    const rowTuic = el('div', 'debian-vpn-grid');
+    const tuicCcSel = makeSelect('tuic-cc', '拥塞控制（可选）', [
+      ['', '默认'],
+      ['bbr', 'bbr'],
+      ['cubic', 'cubic'],
+      ['new_reno', 'new_reno'],
+    ]);
+    const tuicRelaySel = makeSelect('tuic-relay', 'UDP 中继模式（可选）', [
+      ['', '默认'],
+      ['native', 'native'],
+      ['quic', 'quic'],
+    ]);
+    rowTuic.append(tuicCcSel.wrap, tuicRelaySel.wrap);
+
+    const rowHy2 = el('div', 'debian-vpn-grid');
+    const hy2ObfsSel = makeSelect('hy2-obfs', '混淆（可选）', [
+      ['', '无'],
+      ['salamander', 'salamander'],
+    ]);
+    const hy2ObfsPassField = fieldNode({ name: 'vpn-obfs-pass', label: '混淆密码', type: 'password', required: false, placeholder: 'salamander 密码' });
+    rowHy2.append(hy2ObfsSel.wrap, hy2ObfsPassField.wrap);
+
+    const udpLabel = el('label', 'checkbox-label');
+    const udpInput = el('input', '');
+    udpInput.type = 'checkbox';
+    udpInput.checked = true;
+    udpLabel.append(udpInput, el('span', '', '启用 UDP 转发'));
+
+    panelFields.append(
+      protoSel.wrap,
+      rowEndpoint,
+      uuidField.wrap,
+      passField.wrap,
+      cipherSel.wrap,
+      sniField.wrap,
+      rowVless,
+      rowReality,
+      fpSel.wrap,
+      rowTuic,
+      rowHy2,
+      udpLabel,
+    );
+
+    function syncProtocolFields() {
+      const kind = protoSel.select.value;
+      const isVless = kind === 'vless';
+      const isTrojan = kind === 'trojan';
+      const isSs = kind === 'ss';
+      const isTuic = kind === 'tuic';
+      const isHy2 = kind === 'hysteria2';
+      uuidField.wrap.hidden = !(isVless || isTuic);
+      passField.wrap.hidden = isVless;
+      cipherSel.wrap.hidden = !isSs;
+      sniField.wrap.hidden = isSs;
+      rowVless.hidden = !isVless;
+      rowReality.hidden = !(isVless && vlessSecSel.select.value === 'reality');
+      fpSel.wrap.hidden = !(isVless || isTrojan);
+      rowTuic.hidden = !isTuic;
+      rowHy2.hidden = !isHy2;
+      hy2ObfsPassField.wrap.hidden = !(isHy2 && hy2ObfsSel.select.value === 'salamander');
+    }
 
     const resolveLabel = el('label', 'checkbox-label');
     const resolveInput = el('input', '');
@@ -718,8 +881,6 @@
     submitBtn.type = 'submit';
     footer.append(cancelBtn, submitBtn);
 
-    form.append(path.wrap, resolveLabel, warnBox, errorEl, footer);
-
     let pendingTicket = null;
     function resetTicket() {
       pendingTicket = null;
@@ -727,15 +888,126 @@
       normInput.checked = false;
       submitBtn.textContent = '检查并保存';
     }
-    pathInput.addEventListener('input', resetTicket);
-    resolveInput.addEventListener('change', resetTicket);
+
+    function setMode(mode) {
+      activeMode = mode;
+      panelFile.hidden = mode !== 'yaml_path';
+      panelYaml.hidden = mode !== 'yaml';
+      panelFields.hidden = mode !== 'fields';
+      for (const [m, b] of Object.entries(tabButtons)) {
+        const active = m === mode;
+        b.classList.toggle('is-active', active);
+        b.setAttribute('aria-selected', active ? 'true' : 'false');
+      }
+      errorEl.hidden = true;
+      resetTicket();
+      if (mode === 'yaml_path') pathInput.focus();
+      else if (mode === 'yaml') yamlTextarea.focus();
+      else serverField.input.focus();
+    }
+
+    for (const [m, labelText] of tabSpecs) {
+      const tabBtn = el('button', `debian-vpn-tab${m === activeMode ? ' is-active' : ''}`, labelText);
+      tabBtn.type = 'button';
+      tabBtn.setAttribute('role', 'tab');
+      tabBtn.setAttribute('aria-selected', m === activeMode ? 'true' : 'false');
+      tabBtn.addEventListener('click', () => setMode(m));
+      tabButtons[m] = tabBtn;
+      tabBar.append(tabBtn);
+    }
+
+    form.append(tabBar, panelFile, panelYaml, panelFields, resolveLabel, warnBox, errorEl, footer);
+
+    for (const inp of [
+      pathInput, yamlTextarea, serverField.input, portField.input, uuidField.input,
+      passField.input, sniField.input, realityKeyField.input, realityShortField.input, hy2ObfsPassField.input,
+    ]) {
+      inp.addEventListener('input', resetTicket);
+    }
+    for (const ctl of [
+      resolveInput, udpInput, protoSel.select, cipherSel.select, vlessSecSel.select,
+      vlessFlowSel.select, fpSel.select, tuicCcSel.select, tuicRelaySel.select, hy2ObfsSel.select,
+    ]) {
+      ctl.addEventListener('change', () => {
+        syncProtocolFields();
+        resetTicket();
+      });
+    }
+    syncProtocolFields();
+
+    function buildSubmission() {
+      if (activeMode === 'yaml_path') {
+        const p = pathInput.value.trim();
+        if (!p) throw new Error('请填写配置文件路径');
+        return { input_mode: 'yaml_path', path: p };
+      }
+      if (activeMode === 'yaml') {
+        const txt = yamlTextarea.value;
+        if (!txt.trim()) throw new Error('请粘贴或输入 Clash YAML 内容');
+        return { input_mode: 'yaml', yaml_text: txt };
+      }
+      const kind = protoSel.select.value;
+      const server = serverField.input.value.trim();
+      const portRaw = portField.input.value.trim();
+      const port = Number(portRaw);
+      if (!server) throw new Error('请填写服务器地址');
+      if (!/^\d+$/.test(portRaw) || !Number.isInteger(port) || port < 1 || port > 65535 || port === 53) {
+        throw new Error('请填写有效端口（1–65535，不能为 53）');
+      }
+      const node = { type: kind, server, port, udp: Boolean(udpInput.checked) };
+      if (kind === 'vless' || kind === 'tuic') {
+        const u = uuidField.input.value.trim();
+        if (!u) throw new Error('请填写 UUID');
+        node.uuid = u;
+      }
+      if (kind !== 'vless') {
+        const pw = passField.input.value;
+        if (!pw) throw new Error('请填写节点密码');
+        node.password = pw;
+      }
+      if (kind === 'ss') {
+        node.cipher = cipherSel.select.value;
+      } else {
+        node['skip-cert-verify'] = false;
+        const sni = sniField.input.value.trim();
+        if (sni) node[kind === 'vless' ? 'servername' : 'sni'] = sni;
+      }
+      if (kind === 'vless' || kind === 'trojan') {
+        node.tls = true;
+        node.network = 'tcp';
+        if (fpSel.select.value) node['client-fingerprint'] = fpSel.select.value;
+      }
+      if (kind === 'vless') {
+        if (vlessFlowSel.select.value) node.flow = vlessFlowSel.select.value;
+        if (vlessSecSel.select.value === 'reality') {
+          const pubKey = realityKeyField.input.value.trim();
+          const shortId = realityShortField.input.value.trim();
+          if (!pubKey) throw new Error('Reality 模式需要填写 public-key');
+          node['reality-opts'] = { 'public-key': pubKey, 'short-id': shortId };
+        }
+      }
+      if (kind === 'tuic') {
+        node['disable-sni'] = false;
+        if (tuicCcSel.select.value) node['congestion-controller'] = tuicCcSel.select.value;
+        if (tuicRelaySel.select.value) node['udp-relay-mode'] = tuicRelaySel.select.value;
+      }
+      if (kind === 'hysteria2' && hy2ObfsSel.select.value === 'salamander') {
+        const opw = hy2ObfsPassField.input.value;
+        if (!opw) throw new Error('salamander 混淆需要填写混淆密码');
+        node.obfs = 'salamander';
+        node['obfs-password'] = opw;
+      }
+      return { input_mode: 'fields', nodes: [node] };
+    }
 
     form.addEventListener('submit', async (ev) => {
       ev.preventDefault();
       errorEl.hidden = true;
-      const p = pathInput.value.trim();
-      if (!p) {
-        errorEl.textContent = '请填写配置文件路径';
+      let submission;
+      try {
+        submission = buildSubmission();
+      } catch (err) {
+        errorEl.textContent = err.message;
         errorEl.hidden = false;
         return;
       }
@@ -743,7 +1015,7 @@
       try {
         if (!pendingTicket) {
           const validated = await req('/api/preinstall/vpn/validate', 'POST', {
-            submission: { input_mode: 'yaml_path', path: p },
+            submission,
             allow_resolve: Boolean(resolveInput.checked),
           });
           const warnings = validated.summary?.warnings || [];
