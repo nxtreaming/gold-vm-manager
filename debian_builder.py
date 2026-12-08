@@ -41,6 +41,7 @@ import urllib.parse
 import debian_artifacts as artifacts
 import debian_policy
 import debian_registry
+import diagnostics as diag
 import iso9660_builder
 import managed_registry as registry
 import platform_compat as pcompat
@@ -57,7 +58,8 @@ _MAX_FRAMES_PER_POLL = 64
 _PREFLIGHT_HOSTS = ('deb.debian.org', 'security.debian.org', 'downloads.claude.ai', 'claude.ai')
 _NETWORK_BLOCK_ABORT_SECONDS = 90.0
 _STALL_ABORT_SECONDS = 360.0
-_PROXY_PREFLIGHT_TIMEOUT_SECONDS = 5.0
+_PROXY_PREFLIGHT_CONNECT_TIMEOUT_SECONDS = 5.0
+_PROXY_PREFLIGHT_TIMEOUT_SECONDS = 12.0
 _MIRROR_CONNECT_TIMEOUT_SECONDS = 30
 _OFFICIAL_CONNECT_TIMEOUT_SECONDS = 60
 _MIRROR_MIN_RATE_BYTES = 256 * 1024
@@ -71,6 +73,23 @@ _FALLBACK_ARTIFACT_ERROR_CODES = frozenset({
     'debian_bad_response',
 })
 
+
+BUILD_STAGE_LABELS = {
+    'setup': '初始化',
+    'gui_deps': '桌面与 Chromium 依赖安装',
+    'signing_key': 'Anthropic 签名密钥下载或校验',
+    'claude_desktop': 'Claude Desktop 软件包安装',
+    'claude_cli': 'Claude Code CLI 安装及收尾',
+}
+_GUEST_EXIT_HINTS = {
+    '6': '，可能原因：DNS 解析失败',
+    '7': '，可能原因：无法连接目标服务器',
+    '22': '，可能原因：服务器返回 HTTP 错误',
+    '28': '，可能原因：网络请求超时',
+    '35': '，可能原因：TLS/SSL 握手失败',
+    '100': '，可能原因：APT 软件包下载或安装失败',
+    '124': '，可能原因：阶段执行超时',
+}
 
 BUILD_STEPS = {
     'STEP=gui_deps': (55, '正在准备桌面和 Chromium'),
@@ -103,7 +122,12 @@ def _safe_regular_size(path: Path) -> int:
     return st.st_size if stat.S_ISREG(st.st_mode) else -1
 
 
-def _preflight_proxy_port(proxy_port: int, *, timeout: float = _PROXY_PREFLIGHT_TIMEOUT_SECONDS) -> None:
+def _preflight_proxy_port(
+    proxy_port: int,
+    *,
+    timeout: float = _PROXY_PREFLIGHT_TIMEOUT_SECONDS,
+    connect_timeout: float = _PROXY_PREFLIGHT_CONNECT_TIMEOUT_SECONDS,
+) -> None:
     """Verify the host loopback proxy accepts HTTP CONNECT before booting the builder VM."""
     if type(proxy_port) is not int or not 1024 <= proxy_port <= 65535:
         raise artifacts.DebianArtifactError('invalid_proxy_port', '下载代理端口必须是 1024 到 65535 之间的整数')
@@ -111,28 +135,110 @@ def _preflight_proxy_port(proxy_port: int, *, timeout: float = _PROXY_PREFLIGHT_
         raise artifacts.DebianArtifactError('invalid_proxy_port', '下载代理端口不能与管理器控制面或虚拟机 VNC 端口冲突')
     sock = None
     try:
-        sock = socket.create_connection(('127.0.0.1', proxy_port), timeout=timeout)
-        sock.settimeout(timeout)
-        sock.sendall(b'CONNECT deb.debian.org:443 HTTP/1.1\r\nHost: deb.debian.org:443\r\n\r\n')
-        data = b''
-        while b'\r\n' not in data and len(data) < 512:
-            chunk = sock.recv(512 - len(data))
-            if not chunk:
-                break
-            data += chunk
-        first_line = data.split(b'\r\n', 1)[0]
-        if not re.match(rb'^HTTP/1\.[01]\s+200\b', first_line):
+        try:
+            sock = socket.create_connection(('127.0.0.1', proxy_port), timeout=connect_timeout)
+        except ConnectionRefusedError as exc:
+            diag.record_download_event(
+                component='golden_build', stage='preflight', url_host='deb.debian.org', url_route='custom',
+                proxy_configured=True, proxy_port=proxy_port, error_code='proxy_port_not_listening', exc=exc,
+            )
+            raise artifacts.DebianArtifactError(
+                'proxy_port_not_listening',
+                f'本机 127.0.0.1:{proxy_port} 未在监听（连接被拒绝），请确认代理软件已开启并监听该端口',
+            ) from None
+        except PermissionError as exc:
+            diag.record_download_event(
+                component='golden_build', stage='preflight', url_host='deb.debian.org', url_route='custom',
+                proxy_configured=True, proxy_port=proxy_port, error_code='proxy_port_not_listening', exc=exc,
+            )
+            raise artifacts.DebianArtifactError(
+                'proxy_port_not_listening',
+                f'连接本机 127.0.0.1:{proxy_port} 被系统防火墙或安全软件拒绝，请检查本机权限与代理监听设置',
+            ) from None
+        except (TimeoutError, socket.timeout) as exc:
+            diag.record_download_event(
+                component='golden_build', stage='preflight', url_host='deb.debian.org', url_route='custom',
+                proxy_configured=True, proxy_port=proxy_port, error_code='proxy_connect_timeout', exc=exc,
+            )
+            raise artifacts.DebianArtifactError(
+                'proxy_connect_timeout',
+                f'连接本机端口 127.0.0.1:{proxy_port} 超时，请检查本机防火墙或代理软件状态',
+            ) from None
+        except OSError as exc:
+            diag.record_download_event(
+                component='golden_build', stage='preflight', url_host='deb.debian.org', url_route='custom',
+                proxy_configured=True, proxy_port=proxy_port, error_code='proxy_preflight_failed', exc=exc,
+            )
             raise artifacts.DebianArtifactError(
                 'proxy_preflight_failed',
-                f'无法通过本机 HTTP 代理 127.0.0.1:{proxy_port} 连接软件源，请确认代理软件已开启且填写的是 HTTP/混合端口（不是 SOCKS 端口）',
+                f'无法连接本机 HTTP 代理 127.0.0.1:{proxy_port}，请确认代理软件已开启并监听 127.0.0.1:{proxy_port}',
+            ) from None
+
+        try:
+            deadline = time.monotonic() + float(timeout)
+            sock.settimeout(max(0.1, deadline - time.monotonic()))
+            sock.sendall(b'CONNECT deb.debian.org:443 HTTP/1.1\r\nHost: deb.debian.org:443\r\n\r\n')
+            data = b''
+            while b'\r\n' not in data and len(data) < 512:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError('proxy response overall deadline exceeded')
+                sock.settimeout(max(0.1, remaining))
+                chunk = sock.recv(512 - len(data))
+                if not chunk:
+                    break
+                data += chunk
+        except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError) as exc:
+            diag.record_download_event(
+                component='golden_build', stage='preflight', url_host='deb.debian.org', url_route='custom',
+                proxy_configured=True, proxy_port=proxy_port, error_code='proxy_not_http_protocol', exc=exc,
             )
-    except artifacts.DebianArtifactError:
-        raise
-    except OSError:
+            raise artifacts.DebianArtifactError(
+                'proxy_not_http_protocol',
+                f'端口 127.0.0.1:{proxy_port} 已监听，但连接被代理立即断开，请确认填写的是 HTTP/混合端口（不是 SOCKS5 端口）',
+            ) from None
+        except (TimeoutError, socket.timeout) as exc:
+            diag.record_download_event(
+                component='golden_build', stage='preflight', url_host='deb.debian.org', url_route='custom',
+                proxy_configured=True, proxy_port=proxy_port, error_code='proxy_connect_timeout', exc=exc,
+            )
+            raise artifacts.DebianArtifactError(
+                'proxy_connect_timeout',
+                f'端口 127.0.0.1:{proxy_port} 已监听，但在 {int(round(timeout))} 秒内未返回 HTTP 代理响应，请确认填的是 HTTP/混合端口且代理未卡死',
+            ) from None
+        except OSError as exc:
+            diag.record_download_event(
+                component='golden_build', stage='preflight', url_host='deb.debian.org', url_route='custom',
+                proxy_configured=True, proxy_port=proxy_port, error_code='proxy_preflight_failed', exc=exc,
+            )
+            raise artifacts.DebianArtifactError(
+                'proxy_preflight_failed',
+                f'无法通过本机 HTTP 代理 127.0.0.1:{proxy_port} 完成预检，请检查代理软件状态',
+            ) from None
+
+        first_line = data.split(b'\r\n', 1)[0]
+        if re.match(rb'^HTTP/1\.[01]\s+200\b', first_line):
+            return
+        m_status = re.match(rb'^HTTP/1\.[01]\s+([1-5][0-9]{2})\b', first_line)
+        if m_status:
+            status_code = int(m_status.group(1))
+            diag.record_download_event(
+                component='golden_build', stage='preflight', url_host='deb.debian.org', url_route='custom',
+                proxy_configured=True, proxy_port=proxy_port, http_status=status_code,
+                error_code='proxy_http_rejected',
+            )
+            raise artifacts.DebianArtifactError(
+                'proxy_http_rejected',
+                f'本机 HTTP 代理 127.0.0.1:{proxy_port} 拒绝了 CONNECT 请求（HTTP {status_code}），请检查代理节点连通性或代理认证设置',
+            )
+        diag.record_download_event(
+            component='golden_build', stage='preflight', url_host='deb.debian.org', url_route='custom',
+            proxy_configured=True, proxy_port=proxy_port, error_code='proxy_not_http_protocol',
+        )
         raise artifacts.DebianArtifactError(
-            'proxy_preflight_failed',
-            f'无法连接本机 HTTP 代理 127.0.0.1:{proxy_port}，请确认代理软件已开启并监听 127.0.0.1:{proxy_port}',
-        ) from None
+            'proxy_not_http_protocol',
+            f'端口 127.0.0.1:{proxy_port} 已监听，但返回的不是 HTTP 代理协议（疑似填成了 SOCKS5 端口），请改填代理软件的 HTTP/混合端口',
+        )
     finally:
         if sock is not None:
             try:
@@ -193,6 +299,10 @@ def _preflight_build_network(*, proxy_port: int | None, mirror: str = 'official'
             except OSError:
                 continue
             if not debian_policy._is_public_unicast_ipv4(raw):
+                diag.record_download_event(
+                    component='golden_build', stage='preflight', url_host=host, url_route='custom',
+                    mirror_key=mirror_key, proxy_configured=False, error_code='fake_ip_dns_detected',
+                )
                 raise artifacts.DebianArtifactError(
                     'fake_ip_dns_detected',
                     '检测到本机代理/TUN 使用了 Fake-IP 或非公网 DNS 解析，未填代理端口时构建虚拟机无法直连；请点击「重新准备」并在「下载时用的本机代理端口」填入代理软件的 HTTP 端口（如 7897 / 7890）后重试',
@@ -227,13 +337,29 @@ def _format_build_diagnostics(
     return f'{base_message}（{"；".join(details)}）。{hint}'
 
 
+def _format_guest_failure(raw_marker: str) -> artifacts.DebianArtifactError:
+    fields = (raw_marker or '').split()
+    stage = BUILD_STAGE_LABELS.get(fields[0], '环境准备') if fields else '环境准备'
+    code = fields[1] if len(fields) == 2 and re.fullmatch(r'[0-9]{1,3}', fields[1]) else '未知'
+    hint = _GUEST_EXIT_HINTS.get(code, '')
+    return artifacts.DebianArtifactError('golden_build_failed', f'{stage}失败（退出码 {code}{hint}）')
+
+
+def _format_unmarked_failure(last_step_marker: str) -> artifacts.DebianArtifactError:
+    key = (last_step_marker or '').strip()
+    if key.startswith('STEP='):
+        key = key[len('STEP='):]
+    label = BUILD_STAGE_LABELS.get(key)
+    if label:
+        return artifacts.DebianArtifactError(
+            'golden_build_failed',
+            f'Debian 13 母镜像构建未正常完成（最后到达：{label}），已保留上一代模板',
+        )
+    return artifacts.DebianArtifactError('golden_build_failed', 'Debian 13 母镜像构建未正常完成，已保留上一代模板')
+
+
 def _guest_failure(path: Path) -> artifacts.DebianArtifactError:
-    fields = _guest_marker(path).split()
-    stages = {'setup': '初始化', 'gui_deps': '桌面依赖安装', 'signing_key': 'Anthropic 签名密钥下载或校验',
-              'claude_desktop': 'Claude Desktop 软件包安装', 'claude_cli': 'Claude Code CLI 安装及收尾'}
-    stage = stages.get(fields[0], '环境准备') if fields else '环境准备'
-    code = fields[1] if len(fields) == 2 and fields[1].isascii() and fields[1].isdigit() else '未知'
-    return artifacts.DebianArtifactError('golden_build_failed', f'{stage}失败（退出码 {code}）')
+    return _format_guest_failure(_guest_marker(path))
 
 
 def _now_iso() -> str:
@@ -430,6 +556,8 @@ def _report_progress(
     started_at: str,
     error: str | None = None,
     packet_stats: dict | None = None,
+    apt_mirror: str | None = None,
+    proxy_port_configured: bool | None = None,
 ) -> None:
     if status_file is None:
         return
@@ -446,6 +574,10 @@ def _report_progress(
     }
     if packet_stats is not None:
         payload['packet_stats'] = packet_stats
+    if apt_mirror is not None:
+        payload['apt_mirror'] = apt_mirror
+    if proxy_port_configured is not None:
+        payload['proxy_port_configured'] = bool(proxy_port_configured)
     registry.write_private(status_file, payload)
 
 
@@ -492,6 +624,12 @@ def ensure_debian_base_image(
 
     if target.is_file() and not pcompat.is_reparse_or_symlink(target):
         if artifacts.verify_digest(artifact, target):
+            diag.record_download_event(
+                component='debian_image', stage='cache_hit', state_dir=state_dir,
+                mirror_key=mirror_key, artifact_key=artifact.key, url=artifact.url, url_route='debian_cloud_image',
+                proxy_configured=proxy_port is not None, proxy_port=proxy_port,
+                expected_bytes=artifact.size_bytes, sha256_matched=True,
+            )
             if callable(progress_cb):
                 algo_label = artifact.hash_algo.upper()
                 progress_cb('downloading_debian', 37, f'已命中本地缓存且 {algo_label} 校验通过的 Debian 13 ({target_arch.upper()}) 官方镜像')
@@ -505,17 +643,33 @@ def ensure_debian_base_image(
     for idx, (source_key, candidate) in enumerate(candidates):
         has_fallback = idx + 1 < len(candidates)
         if callable(cancel_check) and cancel_check():
+            diag.record_download_event(
+                component='debian_image', stage='cancelled', state_dir=state_dir,
+                mirror_key=source_key, artifact_key=candidate.key, url=candidate.url, url_route='debian_cloud_image',
+                proxy_configured=proxy_port is not None, proxy_port=proxy_port, error_code='golden_build_cancelled',
+            )
             raise artifacts.DebianArtifactError('golden_build_cancelled', 'Debian 13 母镜像构建已取消')
         source_label = '官方源' if source_key == 'official' else artifacts.DEBIAN_MIRRORS[source_key].label
         req_timeout = _OFFICIAL_CONNECT_TIMEOUT_SECONDS if source_key == 'official' else _MIRROR_CONNECT_TIMEOUT_SECONDS
         fd, tmp_name = tempfile.mkstemp(prefix='.debian13-', suffix=suffix, dir=str(cdir))
         os.close(fd)
         tmp_path = Path(tmp_name)
+        t_cand = time.monotonic()
+        total = 0
+        resp_status = None
+        redir_count = 0
+        diag.record_download_event(
+            component='debian_image', stage='mirror_try', state_dir=state_dir,
+            mirror_key=source_key, artifact_key=candidate.key, url=candidate.url, url_route='debian_cloud_image',
+            proxy_configured=proxy_port is not None, proxy_port=proxy_port, expected_bytes=candidate.size_bytes,
+        )
         try:
             with artifacts.pinned_urlopen(candidate, timeout=req_timeout, proxy_port=proxy_port, cancel_check=cancel_check) as resp, tmp_path.open('wb') as out:
                 if callable(cancel_check) and cancel_check():
                     raise artifacts.DebianArtifactError('golden_build_cancelled', 'Debian 13 母镜像构建已取消')
                 status = getattr(resp, 'status', 200)
+                resp_status = status if isinstance(status, int) else None
+                redir_count = getattr(resp, '_gvm_redirect_count', 0)
                 if status is not None and status != 200:
                     raise artifacts.DebianArtifactError('debian_bad_response', f'镜像返回状态码 {status}')
                 final_url = resp.geturl() if callable(getattr(resp, 'geturl', None)) else None
@@ -533,7 +687,6 @@ def ensure_debian_base_image(
                     if cl_val != candidate.size_bytes:
                         raise artifacts.DebianArtifactError('debian_bad_response', '镜像返回的体积与预期不一致')
                 h = hashlib.new(candidate.hash_algo)
-                total = 0
                 now_init = time.monotonic()
                 last_report = now_init
                 last_total = 0
@@ -592,8 +745,28 @@ def ensure_debian_base_image(
                     pcompat.harden_private_path(target, is_dir=False)
             except OSError as exc:
                 raise artifacts.DebianArtifactError('debian_disk_write_failed', f'保存 Debian 13 镜像缓存失败（{exc.errno or type(exc).__name__}）') from None
+            diag.record_download_event(
+                component='debian_image', stage='success', state_dir=state_dir,
+                mirror_key=source_key, artifact_key=candidate.key, url=candidate.url, url_route='debian_cloud_image',
+                proxy_configured=proxy_port is not None, proxy_port=proxy_port,
+                http_status=resp_status or 200, redirect_count=redir_count,
+                bytes_downloaded=total, expected_bytes=candidate.size_bytes,
+                duration_ms=int((time.monotonic() - t_cand) * 1000), sha256_matched=True,
+            )
             return (target, source_key) if return_source else target
         except artifacts.DebianArtifactError as exc:
+            st_kind = 'cancelled' if exc.code == 'golden_build_cancelled' else (
+                'mirror_fallback' if (exc.code in _FALLBACK_ARTIFACT_ERROR_CODES and has_fallback) else 'error'
+            )
+            diag.record_download_event(
+                component='debian_image', stage=st_kind, state_dir=state_dir,
+                mirror_key=source_key, artifact_key=candidate.key, url=candidate.url, url_route='debian_cloud_image',
+                proxy_configured=proxy_port is not None, proxy_port=proxy_port,
+                http_status=resp_status, redirect_count=redir_count,
+                error_code=exc.code, exc=exc, bytes_downloaded=total, expected_bytes=candidate.size_bytes,
+                duration_ms=int((time.monotonic() - t_cand) * 1000),
+                sha256_matched=False if exc.code == 'debian_digest_mismatch' else None,
+            )
             if exc.code not in _FALLBACK_ARTIFACT_ERROR_CODES or not has_fallback:
                 if len(candidates) > 1 and exc.code in _FALLBACK_ARTIFACT_ERROR_CODES:
                     failures.append(f'{source_key}:{_short_download_error(exc)}')
@@ -603,6 +776,16 @@ def ensure_debian_base_image(
             if callable(progress_cb):
                 progress_cb('downloading_debian', 26, f'{source_label}下载失败（{_short_download_error(exc)}），改用官方源下载…')
         except (OSError, http.client.HTTPException) as exc:
+            diag.record_download_event(
+                component='debian_image', stage='mirror_fallback' if has_fallback else 'error', state_dir=state_dir,
+                mirror_key=source_key, artifact_key=candidate.key, url=candidate.url, url_route='debian_cloud_image',
+                proxy_configured=proxy_port is not None, proxy_port=proxy_port,
+                http_status=getattr(exc, 'code', None) if isinstance(getattr(exc, 'code', None), int) else resp_status,
+                redirect_count=redir_count,
+                error_code=_short_download_error(exc).lower(), exc=exc,
+                bytes_downloaded=total, expected_bytes=candidate.size_bytes,
+                duration_ms=int((time.monotonic() - t_cand) * 1000),
+            )
             reason = _short_download_error(exc)
             failures.append(f'{source_key}:{reason}')
             if not has_fallback:
@@ -1234,12 +1417,7 @@ def _build_golden_windows_qemu(
                     while rate_window and now - rate_window[0][0] > 60.0:
                         rate_window.popleft()
                     if failed_marker is not None:
-                        fields = failed_marker.split()
-                        stages = {'setup': '初始化', 'gui_deps': '桌面依赖安装', 'signing_key': 'Anthropic 签名密钥下载或校验',
-                                  'claude_desktop': 'Claude Desktop 软件包安装', 'claude_cli': 'Claude Code CLI 安装及收尾'}
-                        stage = stages.get(fields[0], '环境准备') if fields else '环境准备'
-                        code = fields[1] if len(fields) == 2 and fields[1].isdigit() else '未知'
-                        raise artifacts.DebianArtifactError('golden_build_failed', f'{stage}失败（退出码 {code}）')
+                        raise _format_guest_failure(failed_marker)
                     if cur in BUILD_STEPS:
                         pct, message = BUILD_STEPS[cur]
                         if apt_line:
@@ -1268,6 +1446,11 @@ def _build_golden_windows_qemu(
                                 '国内镜像直连出站被策略拦截（疑似本机代理 Fake-IP），请改用官方源后重试'
                                 if proxy_port is not None
                                 else '构建虚拟机出站被策略拦截（疑似本机代理 Fake-IP 或非公网 DNS 解析）'
+                            )
+                            diag.record_download_event(
+                                component='golden_build', stage='error', state_dir=state_dir,
+                                mirror_key=mirror, proxy_configured=proxy_port is not None, proxy_port=proxy_port,
+                                error_code='packet_drop_non_public_ip',
                             )
                             raise artifacts.DebianArtifactError(
                                 'fake_ip_dns_detected',
@@ -1323,9 +1506,9 @@ def _build_golden_windows_qemu(
 
             _cur, _apt, failed_marker, ok_matched = _parse_serial_markers(serial_log, build_nonce)
             if failed_marker is not None:
-                raise artifacts.DebianArtifactError('golden_build_failed', 'Debian 13 母镜像构建阶段报告失败')
+                raise _format_guest_failure(failed_marker)
             if child.returncode != 0 or not ok_matched:
-                raise artifacts.DebianArtifactError('golden_build_failed', 'Debian 13 母镜像构建未正常完成，已保留上一代模板')
+                raise _format_unmarked_failure(_cur)
 
             report('importing_golden', 95, '正在校验并发布新代际 Debian 13 AMD64 母镜像')
             meta = artifacts.import_golden_template(
@@ -1446,6 +1629,8 @@ def build_golden_template(
             started_at=started_at,
             error=error,
             packet_stats=build_policy.snapshot() if build_policy is not None else None,
+            apt_mirror=mirror_key,
+            proxy_port_configured=proxy_port is not None,
         )
 
     if threading.current_thread() is threading.main_thread():
@@ -1665,6 +1850,11 @@ def build_golden_template(
                                     if proxy_port is not None
                                     else '构建虚拟机出站被策略拦截（疑似本机代理 Fake-IP 或非公网 DNS 解析）'
                                 )
+                                diag.record_download_event(
+                                    component='golden_build', stage='error', state_dir=state_dir,
+                                    mirror_key=mirror_key, proxy_configured=proxy_port is not None, proxy_port=proxy_port,
+                                    error_code='packet_drop_non_public_ip',
+                                )
                                 raise artifacts.DebianArtifactError(
                                     'fake_ip_dns_detected',
                                     _format_build_diagnostics(
@@ -1749,7 +1939,7 @@ def build_golden_template(
                 if failure_path.exists():
                     raise _guest_failure(failure_path)
                 if child.returncode != 0 or not (gvm_out / 'BUILD_OK').is_file():
-                    raise artifacts.DebianArtifactError('golden_build_failed', 'Debian 13 母镜像构建未正常完成，已保留上一代模板')
+                    raise _format_unmarked_failure(_guest_marker(step_path))
 
                 report('importing_golden', 95, '正在发布新代际 Debian 13 母镜像并原子切换')
                 meta = artifacts.import_golden_template(
@@ -1805,6 +1995,16 @@ def build_golden_template(
         err_code = getattr(exc, 'code', type(exc).__name__)
         msg = str(exc) if isinstance(exc, artifacts.DebianArtifactError) else f'母镜像构建失败：{type(exc).__name__}'
         terminal_phase = 'cancelled' if err_code == 'golden_build_cancelled' else 'failed'
+        diag.record_download_event(
+            component='golden_build',
+            stage='cancelled' if terminal_phase == 'cancelled' else 'error',
+            state_dir=state_dir,
+            mirror_key=mirror_key,
+            proxy_configured=proxy_port is not None,
+            proxy_port=proxy_port,
+            error_code=err_code.lower() if isinstance(err_code, str) else 'build_failed',
+            exc=exc,
+        )
         report(terminal_phase, 0, msg, error=err_code)
         raise
     finally:
@@ -1836,6 +2036,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument('--cancel-file', type=Path, default=None)
     ap.add_argument('--job-id', default='cli-build')
     args = ap.parse_args(argv)
+    diag.configure_sink(args.state_dir)
     try:
         meta = build_golden_template(
             args.state_dir,

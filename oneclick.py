@@ -34,6 +34,7 @@ import unicodedata
 import uuid
 
 import error_codes
+import diagnostics as diag
 import managed_registry as registry
 import lifecycle
 import vpn_store
@@ -1388,6 +1389,7 @@ def main():
     args = parser.parse_args()
     os.umask(0o077)
     registry.private_dir(args.state_dir)
+    diag.configure_sink(args.state_dir)
     _safe_tart_root(args.tart_home)
     run = execute_resume if args.resume_vpn else execute
     result = run(Context(args.state_dir, args.tart_home, args.worker, args.lock_fd))

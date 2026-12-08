@@ -13,6 +13,7 @@
   <link rel="stylesheet" href="/addon-bridge.css">
   <script src="/preinstall.js" defer></script>
   <script src="/github-star.js" defer></script>
+  <script src="/diagnostics.js" defer></script>
   <script src="/addon-bridge.js" defer></script>
   <script src="/debian.js" defer></script>
   <script src="/app.js" defer></script>
@@ -34,6 +35,7 @@
       </div>
       <button id="addon-restore-btn" class="addon-restore-link" type="button" hidden>显示信箱扩展入口</button>
       <button id="project-star" class="project-star" type="button" hidden aria-haspopup="dialog" aria-controls="project-star-dialog"><span aria-hidden="true">☆</span> Star 支持项目</button>
+      <button id="export-diagnostics-btn" class="sidebar-diag-btn" type="button" aria-haspopup="dialog" aria-controls="diagnostics-dialog">导出诊断日志</button>
       <div class="sidebar-bottom"><span id="connection-indicator" class="connection-dot"></span><span id="connection-label">正在连接本机</span><button id="connection-settings" class="icon-button" type="button" aria-label="配置访问令牌" title="配置访问令牌">⚙</button></div>
     </aside>
     <main id="main" class="main" tabindex="-1">
@@ -104,6 +106,9 @@
     </div>
 
     <p id="addon-error-box" class="form-error" role="alert" hidden></p>
+    <div id="addon-error-diag-wrap" class="addon-row-actions" hidden>
+      <button id="addon-export-diag-btn" class="button button-secondary" type="button">导出诊断日志</button>
+    </div>
 
     <section id="addon-upgrade-section">
       <p class="modal-description">免费开源底座永久可用；升级信箱扩展（$29 USD 一次买断，支持支付宝 / Apple Pay / 银行卡）后，本机 AI 总控可通过单向信箱安全调度隔离虚拟机内的 Claude Code，全程 Ed25519 验签安装。</p>
@@ -269,6 +274,25 @@
     <form id="confirm-form" novalidate><div class="modal-heading"><div><div id="confirm-eyebrow" class="eyebrow">PLEASE CONFIRM</div><h2 id="confirm-title">确认操作</h2></div><button class="icon-button dialog-close" type="button" aria-label="关闭对话框">×</button></div><p id="confirm-description" class="modal-description"></p><p id="confirm-error" class="form-error" role="alert" hidden></p><div class="modal-footer"><button class="button button-secondary dialog-close" type="button">取消</button><button id="confirm-submit" class="button button-primary" type="submit">确认</button></div></form>
   </dialog>
   <dialog id="token-dialog" class="modal" aria-labelledby="token-title" aria-describedby="token-description"><form id="token-form"><div class="modal-heading"><div><div class="eyebrow">LOCAL CONNECTION</div><h2 id="token-title">连接本机服务</h2></div><button class="icon-button dialog-close" type="button" aria-label="关闭对话框">×</button></div><p id="token-description" class="modal-description">请从启动器打开带访问令牌的链接，或在这里手动输入令牌。令牌仅保存在当前标签页的会话中。</p><div class="field"><label for="token-input">访问令牌</label><input id="token-input" type="password" required autocomplete="off" spellcheck="false" placeholder="粘贴本机访问令牌"></div><div class="modal-footer"><button class="button button-secondary dialog-close" type="button">取消</button><button class="button button-primary" type="submit">连接</button></div></form></dialog>
+  <dialog id="diagnostics-dialog" class="modal" aria-labelledby="diagnostics-title" aria-describedby="diagnostics-status">
+    <div class="modal-heading">
+      <div><div class="eyebrow">DIAGNOSTICS</div><h2 id="diagnostics-title">导出脱敏诊断日志</h2></div>
+      <button id="diagnostics-close-icon" class="icon-button" type="button" aria-label="关闭对话框">×</button>
+    </div>
+    <p id="diagnostics-status" class="modal-description">已自动排除访问令牌、代理节点配置、密码与虚拟机文件；发送前建议自行打开复查。</p>
+    <div id="diagnostics-result" class="diagnostics-result-box" hidden>
+      <code id="diagnostics-path" class="diagnostics-path"></code>
+      <p id="diagnostics-meta" class="form-note"></p>
+      <p id="diagnostics-fallback-note" class="form-note" hidden></p>
+    </div>
+    <p id="diagnostics-error" class="form-error" role="alert" hidden></p>
+    <div class="modal-footer diagnostics-actions">
+      <button id="diagnostics-reveal-btn" class="button button-primary" type="button" hidden>在访达中显示</button>
+      <button id="diagnostics-private-btn" class="button button-secondary" type="button">保存到私有目录</button>
+      <button id="diagnostics-export-desktop-btn" class="button button-secondary" type="button">重新导出到桌面</button>
+      <button id="diagnostics-close-btn" class="button button-secondary" type="button">关闭</button>
+    </div>
+  </dialog>
   <div id="toast-region" class="toast-region" role="status" aria-live="polite" aria-atomic="false"></div>
   <noscript><div class="noscript">请启用 JavaScript，以安全地连接本机虚拟机服务。</div></noscript>
 </body>

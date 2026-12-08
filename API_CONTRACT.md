@@ -108,3 +108,12 @@ All routes require the same local Bearer token (and same-origin check on `POST`)
 - `POST /api/addon/integrate` (`{"hosts": [...]}`), `POST /api/addon/check-update` (`{}`), `POST /api/addon/apply-update` (`{"target_version": "X.Y.Z"}`).
 - `POST /api/addon/bind-vm` (`{"vm_type", "vm_name", "acknowledge_write": true, "resolution"?, "conflict_token"?}`) — Performs dry-run path resolution, cross-VM uniqueness & overlap checks, conflict decision table, live prepare, CAS share save via `Controller.debian_shares` / `Controller.save_shares`, and post-save alias persistence.
 - `POST /api/addon/unbind-alias` (`{"vm_type", "vm_name"}`) — Explicitly releases a VM's stored local alias without deleting host directories.
+
+
+## Redacted Diagnostics Export (`/api/diagnostics/*`)
+
+Available on both macOS and Windows (`Host` + `Origin` + `Bearer` auth, strict JSON parsing):
+
+- `GET /diagnostics.js` — Static UI module served alongside other `/static` assets (CSP `script-src 'self'`, zero `innerHTML`, zero inline handlers).
+- `POST /api/diagnostics/export` (`{"destination"?: "desktop"|"private", "reveal"?: bool, "include_runtime_logs"?: bool}`) — Collects a strict whitelist of redacted logs (`summary.json`, `download-diagnostics.jsonl`, `events.jsonl`, `controller.log`, latest `debian-golden-*` build logs, and optional Debian runtime logs when `include_runtime_logs=true`), explicitly excluding `server.json`, `vpn/`, `config.json`, licenses, disk images, and hostnames. Writes the ZIP atomically in-memory to Desktop (macOS `~/Desktop`, Windows `SHGetKnownFolderPath(FOLDERID_Desktop)` with Owner-SID-only verification and no ACL hardening) or safely falls back to an isolated diagnostics directory outside `STATE_DIR` (`GoldVMManager-Diagnostics/`, keeping latest 5 exports). Rate-limited (2s cooldown, 429 `rate_limited`, 409 `busy` when concurrent). Returns `{ok, export_id, filename, saved_location, fallback_reason, display_path, platform, size_bytes, entry_count, truncated, entries_truncated, redacted, revealed, recent_error_count}`.
+- `POST /api/diagnostics/reveal` (`{"export_id": "<32hex>"}`) — Re-verifies `(st_dev, st_ino, st_size)` identity and non-symlink status of a recently exported ZIP from the current process (LRU 10) and reveals it in Finder (`open -R`) or Explorer (`SHParseDisplayName` + `SHOpenFolderAndSelectItems`). Rate-limited (1s cooldown, 404 `export_not_found` / `reveal_failed`).

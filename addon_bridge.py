@@ -27,6 +27,8 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
+import diagnostics as diag
+
 API_BASE = 'https://goldvmmanager.com'
 RELEASE_PRINCIPAL = 'goldvmmanager-release'
 RELEASE_NAMESPACE = 'goldvmmanager-mailbox-release-v1'
@@ -578,6 +580,7 @@ def _http_json(method, url, body_obj=None, headers=None, timeout=15, max_bytes=6
         data = json.dumps(body_obj).encode('utf-8')
         hdrs['Content-Type'] = 'application/json'
     req = Request(url, data=data, headers=hdrs, method=method)
+    t0 = time.monotonic()
     try:
         with build_opener(_NoRedirect()).open(req, timeout=timeout) as resp:
             raw = resp.read(max_bytes + 1)
@@ -594,10 +597,23 @@ def _http_json(method, url, body_obj=None, headers=None, timeout=15, max_bytes=6
         if ra and ra.strip().isdigit():
             meta['retry_after'] = int(ra.strip())
         err.close()
+        if code >= 500:
+            diag.record_download_event(
+                component='addon_bridge', stage='error', url_host='goldvmmanager.com', url_route='addon_api',
+                http_status=code, error_code=f'http_{code}', duration_ms=int((time.monotonic() - t0) * 1000),
+            )
         return code, meta
-    except AddonError:
+    except AddonError as exc:
+        diag.record_download_event(
+            component='addon_bridge', stage='error', url_host='goldvmmanager.com', url_route='addon_api',
+            error_code=exc.code, exc=exc, duration_ms=int((time.monotonic() - t0) * 1000),
+        )
         raise
-    except (URLError, OSError, ValueError, UnicodeError, http.client.HTTPException, RecursionError):
+    except (URLError, OSError, ValueError, UnicodeError, http.client.HTTPException, RecursionError) as exc:
+        diag.record_download_event(
+            component='addon_bridge', stage='error', url_host='goldvmmanager.com', url_route='addon_api',
+            error_code='network_error', exc=exc, duration_ms=int((time.monotonic() - t0) * 1000),
+        )
         raise AddonError('network_error', '暂时无法连接官方服务，请检查网络后重试', 503) from None
 
 
@@ -611,15 +627,18 @@ def _http_download_file(
     clock=time.monotonic,
 ):
     req = Request(url, headers={'User-Agent': 'Gold-VM-Manager-AddonBridge/1.0'}, method='GET')
-    deadline = clock() + total_timeout
+    t0 = clock()
+    deadline = t0 + total_timeout
+    written = 0
+    http_code = None
     try:
         with build_opener(_NoRedirect()).open(req, timeout=timeout) as resp:
+            http_code = getattr(resp, 'status', None)
             if resp.status != 200:
                 raise AddonError('download_failed', '下载安装包失败', 502)
             cl = resp.headers.get('Content-Length')
             if cl and cl.isdigit() and int(cl) > max_bytes:
                 raise AddonError('archive_too_large', '下载文件超出大小上限', 502)
-            written = 0
             with open(dest_path, 'wb') as out:
                 while True:
                     if cancel_ev is not None and cancel_ev.is_set():
@@ -633,9 +652,28 @@ def _http_download_file(
                     if written > max_bytes:
                         raise AddonError('archive_too_large', '下载文件超出大小上限', 502)
                     out.write(chunk)
-    except AddonError:
+        diag.record_download_event(
+            component='addon_bridge', stage='success', url_host='goldvmmanager.com', url_route='addon_download',
+            http_status=200, bytes_downloaded=written, duration_ms=int((clock() - t0) * 1000),
+        )
+    except AddonError as exc:
+        diag.record_download_event(
+            component='addon_bridge',
+            stage='cancelled' if exc.code == 'install_cancelled' else 'error',
+            url_host='goldvmmanager.com', url_route='addon_download',
+            http_status=http_code if isinstance(http_code, int) else None,
+            error_code=exc.code, exc=exc, bytes_downloaded=written,
+            duration_ms=int((clock() - t0) * 1000),
+        )
         raise
-    except (HTTPError, URLError, OSError, http.client.HTTPException):
+    except (HTTPError, URLError, OSError, http.client.HTTPException) as exc:
+        code = exc.code if isinstance(exc, HTTPError) else http_code
+        diag.record_download_event(
+            component='addon_bridge', stage='error', url_host='goldvmmanager.com', url_route='addon_download',
+            http_status=code if isinstance(code, int) else None,
+            error_code='download_failed', exc=exc, bytes_downloaded=written,
+            duration_ms=int((clock() - t0) * 1000),
+        )
         raise AddonError('download_failed', '下载安装包时网络中断', 503) from None
 
 

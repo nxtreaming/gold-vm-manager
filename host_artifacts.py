@@ -20,6 +20,7 @@ import urllib.request
 import uuid
 
 import error_codes
+import diagnostics as diag
 import quarantine_policy
 
 
@@ -385,6 +386,16 @@ def _read_json(directory_fd, name):
         os.close(fd)
 
 
+def _diag_component_for_spec(spec):
+    mapping = {
+        'podman-installer': ('podman_installer', 'github_release'),
+        'tart': ('tart', 'github_release'),
+        'tart-guest-agent': ('tart_guest_agent', 'github_release'),
+        'ipsw': ('ipsw', 'apple_cdn'),
+    }
+    return mapping.get(spec.key, ('ipsw', 'custom'))
+
+
 def _hash_file(fd, spec, attempt, budget, phase):
     before = os.fstat(fd)
     _need(before.st_size == spec.size_bytes, 'size-mismatch')
@@ -402,7 +413,14 @@ def _hash_file(fd, spec, attempt, budget, phase):
         budget.notify(spec, attempt, phase, total)
     _need(_unchanged(before) == _unchanged(os.fstat(fd)), 'file-changed')
     _need(total == spec.size_bytes, 'size-mismatch')
-    _need(digest.hexdigest() == spec.sha256, 'checksum-mismatch')
+    if digest.hexdigest() != spec.sha256:
+        comp, route = _diag_component_for_spec(spec)
+        diag.record_download_event(
+            component=comp, stage='error', artifact_key=spec.key, url=spec.url, url_route=route,
+            error_code='checksum-mismatch', bytes_downloaded=total, expected_bytes=spec.size_bytes,
+            sha256_matched=False,
+        )
+        raise ArtifactError('checksum-mismatch')
     return before
 
 
@@ -447,8 +465,18 @@ def _open_response(spec, proxy, budget):
 
 def _download(fd, spec, attempt, proxy, budget):
     response = None
+    comp, route = _diag_component_for_spec(spec)
+    pport = diag.extract_proxy_port(proxy)
+    t0 = time.monotonic()
+    total = 0
+    http_code = None
+    diag.record_download_event(
+        component=comp, stage='start', artifact_key=spec.key, url=spec.url, url_route=route,
+        proxy_configured=proxy is not None, proxy_port=pport, expected_bytes=spec.size_bytes,
+    )
     try:
         response, host = _open_response(spec, proxy, budget)
+        http_code = getattr(response, 'code', None)
         _need(response.code == 200, 'unexpected-http-status')
         _need(_header(response, 'Content-Range') is None, 'partial-response-refused')
         encoding = _header(response, 'Content-Encoding')
@@ -460,7 +488,6 @@ def _download(fd, spec, attempt, proxy, budget):
         if length is not None:
             _need(re.fullmatch(r'[0-9]{1,12}', length) is not None
                   and int(length) == spec.size_bytes, 'content-length-mismatch')
-        total = 0
         budget.notify(spec, attempt, 'download', total)
         # HTTPResponse.read1 avoids read(size)'s unbounded slow-trickle fill loop.
         reader = response.read1
@@ -475,7 +502,26 @@ def _download(fd, spec, attempt, proxy, budget):
             total += len(data)
             budget.notify(spec, attempt, 'download', total)
         _need(total == spec.size_bytes, 'size-mismatch')
+        diag.record_download_event(
+            component=comp, stage='success', artifact_key=spec.key, url_host=host, url_route=route,
+            proxy_configured=proxy is not None, proxy_port=pport, http_status=200,
+            bytes_downloaded=total, expected_bytes=spec.size_bytes,
+            duration_ms=int((time.monotonic() - t0) * 1000),
+        )
         return host
+    except Exception as exc:
+        err_code = exc.code if isinstance(exc, ArtifactError) else error_codes.network_failure_code(exc, 'download-failed')
+        diag.record_download_event(
+            component=comp,
+            stage='cancelled' if err_code == 'cancelled' else 'error',
+            artifact_key=spec.key, url=spec.url, url_route=route,
+            proxy_configured=proxy is not None, proxy_port=pport,
+            http_status=http_code if isinstance(http_code, int) else None,
+            error_code=err_code, exc=exc,
+            bytes_downloaded=total, expected_bytes=spec.size_bytes,
+            duration_ms=int((time.monotonic() - t0) * 1000),
+        )
+        raise
     finally:
         if response is not None:
             response.close()

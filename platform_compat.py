@@ -1415,3 +1415,233 @@ def windows_iana_timezone() -> str | None:
         return map_windows_tz_to_iana(res.stdout)
     except (OSError, subprocess.TimeoutExpired):
         return None
+
+
+def default_diagnostics_dir(home: Path | None = None) -> Path:
+    """Return an isolated per-user fallback directory for exported diagnostics OUTSIDE STATE_DIR."""
+    h = Path.home() if home is None else Path(home)
+    if IS_WINDOWS:
+        local_app_data = os.environ.get('LOCALAPPDATA')
+        if local_app_data:
+            base = Path(local_app_data)
+            if base.is_absolute():
+                if base.exists():
+                    base = base.resolve()
+                return base / 'GoldVMManager-Diagnostics'
+        if h.exists():
+            h = h.resolve()
+        return h / 'AppData' / 'Local' / 'GoldVMManager-Diagnostics'
+    return h / 'Library' / 'Application Support' / 'GoldVMManager-Diagnostics'
+
+
+def is_windows_cloud_only_reparse(path: Path) -> bool:
+    """Return True ONLY when path is a Windows Cloud Files placeholder (OneDrive KFM), never symlink/mount."""
+    if not IS_WINDOWS:
+        return False
+    try:
+        st = os.lstat(Path(path))
+    except OSError:
+        return False
+    attrs = getattr(st, 'st_file_attributes', 0)
+    FILE_ATTRIBUTE_REPARSE_POINT = 0x400
+    if not (attrs & FILE_ATTRIBUTE_REPARSE_POINT):
+        return False
+    tag = getattr(st, 'st_reparse_tag', 0)
+    # Explicitly reject symlink (0xA000000C) and mount point / junction (0xA0000003).
+    if tag in (0xA000000C, 0xA0000003, 0):
+        return False
+    # Microsoft IO_REPARSE_TAG_CLOUD_* family: 0x9000001A .. 0x9000F01A
+    return (tag & 0xFFFF0FFF) == 0x9000001A
+
+
+def is_unsafe_reparse_or_symlink(path: Path, *, allow_cloud_reparse: bool = False) -> bool:
+    """Return True if path is a symlink/junction/reparse point (optionally allowing OneDrive cloud dirs)."""
+    if not is_reparse_or_symlink(path):
+        return False
+    if allow_cloud_reparse and IS_WINDOWS and is_windows_cloud_only_reparse(path):
+        return False
+    return True
+
+
+def windows_desktop_dir(home: Path | None = None) -> Path | None:
+    """Resolve real Windows Desktop via SHGetKnownFolderPath(FOLDERID_Desktop), supporting OneDrive KFM."""
+    if not IS_WINDOWS:
+        h = Path.home() if home is None else Path(home)
+        return h / 'Desktop'
+    try:
+        class _GUID(ctypes.Structure):
+            _fields_ = [
+                ('Data1', wintypes.DWORD),
+                ('Data2', wintypes.WORD),
+                ('Data3', wintypes.WORD),
+                ('Data4', ctypes.c_ubyte * 8),
+            ]
+
+        # FOLDERID_Desktop = {B4BFCC3A-DB2C-424C-B029-7FE99A87C641}
+        folder_id = _GUID(
+            0xB4BFCC3A, 0xDB2C, 0x424C,
+            (ctypes.c_ubyte * 8)(0xB0, 0x29, 0x7F, 0xE9, 0x9A, 0x87, 0xC6, 0x41),
+        )
+        shell32 = ctypes.WinDLL('shell32', use_last_error=True)
+        ole32 = ctypes.WinDLL('ole32', use_last_error=True)
+        shell32.SHGetKnownFolderPath.argtypes = [
+            ctypes.POINTER(_GUID), wintypes.DWORD, wintypes.HANDLE, ctypes.POINTER(ctypes.c_void_p)
+        ]
+        shell32.SHGetKnownFolderPath.restype = ctypes.c_long
+        ole32.CoTaskMemFree.argtypes = [ctypes.c_void_p]
+        ole32.CoTaskMemFree.restype = None
+
+        raw_ptr = ctypes.c_void_p()
+        hr = shell32.SHGetKnownFolderPath(ctypes.byref(folder_id), 0, None, ctypes.byref(raw_ptr))
+        if hr == 0 and raw_ptr.value:
+            try:
+                desktop_str = ctypes.wstring_at(raw_ptr.value)
+                if desktop_str:
+                    return Path(desktop_str)
+            finally:
+                ole32.CoTaskMemFree(raw_ptr)
+    except (OSError, AttributeError, ValueError):
+        pass
+    h = Path.home() if home is None else Path(home)
+    return h / 'Desktop'
+
+
+def verify_windows_owner_sid_only(path: Path, *, is_dir: bool = False, allow_cloud_reparse: bool = False) -> bool:
+    """Verify Owner SID on Windows without requiring SE_DACL_PROTECTED (suitable for inherited Desktop dirs)."""
+    if not IS_WINDOWS:
+        return True
+    p = Path(path)
+    if is_unsafe_reparse_or_symlink(p, allow_cloud_reparse=allow_cloud_reparse):
+        return False
+    READ_CONTROL = 0x00020000
+    SE_FILE_OBJECT = 1
+    OWNER_SECURITY_INFORMATION = 0x00000001
+    FILE_ATTRIBUTE_DIRECTORY = 0x10
+    FILE_FLAG_BACKUP_SEMANTICS = 0x02000000
+    FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000
+    OPEN_EXISTING = 3
+    FILE_SHARE_ALL = 0x00000001 | 0x00000002 | 0x00000004
+    INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+
+    flags = FILE_FLAG_OPEN_REPARSE_POINT | (FILE_FLAG_BACKUP_SEMANTICS if is_dir else 0)
+    handle = _kernel32.CreateFileW(str(p), READ_CONTROL, FILE_SHARE_ALL, None, OPEN_EXISTING, flags, None)
+    if not handle or handle == INVALID_HANDLE_VALUE:
+        return False
+    try:
+        info = _BY_HANDLE_FILE_INFORMATION()
+        if not _kernel32.GetFileInformationByHandle(handle, ctypes.byref(info)):
+            return False
+        actual_is_dir = bool(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+        if actual_is_dir != is_dir:
+            return False
+        if not is_dir and info.nNumberOfLinks != 1:
+            return False
+
+        owner_sid = ctypes.c_void_p()
+        sd = ctypes.c_void_p()
+        rc = _advapi32.GetSecurityInfo(
+            handle, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION,
+            ctypes.byref(owner_sid), None, None, None, ctypes.byref(sd),
+        )
+        if rc != 0 or not sd.value or not owner_sid.value:
+            return False
+        try:
+            my_sid_str = current_user_sid_windows()
+            # Allow current user or BUILTIN\Administrators (elevated-created standard profile dirs)
+            allowed_sids = []
+            for sid_txt in (my_sid_str, 'S-1-5-32-544'):
+                ptr = ctypes.c_void_p()
+                if _advapi32.ConvertStringSidToSidW(sid_txt, ctypes.byref(ptr)):
+                    allowed_sids.append(ptr)
+            try:
+                return any(_advapi32.EqualSid(owner_sid, ok_sid) for ok_sid in allowed_sids)
+            finally:
+                for ptr in allowed_sids:
+                    _kernel32.LocalFree(ptr)
+        finally:
+            _kernel32.LocalFree(sd)
+    except (OSError, ValueError):
+        return False
+    finally:
+        _kernel32.CloseHandle(handle)
+
+
+def reveal_file_in_file_manager(path: Path) -> bool:
+    """Reveal an existing regular file in Finder (macOS) or Explorer (Windows via Shell API)."""
+    p = Path(path)
+    if not p.is_absolute() or is_reparse_or_symlink(p) or not p.is_file():
+        return False
+    if not IS_WINDOWS:
+        try:
+            res = subprocess.run(
+                ['/usr/bin/open', '-R', str(p)],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                timeout=10, env=clean_subprocess_env(),
+            )
+            return res.returncode == 0
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+
+    # Windows: prefer shell32 SHParseDisplayName + SHOpenFolderAndSelectItems (handles spaces/commas/Unicode)
+    try:
+        ole32 = ctypes.WinDLL('ole32', use_last_error=True)
+        shell32 = ctypes.WinDLL('shell32', use_last_error=True)
+
+        ole32.CoInitializeEx.argtypes = [ctypes.c_void_p, wintypes.DWORD]
+        ole32.CoInitializeEx.restype = ctypes.c_long
+        ole32.CoUninitialize.argtypes = []
+        ole32.CoUninitialize.restype = None
+
+        shell32.SHParseDisplayName.argtypes = [
+            wintypes.LPCWSTR, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p),
+            wintypes.ULONG, ctypes.POINTER(wintypes.ULONG),
+        ]
+        shell32.SHParseDisplayName.restype = ctypes.c_long
+        shell32.SHOpenFolderAndSelectItems.argtypes = [
+            ctypes.c_void_p, wintypes.UINT, ctypes.c_void_p, wintypes.DWORD,
+        ]
+        shell32.SHOpenFolderAndSelectItems.restype = ctypes.c_long
+        shell32.ILFree.argtypes = [ctypes.c_void_p]
+        shell32.ILFree.restype = None
+
+        COINIT_APARTMENTTHREADED = 0x2
+        hr_init = ole32.CoInitializeEx(None, COINIT_APARTMENTTHREADED)
+        # S_OK (0) or S_FALSE (1) require matching CoUninitialize; RPC_E_CHANGED_MODE (-2147417850) must NOT uninit
+        need_uninit = hr_init in (0, 1)
+        try:
+            pidl = ctypes.c_void_p()
+            sfgao_out = wintypes.ULONG(0)
+            hr_parse = shell32.SHParseDisplayName(str(p), None, ctypes.byref(pidl), 0, ctypes.byref(sfgao_out))
+            if hr_parse == 0 and pidl.value:
+                try:
+                    hr_open = shell32.SHOpenFolderAndSelectItems(pidl, 0, None, 0)
+                    if hr_open == 0:
+                        return True
+                finally:
+                    shell32.ILFree(pidl)
+        finally:
+            if need_uninit:
+                ole32.CoUninitialize()
+    except (OSError, AttributeError, ValueError):
+        pass
+
+    # Fallback: GetWindowsDirectoryW + explorer.exe (strictly reject commas/quotes/control chars)
+    s = str(p)
+    if any(ch in s for ch in (',', '"', '\r', '\n', '\x00')):
+        return False
+    try:
+        buf = ctypes.create_unicode_buffer(32768)
+        n = _kernel32.GetWindowsDirectoryW(buf, len(buf))
+        if not n or n >= len(buf):
+            return False
+        explorer = Path(buf.value) / 'explorer.exe'
+        if not explorer.is_file() or is_reparse_or_symlink(explorer):
+            return False
+        subprocess.Popen(
+            [str(explorer), f'/select,{s}'],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            env=clean_subprocess_env(),
+        )
+        return True
+    except OSError:
+        return False

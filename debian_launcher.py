@@ -33,6 +33,7 @@ import debian_artifacts as artifacts
 import debian_policy
 import debian_registry as dreg
 import iso9660_builder
+import diagnostics as diag
 import managed_registry as registry
 import platform_compat as pcompat
 import qemu_net_relay
@@ -2041,6 +2042,7 @@ def main(argv: list[str] | None = None) -> int:
     clip_grp.add_argument('--clipboard', dest='clipboard_enabled', action='store_true', default=None)
     clip_grp.add_argument('--no-clipboard', dest='clipboard_enabled', action='store_false')
     args = ap.parse_args(argv)
+    diag.configure_sink(args.state_dir)
     return run_vm(
         state_dir=args.state_dir,
         source_dir=args.source_dir,

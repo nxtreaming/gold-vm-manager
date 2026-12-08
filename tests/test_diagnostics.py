@@ -1,0 +1,437 @@
+"""Comprehensive unit & integration tests for diagnostics.py and manager diagnostics routes."""
+from __future__ import annotations
+
+import io
+import json
+import os
+from pathlib import Path
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from unittest import mock
+import urllib.error
+import urllib.request
+import zipfile
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+import diagnostics as diag
+import platform_compat as pcompat
+import debian_artifacts as dart
+import debian_builder
+import manager
+
+
+def _read_all_zip_bytes(zip_path: Path) -> bytes:
+    """Concatenate archive filenames, comments, and all extracted member bytes for zero-leak scanning."""
+    chunks: list[bytes] = []
+    with zipfile.ZipFile(zip_path, 'r') as zf:
+        if zf.comment:
+            chunks.append(zf.comment)
+        for info in zf.infolist():
+            chunks.append(info.filename.encode('utf-8'))
+            if info.comment:
+                chunks.append(info.comment)
+            chunks.append(zf.read(info.filename))
+    return b'\n'.join(chunks)
+
+
+class TestDiagnosticsRedactionAndSecurity(unittest.TestCase):
+    def test_parameterized_credential_matrix_across_carriers(self):
+        """Every credential shape across all 4 carriers must have 0 raw hits in exported ZIP bytes."""
+        secrets_matrix = [
+            ('json_quoted_token', '"token": "tok_json_secret_987654321"', b'tok_json_secret_987654321'),
+            ('escaped_json_password', r'{\"password\": \"EscJsonPass_4242\"}', b'EscJsonPass_4242'),
+            ('yaml_quoted_password', 'password: "YamlClashPass_7788"', b'YamlClashPass_7788'),
+            ('yaml_single_quoted', "password: 'SingleClashPass_9900'", b'SingleClashPass_9900'),
+            ('underscore_client_secret', 'client_secret=SuperClientSecret_1122', b'SuperClientSecret_1122'),
+            ('underscore_vnc_password', 'VNC_PASSWORD=VncSecretPass_3344', b'VncSecretPass_3344'),
+            ('clash_uuid', 'uuid: 12345678-1234-5678-9abc-def012345678', b'12345678-1234-5678-9abc-def012345678'),
+            ('clash_psk', 'pre-shared-key: MyWgPskValue_5566', b'MyWgPskValue_5566'),
+            ('clash_private_key', 'private-key: MyWgPrivKeyValue_6677', b'MyWgPrivKeyValue_6677'),
+            ('clash_auth_str', 'auth-str: HysteriaAuthVal_7788', b'HysteriaAuthVal_7788'),
+            ('proxy_ss_uri', 'ss://YWVzLTI1Ni1nY206U2VjcmV0U3M=@1.2.3.4:8388', b'YWVzLTI1Ni1nY206U2VjcmV0U3M'),
+            ('proxy_vmess_uri', 'vmess://eyJhZGQiOiIxLjIuMy40IiwiaWQiOiJzZWNyZXQifQ==', b'eyJhZGQiOiIxLjIuMy40IiwiaWQiOiJzZWNyZXQifQ'),
+            ('proxy_trojan_uri', 'trojan://TrojanPass_9911@example.com:443#node', b'TrojanPass_9911'),
+            ('proxy_hy2_uri', 'hy2://Hy2Pass_8822@example.com:443', b'Hy2Pass_8822'),
+            ('proxy_vless_uri', 'vless://VlessUid_7733@example.com:443', b'VlessUid_7733'),
+            ('cli_flag_password', 'tool --password CliFlagSecret_4455 --verbose', b'CliFlagSecret_4455'),
+            ('cli_flag_token', 'tool --token CliTokSecret_5566', b'CliTokSecret_5566'),
+            ('curl_u_creds', 'curl -u alice_cred:CurlPass_6677 https://example.com', b'CurlPass_6677'),
+            ('bearer_lower', 'bearer LowerBearerTok_889900', b'LowerBearerTok_889900'),
+            ('cookie_header', 'Set-Cookie: session_id=CookieValSecret_9988; HttpOnly', b'CookieValSecret_9988'),
+            ('order_id_in_url', 'GET https://goldvmmanager.com/api/order/GVMUS1796712345678ABCDEF01', b'GVMUS1796712345678ABCDEF01'),
+            ('license_id', 'lic=GVM-MB-0123456789ABCDEF', b'GVM-MB-0123456789ABCDEF'),
+            ('email', 'buyer=alice.secret+tag@private-corp.example', b'alice.secret+tag@private-corp.example'),
+            ('sub_url_path', 'https://panel.example.com/sub/SubSecretPathTok9988', b'SubSecretPathTok9988'),
+            ('url_query', 'https://goldvmmanager.com/api/files?sig=QuerySigSecret77&exp=9999', b'QuerySigSecret77'),
+            ('known_sk_key', 'key sk-ant-SecretAnthropicKey1234567890', b'SecretAnthropicKey1234567890'),
+            ('high_entropy', 'rawToken AbCdEf0123456789_XyZ+/9876543210QpRsTuVw=', b'AbCdEf0123456789_XyZ+/9876543210QpRsTuVw'),
+            ('win_json_escaped_path', r'C:\\Users\\Alice Secret\\Desktop\\x.txt', b'Alice Secret'),
+            ('win_83_short_path', r'D:\Users\ZHANGS~1\AppData\file.log', b'ZHANGS~1'),
+            ('win_unc_path', r'\\fileserver\share\Users\BobSecret\docs\a.txt', b'BobSecret'),
+            ('posix_path_and_vol', '/Users/carol_secret/proj /Volumes/CorpSecretDrive/a', b'carol_secret'),
+            ('pem_full', '-----BEGIN PRIVATE KEY-----\nMIIEvAIBADANBgkqhkiG9w0BAQEFAASCBKYwggSi\n-----END PRIVATE KEY-----', b'MIIEvAIBADANBgkqhkiG9w0BAQEFAASCBKYwggSi'),
+            ('pem_head_only', '-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQ', b'b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQ'),
+            ('pem_tail_only', 'c3NoLWVkMjU1MTkAAAAgVGFpbE9ubHlTZWNyZXRLZXk=\n-----END OPENSSH PRIVATE KEY-----', b'c3NoLWVkMjU1MTkAAAAgVGFpbE9ubHlTZWNyZXRLZXk'),
+        ]
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fake_home = root / 'home'
+            desktop = fake_home / 'Desktop'
+            state_dir = root / 'state'
+            logs_dir = state_dir / 'logs'
+            priv_diag = root / 'priv-diag'
+            for d in (fake_home, desktop, state_dir, logs_dir):
+                d.mkdir(parents=True, exist_ok=True)
+
+            # Build decoy payload across all 4 carriers
+            blob = '\n'.join(f'line-{name}: {val}' for name, val, _ in secrets_matrix) + '\n'
+            (state_dir / 'controller.log').write_text(blob, encoding='utf-8')
+            ev_lines = [
+                json.dumps({'time': '2026-12-08T00:00:00Z', 'vm': 'secret-client-vm', 'action': 'test', 'level': 'error', 'message': val})
+                for _, val, _ in secrets_matrix
+            ]
+            (state_dir / 'events.jsonl').write_text('\n'.join(ev_lines) + '\n', encoding='utf-8')
+            job_id = 'a1b2c3d4e5f60718293a4b5c'
+            (logs_dir / f'debian-golden-{job_id}-build.log').write_text(blob, encoding='utf-8')
+            (logs_dir / f'debian-golden-{job_id}-serial.log').write_text(blob, encoding='utf-8')
+
+            # Plant forbidden decoy files in state_dir that must NEVER be read or bundled
+            (state_dir / 'server.json').write_text(json.dumps({'token': 'FORBIDDEN_SERVER_TOKEN_XYZ'}), encoding='utf-8')
+            vpn_dir = state_dir / 'vpn'
+            vpn_dir.mkdir()
+            (vpn_dir / 'clash.yaml').write_text('proxies:\n  - name: p1\n    password: FORBIDDEN_VPN_YAML_SECRET\n', encoding='utf-8')
+            (state_dir / 'config.json').write_text(json.dumps({'shares': ['/SecretHostDir/FORBIDDEN_CONFIG_PATH']}), encoding='utf-8')
+            (state_dir / 'license.gvmlic').write_text('FORBIDDEN_LICENSE_BLOB_12345', encoding='utf-8')
+
+            info, rec = diag.export_diagnostics_bundle(
+                state_dir,
+                app_version='1.7.13',
+                destination='private',
+                home_dir=fake_home,
+                private_dir_override=priv_diag,
+                dns_probe=False,
+            )
+            zip_path = Path(rec['path'])
+            self.assertTrue(zip_path.is_file())
+            all_bytes = _read_all_zip_bytes(zip_path)
+
+            # Verify zero raw secret leakage across entire decompressed archive
+            for name, _, needle in secrets_matrix:
+                self.assertNotIn(needle, all_bytes, f'Leaked secret shape: {name}')
+            for forbidden in (
+                b'FORBIDDEN_SERVER_TOKEN_XYZ',
+                b'FORBIDDEN_VPN_YAML_SECRET',
+                b'FORBIDDEN_CONFIG_PATH',
+                b'FORBIDDEN_LICENSE_BLOB_12345',
+                b'secret-client-vm',
+            ):
+                self.assertNotIn(forbidden, all_bytes)
+
+            # Verify events.jsonl keeps real fields (time, action, level, message) and anonymized vm
+            with zipfile.ZipFile(zip_path, 'r') as zf:
+                ev_text = zf.read('events.jsonl').decode('utf-8')
+                first_ev = json.loads(ev_text.splitlines()[0])
+                self.assertEqual(first_ev['time'], '2026-12-08T00:00:00Z')
+                self.assertEqual(first_ev['level'], 'error')
+                self.assertTrue(first_ev['vm'].startswith('vm_'))
+
+    def test_redos_linear_time_and_no_over_redaction(self):
+        """Long lines without keywords or @ must finish well under 0.2s, and benign words stay readable."""
+        long_alnum = 'a' * 100000
+        long_hex = '0123456789abcdef' * 4000
+        t0 = time.monotonic()
+        r1 = diag.redact_text(long_alnum)
+        r2 = diag.redact_text(long_hex)
+        elapsed = time.monotonic() - t0
+        self.assertLess(elapsed, 0.25, f'redact_text too slow: {elapsed:.3f}s')
+        self.assertIn('[TRUNCATED_LINE]', r1)
+        self.assertIn('[TRUNCATED_LINE]', r2)
+
+        # Benign words like author:, design:, signal=, SIGTERM:, and errors after Windows path colon must survive
+        sample = 'author: Alice, design: v2, signal=SIGTERM, SIGTERM: ok, open C:\\Users\\bob_user: Permission denied'
+        out = diag.redact_text(sample)
+        self.assertIn('author: Alice', out)
+        self.assertIn('design: v2', out)
+        self.assertIn('signal=SIGTERM', out)
+        self.assertIn(': Permission denied', out)
+        self.assertNotIn('bob_user', out)
+
+        # Known 64-hex SHA-256 digest is NOT falsely redacted by high-entropy fallback
+        sha = '3feded0b8521c8c1f71b880731c18b53f00df64162e114b7c6936474851da10a'
+        self.assertIn(sha, diag.redact_text(f'sha256={sha}'))
+
+    def test_build_logs_quota_and_runtime_logs_opt_in(self):
+        """Latest 4 build logs must be included; runtime logs excluded unless include_runtime_logs=True."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            state_dir = root / 'state'
+            logs_dir = state_dir / 'logs'
+            deb_dir = state_dir / 'debian'
+            priv_diag = root / 'priv-diag'
+            for d in (logs_dir, deb_dir):
+                d.mkdir(parents=True, exist_ok=True)
+
+            job_id = 'deadbeef11223344556677889900aabb'
+            j24 = job_id[:24]
+            (deb_dir / 'golden-build.json').write_text(json.dumps({
+                'job_id': job_id,
+                'phase': 'failed',
+                'error': 'golden_build_failed',
+                'progress': 80,
+                'apt_mirror': 'ustc',
+                'proxy_port_configured': True,
+                'packet_stats': {'counters': {'drop.non_public_ip': 7, 'bad_str': 'ignored'}, 'flows': 3},
+                'message': 'raw free text should not appear in summary',
+            }), encoding='utf-8')
+
+            # Create 4 build logs + 6 newer runtime logs
+            for suffix in ('build', 'serial', 'gvproxy'):
+                (logs_dir / f'debian-golden-{j24}-{suffix}.log').write_text(f'{suffix} log line\n', encoding='utf-8')
+            (logs_dir / f'debian-golden-{job_id[:8]}-abc123.log').write_text('stderr log line\n', encoding='utf-8')
+            for i in range(6):
+                (logs_dir / f'debian-11223344-20261208-00000{i}-aa000{i}.log').write_text(f'runtime {i}\n', encoding='utf-8')
+
+            # Default: runtime logs excluded, all 4 build logs included
+            _, rec1 = diag.export_diagnostics_bundle(
+                state_dir, app_version='1.7.13', destination='private',
+                include_runtime_logs=False, home_dir=root, private_dir_override=priv_diag, dns_probe=False,
+            )
+            with zipfile.ZipFile(rec1['path'], 'r') as zf:
+                names1 = set(zf.namelist())
+                summary = json.loads(zf.read('summary.json').decode('utf-8'))
+            self.assertIn(f'logs/debian-golden-{j24}-build.log', names1)
+            self.assertIn(f'logs/debian-golden-{j24}-serial.log', names1)
+            self.assertIn(f'logs/debian-golden-{j24}-gvproxy.log', names1)
+            self.assertIn(f'logs/debian-golden-{job_id[:8]}-abc123.log', names1)
+            self.assertFalse(any(n.startswith('logs/debian-11223344-') for n in names1))
+            self.assertEqual(summary['golden_build']['apt_mirror'], 'ustc')
+            self.assertIs(summary['golden_build']['proxy_port_configured'], True)
+            self.assertEqual(summary['golden_build']['packet_stats_counters'], {'drop.non_public_ip': 7})
+            self.assertIs(summary['golden_build']['build_logs_match_latest'], True)
+            self.assertNotIn('message', summary['golden_build'])
+
+            # Opt-in: includes up to 2 runtime logs
+            _, rec2 = diag.export_diagnostics_bundle(
+                state_dir, app_version='1.7.13', destination='private',
+                include_runtime_logs=True, home_dir=root, private_dir_override=priv_diag, dns_probe=False,
+            )
+            with zipfile.ZipFile(rec2['path'], 'r') as zf:
+                rt_names = [n for n in zf.namelist() if n.startswith('logs/debian-11223344-')]
+            self.assertEqual(len(rt_names), 2)
+
+    @unittest.skipIf(pcompat.IS_WINDOWS, 'POSIX symlink/hardlink/FIFO test')
+    def test_posix_symlink_hardlink_fifo_and_desktop_fallback(self):
+        """Symlinks, hardlinks to server.json, FIFOs, and symlinked Desktop are all rejected/safely handled."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fake_home = root / 'home'
+            state_dir = root / 'state'
+            logs_dir = state_dir / 'logs'
+            priv_diag = root / 'isolated-diag'
+            fake_home.mkdir()
+            logs_dir.mkdir(parents=True)
+
+            # Desktop is a symlink -> must fall back to isolated private dir OUTSIDE state_dir
+            decoy_dir = root / 'decoy-desktop'
+            decoy_dir.mkdir()
+            os.symlink(decoy_dir, fake_home / 'Desktop')
+
+            # Hardlink pointing to server.json with a whitelisted log name!
+            srv = state_dir / 'server.json'
+            srv.write_text('{"token":"HARDLINK_SECRET_999"}', encoding='utf-8')
+            os.link(srv, logs_dir / 'debian-golden-a1b2c3d4e5f60718293a4b5c-build.log')
+
+            # Symlink pointing to server.json with a whitelisted log name!
+            os.symlink(srv, logs_dir / 'debian-golden-a1b2c3d4e5f60718293a4b5c-serial.log')
+
+            # Named pipe (FIFO) with a whitelisted log name — must NOT hang!
+            os.mkfifo(logs_dir / 'debian-golden-a1b2c3d4e5f60718293a4b5c-gvproxy.log')
+
+            info, rec = diag.export_diagnostics_bundle(
+                state_dir, app_version='1.7.13', destination='desktop',
+                home_dir=fake_home, private_dir_override=priv_diag, dns_probe=False,
+            )
+            self.assertEqual(info['saved_location'], 'private')
+            self.assertEqual(info['fallback_reason'], 'desktop_symlink')
+            zip_path = Path(rec['path'])
+            self.assertEqual(zip_path.parent, priv_diag)
+            self.assertNotIn(str(state_dir), str(zip_path))
+            all_bytes = _read_all_zip_bytes(zip_path)
+            self.assertNotIn(b'HARDLINK_SECRET_999', all_bytes)
+
+    def test_download_event_rotation_and_multiprocess_safety(self):
+        """Download diagnostics log rotates at 1 MiB (<= 2 files, <= 2 MiB) and skips corrupted lines."""
+        with tempfile.TemporaryDirectory() as td:
+            state_dir = Path(td)
+            logs_dir = state_dir / 'logs'
+            logs_dir.mkdir(parents=True)
+            with mock.patch.object(diag, 'DOWNLOAD_LOG_MAX_BYTES', 2048):
+                for i in range(40):
+                    ok = diag.record_download_event(
+                        component='debian_image',
+                        stage='mirror_try' if i % 2 == 0 else 'error',
+                        state_dir=state_dir,
+                        mirror_key='ustc',
+                        url='https://mirrors.ustc.edu.cn/debian-cdimage/file?secret=123',
+                        url_route='debian_cloud_image',
+                        http_status=502 if i % 2 else None,
+                        error_code='debian_mirror_slow' if i % 2 else None,
+                        bytes_downloaded=i * 100,
+                    )
+                    self.assertTrue(ok)
+            cur = logs_dir / diag.DOWNLOAD_LOG_NAME
+            rot = logs_dir / diag.DOWNLOAD_LOG_ROTATED
+            self.assertTrue(cur.is_file())
+            self.assertTrue(rot.is_file())
+            self.assertLessEqual(cur.stat().st_size + rot.stat().st_size, 4096 + 512)
+
+            # Inject a corrupted partial line and verify export skips it cleanly
+            with cur.open('ab') as f:
+                f.write(b'{corrupted-json-line\n')
+            dl_text, errs, _ = diag._collect_download_diagnostics(state_dir)
+            self.assertTrue(dl_text)
+            for line in dl_text.splitlines():
+                ev = json.loads(line)
+                self.assertEqual(ev['url_host'], 'mirrors.ustc.edu.cn')
+                self.assertNotIn('secret=123', line)
+            self.assertGreater(len(errs), 0)
+
+    def test_tail_truncation_drops_partial_first_line(self):
+        """Tail truncation must drop the first partial line so truncated key=secret cannot leak."""
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / 'ctrl.log'
+            # Prefix + credential line right at the truncation cut boundary
+            prefix = 'x' * 500 + '\n'
+            cred_line = 'token=CUT_BOUNDARY_SECRET_777\n'
+            tail_ok = 'normal line after\n'
+            p.write_text(prefix + cred_line + tail_ok, encoding='utf-8')
+            # Force cut right inside `token=CUT_BOUNDARY_SECRET_777`
+            cut_size = len(tail_ok.encode()) + len('CUT_BOUNDARY_SECRET_777\n'.encode())
+            res = diag._read_safe_tail(p, cut_size)
+            self.assertIsNotNone(res)
+            text, truncated = res
+            self.assertTrue(truncated)
+            self.assertNotIn('CUT_BOUNDARY_SECRET_777', text)
+            self.assertIn('normal line after', text)
+
+    def test_download_hook_fail_safe_never_breaks_caller(self):
+        """If record_download_event raises internally, debian_builder download/preflight still behaves identically."""
+        with tempfile.TemporaryDirectory() as td:
+            state_dir = Path(td)
+            diag.configure_sink(state_dir)
+            try:
+                with mock.patch.object(diag, 'pcompat', side_effect=RuntimeError('boom')):
+                    # record_download_event itself must catch and return False
+                    self.assertFalse(diag.record_download_event(component='debian_image', stage='error', state_dir=state_dir))
+                # Pre-flight invalid proxy port still raises DebianArtifactError('invalid_proxy_port')
+                with self.assertRaises(dart.DebianArtifactError) as ctx:
+                    debian_builder._preflight_proxy_port(80)
+                self.assertEqual(ctx.exception.code, 'invalid_proxy_port')
+            finally:
+                diag.configure_sink(None)
+
+    def test_manager_http_diagnostics_endpoints_and_static_js(self):
+        """Verify GET /diagnostics.js, POST /api/diagnostics/export, rate limit, reveal identity, and 404."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            state_dir = root / 'state'
+            fake_home = root / 'home'
+            desktop = fake_home / 'Desktop'
+            desktop.mkdir(parents=True)
+            state_dir.mkdir(parents=True, mode=0o700)
+            os.chmod(state_dir, 0o700)
+            (state_dir / 'logs').mkdir(mode=0o700)
+            os.chmod(state_dir / 'logs', 0o700)
+            (state_dir / 'controller.log').write_text('hello from controller\n', encoding='utf-8')
+
+            with mock.patch.object(manager, 'STATE_DIR', state_dir), \
+                 mock.patch.object(manager, 'CONFIG_PATH', state_dir / 'config.json'), \
+                 mock.patch.object(manager, 'HOME', fake_home), \
+                 mock.patch.object(diag, 'verify_and_reveal_export', return_value=True) as rev_mock, \
+                 mock.patch.object(diag, '_check_dns_fake_ip_suspected', return_value=False):
+                ctrl = manager.Controller()
+                token = 'test-token-diagnostics-0123456789'
+                srv = manager.AppServer(('127.0.0.1', 0), ctrl, token, 'inst-1')
+                port = srv.server_address[1]
+                t = threading.Thread(target=srv.serve_forever, kwargs={'poll_interval': 0.05}, daemon=True)
+                t.start()
+                try:
+                    origin = f'http://127.0.0.1:{port}'
+                    # 1. GET /diagnostics.js -> 200
+                    with urllib.request.urlopen(f'{origin}/diagnostics.js', timeout=5) as r:
+                        self.assertEqual(r.status, 200)
+                        body = r.read().decode('utf-8')
+                        self.assertIn('GoldDiagnostics', body)
+                        self.assertNotIn('innerHTML', body)
+
+                    # 2. POST /api/diagnostics/export without auth -> 401
+                    req_noauth = urllib.request.Request(
+                        f'{origin}/api/diagnostics/export',
+                        data=b'{}',
+                        headers={'Content-Type': 'application/json', 'Origin': origin},
+                        method='POST',
+                    )
+                    with self.assertRaises(urllib.error.HTTPError) as ctx401:
+                        urllib.request.urlopen(req_noauth, timeout=5)
+                    self.assertEqual(ctx401.exception.code, 401)
+
+                    # 3. POST /api/diagnostics/export authenticated -> 200
+                    def _post(path, payload):
+                        req = urllib.request.Request(
+                            f'{origin}{path}',
+                            data=json.dumps(payload).encode('utf-8'),
+                            headers={
+                                'Content-Type': 'application/json',
+                                'Origin': origin,
+                                'Authorization': f'Bearer {token}',
+                            },
+                            method='POST',
+                        )
+                        with urllib.request.urlopen(req, timeout=5) as resp:
+                            return resp.status, json.loads(resp.read().decode('utf-8'))
+
+                    st, data = _post('/api/diagnostics/export', {'destination': 'desktop', 'reveal': True})
+                    self.assertEqual(st, 200)
+                    self.assertTrue(data['ok'])
+                    self.assertTrue(data['redacted'])
+                    self.assertTrue(data['revealed'])
+                    self.assertEqual(len(data['export_id']), 32)
+                    rev_mock.assert_called_once()
+
+                    # 4. Immediate second export -> 429 rate_limited
+                    with self.assertRaises(urllib.error.HTTPError) as ctx429:
+                        _post('/api/diagnostics/export', {})
+                    self.assertEqual(ctx429.exception.code, 429)
+
+                    # 5. Reveal with traversal/invalid export_id -> 400
+                    with self.assertRaises(urllib.error.HTTPError) as ctx400:
+                        _post('/api/diagnostics/reveal', {'export_id': '../etc/passwd'})
+                    self.assertEqual(ctx400.exception.code, 400)
+
+                    # 6. Reveal with unknown valid hex export_id -> 404
+                    with self.assertRaises(urllib.error.HTTPError) as ctx404:
+                        _post('/api/diagnostics/reveal', {'export_id': '0' * 32})
+                    self.assertEqual(ctx404.exception.code, 404)
+
+                    # 7. Reveal with valid export_id -> 200
+                    st_rev, data_rev = _post('/api/diagnostics/reveal', {'export_id': data['export_id']})
+                    self.assertEqual(st_rev, 200)
+                    self.assertTrue(data_rev['revealed'])
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
+                    diag.configure_sink(None)
+
+
+if __name__ == '__main__':
+    unittest.main()

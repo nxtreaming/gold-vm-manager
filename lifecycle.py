@@ -25,6 +25,7 @@ from urllib.parse import urlsplit
 from urllib.request import Request, build_opener, HTTPRedirectHandler
 import uuid
 
+import diagnostics as diag
 import managed_registry as registry
 import process_identity
 import setup_profile
@@ -538,36 +539,58 @@ def helper_json(args):
 def offline_image(d, update):
     if d['ipsw'] != 'latest': return registry.safe_path(Path(d['ipsw']))
     info = helper_json(['--latest']); url = info.get('url')
-    if type(url) is not str or not apple_url(url): raise ValueError('未取得受信任的 Apple 恢复镜像地址')
+    if type(url) is not str or not apple_url(url):
+        diag.record_download_event(component='ipsw', stage='error', url_route='apple_cdn', error_code='untrusted_ipsw_url')
+        raise ValueError('未取得受信任的 Apple 恢复镜像地址')
     cache = STATE / 'restore-images'; registry.private_dir(cache)
     path = cache / (hashlib.sha256(url.encode()).hexdigest() + '.ipsw')
     if path.exists():
         registry.safe_path(path)
+        diag.record_download_event(component='ipsw', stage='cache_hit', url=url, url_route='apple_cdn')
         return path
     update('downloading', '下载 Apple macOS 恢复镜像；不会删除旧 VM', None)
     partial = cache / (d['id'] + '.download')
     registry.safe_path(partial, False)
     if partial.exists(): raise ValueError('下载暂存文件已存在，拒绝覆盖')
     opener = build_opener(AppleRedirect())
-    with opener.open(Request(url, headers={'User-Agent': 'GoldVMManager/1.1'}), timeout=60) as r, partial.open('xb') as f:
-        if not apple_url(r.url): raise ValueError('恢复镜像来源未通过检查')
-        total = int(r.headers.get('Content-Length', '0'))
-        if not 0 < total <= 40 * 1024**3: raise ValueError('镜像大小缺失或超过允许范围')
-        downloaded = 0; last = 0
-        while True:
-            chunk = r.read(1024 * 1024)
-            if not chunk: break
-            downloaded += len(chunk)
-            if downloaded > total: raise ValueError('下载大小与声明不符')
-            f.write(chunk)
-            if time.monotonic() - last > 2:
-                update('downloading', '正在下载 Apple 恢复镜像', round(downloaded / total, 4)); last = time.monotonic()
-        f.flush(); os.fsync(f.fileno())
-    if downloaded != total: raise ValueError('恢复镜像下载不完整；旧 VM 未删除')
-    registry.safe_path(partial); registry.safe_path(path, False)
-    if path.exists(): raise ValueError('恢复镜像缓存发生变化')
-    os.rename(str(partial), str(path))
-    return path
+    t0 = time.monotonic()
+    total = 0
+    downloaded = 0
+    diag.record_download_event(component='ipsw', stage='start', url=url, url_route='apple_cdn')
+    try:
+        with opener.open(Request(url, headers={'User-Agent': 'GoldVMManager/1.1'}), timeout=60) as r, partial.open('xb') as f:
+            if not apple_url(r.url):
+                diag.record_download_event(component='ipsw', stage='error', url=url, url_route='apple_cdn', error_code='untrusted_ipsw_redirect')
+                raise ValueError('恢复镜像来源未通过检查')
+            total = int(r.headers.get('Content-Length', '0'))
+            if not 0 < total <= 40 * 1024**3:
+                diag.record_download_event(component='ipsw', stage='error', url=url, url_route='apple_cdn', error_code='ipsw_invalid_size')
+                raise ValueError('镜像大小缺失或超过允许范围')
+            last = 0
+            while True:
+                chunk = r.read(1024 * 1024)
+                if not chunk: break
+                downloaded += len(chunk)
+                if downloaded > total:
+                    diag.record_download_event(component='ipsw', stage='error', url=url, url_route='apple_cdn', error_code='ipsw_size_exceeded', bytes_downloaded=downloaded, expected_bytes=total)
+                    raise ValueError('下载大小与声明不符')
+                f.write(chunk)
+                if time.monotonic() - last > 2:
+                    update('downloading', '正在下载 Apple 恢复镜像', round(downloaded / total, 4)); last = time.monotonic()
+            f.flush(); os.fsync(f.fileno())
+        if downloaded != total:
+            diag.record_download_event(component='ipsw', stage='error', url=url, url_route='apple_cdn', error_code='ipsw_short_read', bytes_downloaded=downloaded, expected_bytes=total, duration_ms=int((time.monotonic() - t0) * 1000))
+            raise ValueError('恢复镜像下载不完整；旧 VM 未删除')
+        registry.safe_path(partial); registry.safe_path(path, False)
+        if path.exists(): raise ValueError('恢复镜像缓存发生变化')
+        os.rename(str(partial), str(path))
+        diag.record_download_event(component='ipsw', stage='success', url=url, url_route='apple_cdn', http_status=200, bytes_downloaded=downloaded, expected_bytes=total, duration_ms=int((time.monotonic() - t0) * 1000))
+        return path
+    except ValueError:
+        raise
+    except Exception as exc:
+        diag.record_download_event(component='ipsw', stage='error', url=url, url_route='apple_cdn', error_code='ipsw_download_failed', exc=exc, bytes_downloaded=downloaded, expected_bytes=total or None, duration_ms=int((time.monotonic() - t0) * 1000))
+        raise
 
 
 def verify_install_output(stage, request):
@@ -917,4 +940,5 @@ if __name__ == '__main__':
     p.add_argument('--worker', required=True)
     p.add_argument('--lock-fd', type=int, required=True)
     a = p.parse_args()
+    diag.configure_sink(STATE)
     worker(a.worker, a.lock_fd)

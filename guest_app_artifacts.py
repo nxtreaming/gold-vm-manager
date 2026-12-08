@@ -29,6 +29,7 @@ import uuid
 from xml.parsers.expat import ExpatError
 
 import error_codes
+import diagnostics as diag
 
 
 MAX_DOWNLOAD_BYTES = 2 * 1024 ** 3
@@ -440,10 +441,20 @@ def download_artifact(manifest, cache_dir, *, loopback_proxy=None,
     fd = _new_private_file(partial)
     digest, total = hashlib.sha256(), 0
     response = None
+    t0 = time.monotonic()
+    pport = diag.extract_proxy_port(loopback_proxy)
+    http_code = None
+    diag.record_download_event(
+        component='guest_app', stage='start', artifact_key=manifest.product,
+        url=manifest.url, url_route='guest_app_download',
+        proxy_configured=loopback_proxy is not None, proxy_port=pport,
+        expected_bytes=manifest.declared_size_bytes,
+    )
     try:
         with os.fdopen(fd, 'wb') as output:
             _lock_partial(fd)
             response, current_url = _open_artifact_response(manifest, loopback_proxy, deadline)
+            http_code = getattr(response, 'code', None)
             _need(response.code == 200, 'unexpected-http-status')
             _identity_encoding(response)
             _need(response.headers.get('Content-Range') is None, 'partial-response-refused')
@@ -468,12 +479,41 @@ def download_artifact(manifest, cache_dir, *, loopback_proxy=None,
             _need(manifest.known_sha256 is None or value == manifest.known_sha256, 'checksum-mismatch')
             output.flush()
             os.fsync(output.fileno())
-            return _publish_partial(manifest, cache, partial, fd, value, total,
-                                    _https_url(current_url).hostname)
-    except ArtifactError:
+            pub = _publish_partial(manifest, cache, partial, fd, value, total,
+                                   _https_url(current_url).hostname)
+            diag.record_download_event(
+                component='guest_app', stage='success', artifact_key=manifest.product,
+                url=current_url, url_route='guest_app_download',
+                proxy_configured=loopback_proxy is not None, proxy_port=pport,
+                http_status=200, bytes_downloaded=total, expected_bytes=expected,
+                duration_ms=int((time.monotonic() - t0) * 1000),
+                sha256_matched=True if manifest.known_sha256 else None,
+            )
+            return pub
+    except ArtifactError as exc:
+        diag.record_download_event(
+            component='guest_app', stage='error', artifact_key=manifest.product,
+            url=manifest.url, url_route='guest_app_download',
+            proxy_configured=loopback_proxy is not None, proxy_port=pport,
+            http_status=http_code if isinstance(http_code, int) else None,
+            error_code=exc.code, exc=exc, bytes_downloaded=total,
+            expected_bytes=manifest.declared_size_bytes,
+            duration_ms=int((time.monotonic() - t0) * 1000),
+            sha256_matched=False if exc.code == 'checksum-mismatch' else None,
+        )
         raise
     except (OSError, ValueError, urllib.error.URLError, http.client.HTTPException) as error:
-        raise ArtifactError(error_codes.network_failure_code(error, 'download-failed')) from None
+        code = error_codes.network_failure_code(error, 'download-failed')
+        diag.record_download_event(
+            component='guest_app', stage='error', artifact_key=manifest.product,
+            url=manifest.url, url_route='guest_app_download',
+            proxy_configured=loopback_proxy is not None, proxy_port=pport,
+            http_status=http_code if isinstance(http_code, int) else None,
+            error_code=code, exc=error, bytes_downloaded=total,
+            expected_bytes=manifest.declared_size_bytes,
+            duration_ms=int((time.monotonic() - t0) * 1000),
+        )
+        raise ArtifactError(code) from None
     finally:
         if response is not None:
             response.close()
@@ -529,6 +569,10 @@ def resume_artifact(manifest, cache_dir, partial_path, *, loopback_proxy=None,
           and re.fullmatch(r'[0-9a-f]{32}\.partial', partial.name) is not None,
           'unsafe-partial-path')
     response = None
+    t0 = time.monotonic()
+    pport = diag.extract_proxy_port(loopback_proxy)
+    http_code = None
+    written = 0
     try:
         # Inspect type before opening: even opening a device/FIFO may have effects.
         # O_NOFOLLOW plus the subsequent fstat/inode checks defend link swaps;
@@ -549,6 +593,7 @@ def resume_artifact(manifest, cache_dir, partial_path, *, loopback_proxy=None,
             if expected_etag is not None:
                 headers['If-Range'] = expected_etag
             response, current_url = _open_artifact_response(manifest, loopback_proxy, deadline, headers)
+            http_code = getattr(response, 'code', None)
             _need(response.code == 206, 'resume-requires-http-206')
             _identity_encoding(response)
             _need(not response.headers.get('Content-Type', '').lower().startswith('multipart/'),
@@ -589,12 +634,40 @@ def resume_artifact(manifest, cache_dir, partial_path, *, loopback_proxy=None,
             # the received suffix. A mismatched/mutated prefix never finalizes.
             value, size = _hash_open_partial(output, manifest.maximum_download_bytes, deadline)
             _need(size == total and value == manifest.known_sha256, 'checksum-mismatch')
-            return _publish_partial(manifest, cache, partial, fd, value, size,
-                                    _https_url(current_url).hostname, etag)
-    except ArtifactError:
+            pub = _publish_partial(manifest, cache, partial, fd, value, size,
+                                   _https_url(current_url).hostname, etag)
+            diag.record_download_event(
+                component='guest_app', stage='success', artifact_key=manifest.product,
+                url=current_url, url_route='guest_app_download',
+                proxy_configured=loopback_proxy is not None, proxy_port=pport,
+                http_status=206, bytes_downloaded=size, expected_bytes=total,
+                duration_ms=int((time.monotonic() - t0) * 1000), sha256_matched=True,
+            )
+            return pub
+    except ArtifactError as exc:
+        diag.record_download_event(
+            component='guest_app', stage='error', artifact_key=manifest.product,
+            url=manifest.url, url_route='guest_app_download',
+            proxy_configured=loopback_proxy is not None, proxy_port=pport,
+            http_status=http_code if isinstance(http_code, int) else None,
+            error_code=exc.code, exc=exc, bytes_downloaded=written,
+            expected_bytes=manifest.declared_size_bytes,
+            duration_ms=int((time.monotonic() - t0) * 1000),
+            sha256_matched=False if exc.code == 'checksum-mismatch' else None,
+        )
         raise
     except (OSError, ValueError, urllib.error.URLError, http.client.HTTPException) as error:
-        raise ArtifactError(error_codes.network_failure_code(error, 'resume-failed')) from None
+        code = error_codes.network_failure_code(error, 'resume-failed')
+        diag.record_download_event(
+            component='guest_app', stage='error', artifact_key=manifest.product,
+            url=manifest.url, url_route='guest_app_download',
+            proxy_configured=loopback_proxy is not None, proxy_port=pport,
+            http_status=http_code if isinstance(http_code, int) else None,
+            error_code=code, exc=error, bytes_downloaded=written,
+            expected_bytes=manifest.declared_size_bytes,
+            duration_ms=int((time.monotonic() - t0) * 1000),
+        )
+        raise ArtifactError(code) from None
     finally:
         if response is not None:
             response.close()

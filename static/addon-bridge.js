@@ -292,6 +292,8 @@
       const email = ($('email-input').value || '').trim();
       const errEl = $('error-box');
       errEl.hidden = true;
+      const diagWrap = $('error-diag-wrap');
+      if (diagWrap) diagWrap.hidden = true;
       if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)) {
         errEl.textContent = '请输入有效的电子邮箱（用于订单确认与许可证找回）。';
         errEl.hidden = false;
@@ -311,6 +313,7 @@
       } catch (err) {
         errEl.textContent = err.message || '下单失败，请稍后重试或前往 goldvmmanager.com 购买。';
         errEl.hidden = false;
+        if (diagWrap) diagWrap.hidden = false;
       } finally {
         $('checkout-btn').disabled = false;
       }
@@ -319,6 +322,8 @@
     async function pickLocalLicense() {
       const errEl = $('error-box');
       errEl.hidden = true;
+      const diagWrap = $('error-diag-wrap');
+      if (diagWrap) diagWrap.hidden = true;
       const handler = browser.webkit?.messageHandlers?.pickLicenseFile;
       if (!handler || typeof handler.postMessage !== 'function') {
         errEl.textContent = '请在 Gold VM 管理器原生窗口内选择本地 .gvmlic 文件，或使用下方「订单号 + 邮箱找回」。';
@@ -340,6 +345,8 @@
     async function recoverAndInstall(orderId, email) {
       const errEl = $('error-box');
       errEl.hidden = true;
+      const diagWrap = $('error-diag-wrap');
+      if (diagWrap) diagWrap.hidden = true;
       try {
         await api('/api/addon/install-local', { method: 'POST', body: { order_id: orderId, email } });
         toast('已找回许可证，正在自动验签安装…');
@@ -353,6 +360,8 @@
     async function doBindVm(resolution = null, conflictToken = null) {
       const errEl = $('error-box');
       errEl.hidden = true;
+      const diagWrap = $('error-diag-wrap');
+      if (diagWrap) diagWrap.hidden = true;
       const idx = Number($('vm-select').value);
       const vm = vmChoices[idx];
       if (!vm) return;

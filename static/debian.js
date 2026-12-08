@@ -43,6 +43,10 @@
     orphaned_state: '这台电脑存在残留进程，请先点击「强制停止残留进程」清理。',
     fake_ip_dns_detected: '本机代理/TUN 开启了 Fake-IP。请点「重新准备」，填入代理软件的 HTTP 端口（如 7897 / 7890）后再开始。',
     proxy_preflight_failed: '本机代理端口测试未通过。请确认代理软件已启动，且填的是 HTTP/混合端口（不是 SOCKS 端口）。',
+    proxy_port_not_listening: '该本地端口未监听或连接被拒绝。请确认代理软件已开启，并在其设置中查看正确的本地 HTTP/混合端口号。',
+    proxy_not_http_protocol: '端口已监听，但它不是 HTTP 代理协议（很可能是 SOCKS5 端口，如 1082）。请改填代理软件的 HTTP 或混合端口（如 7897 / 7890 / 1087）。',
+    proxy_connect_timeout: '本地代理端口响应超时。请确认填写的是 HTTP/混合端口，代理软件未卡死，或切换节点后重试。',
+    proxy_http_rejected: '本地 HTTP 代理拒绝了 CONNECT 请求。请检查当前代理节点是否可用，或确认代理未强制要求用户名密码认证。',
     golden_build_timeout: '下载或安装耗时超过上限。请点「重新准备」，填写本机代理软件的 HTTP 端口（如 7897 / 7890）或选择国内镜像源后重试。',
     golden_build_stalled: '准备过程长时间无网络或安装进展。请点「重新准备」，检查代理端口与节点连通性后重试。',
     debian_download_failed: 'Debian 13 系统镜像下载失败。请点「重新准备」，尝试切换国内镜像源（如中科大/南大）或填写代理端口后重试。',
@@ -1757,7 +1761,12 @@
         ? ERROR_HINTS[f.build.error]
         : '';
       if (hint) s1.body.append(el('p', 'debian-step-progress-label', `建议：${hint}`));
-      s1.body.append(btn('重新准备', 'button button-primary', handleBuildGolden, { disabled: busy || Boolean(pollError), key: 'setup:build' }));
+      const retryRow = el('div', 'debian-action-row');
+      retryRow.append(
+        btn('重新准备', 'button button-primary', handleBuildGolden, { disabled: busy || Boolean(pollError), key: 'setup:build' }),
+        btn('导出诊断日志', 'button button-secondary', () => window.GoldDiagnostics?.exportNow(), { disabled: Boolean(window.GoldDiagnostics?.isExporting?.()), key: 'setup:diag' }),
+      );
+      s1.body.append(retryRow);
     } else {
       s1.body.append(btn('开始准备', 'button button-primary', handleBuildGolden, { disabled: busy || Boolean(pollError), key: 'setup:build' }));
     }
@@ -1798,7 +1807,7 @@
     const dis = busy || Boolean(f?.building);
     const items = [];
     if (f?.goldenReady) items.push(['重新准备运行环境', handleBuildGolden]);
-    items.push(['导入已有的系统模板', handleImportGolden], ['检查运行环境', handlePrepareTools]);
+    items.push(['导入已有的系统模板', handleImportGolden], ['检查运行环境', handlePrepareTools], ['导出诊断日志', () => window.GoldDiagnostics?.exportNow()]);
     for (const [label, fn] of items) {
       panel.append(btn(label, 'debian-menu-item', () => runFromMenu(menu, toggleKey, fn), { disabled: dis, key: `${key}:${label}` }));
     }

@@ -25,6 +25,7 @@ from urllib.parse import urlsplit, unquote
 import uuid
 
 import platform_compat as pcompat
+import diagnostics as diag
 import runtime_shares as shares_lib
 import managed_registry
 import process_identity
@@ -48,7 +49,7 @@ else:
     oneclick = None
 
 APP = 'gold-vm-manager'
-VERSION = '1.7.12'
+VERSION = '1.7.13'
 VPN_VALIDATE_PATH = '/api/preinstall/vpn/validate'
 # Cover JSON escaping for the 256 KiB input limit without raising other routes' caps.
 VPN_VALIDATE_MAX_WIRE = 6 * 256 * 1024 + 16384
@@ -203,6 +204,11 @@ class Controller:
         self.events = deque(maxlen=80)
         self.children = {}
         self.picker_lock = threading.Lock()
+        self.diagnostics_lock = threading.Lock()
+        self._diagnostics_last_export_at = None
+        self._diagnostics_last_reveal_at = None
+        self._diagnostics_exports = {}
+        diag.configure_sink(STATE_DIR)
         self.github_star = github_star.StarService(
             lambda: private_json(STATE_DIR / "github-star.json", {}),
             lambda receipt: atomic_json(STATE_DIR / "github-star.json", receipt))
@@ -224,6 +230,89 @@ class Controller:
             # rather than making the native window unable to connect at all.
             if not (self.build_status() or {}).get('recovery_required'):
                 raise
+
+    def export_diagnostics(self, payload):
+        allowed = {'destination', 'reveal', 'include_runtime_logs'}
+        if not isinstance(payload, dict) or set(payload) - allowed:
+            raise AppError('导出诊断日志请求格式错误')
+        destination = payload.get('destination', 'desktop')
+        if destination not in ('desktop', 'private'):
+            raise AppError('导出位置仅支持 desktop 或 private')
+        reveal = payload.get('reveal', True)
+        if type(reveal) is not bool:
+            raise AppError('reveal 参数必须是布尔值')
+        include_runtime_logs = payload.get('include_runtime_logs', False)
+        if type(include_runtime_logs) is not bool:
+            raise AppError('include_runtime_logs 参数必须是布尔值')
+
+        if not self.diagnostics_lock.acquire(blocking=False):
+            raise AppError('正在导出诊断日志，请稍候', 'busy', 409)
+        try:
+            now_mono = time.monotonic()
+            if self._diagnostics_last_export_at is not None and (now_mono - self._diagnostics_last_export_at) < 2.0:
+                raise AppError('导出过于频繁，请 2 秒后重试', 'rate_limited', 429)
+            readiness = {}
+            try:
+                dstate = self.debian.state()
+                if isinstance(dstate, dict):
+                    eng = dstate.get('engine') if isinstance(dstate.get('engine'), dict) else {}
+                    gold = dstate.get('golden') if isinstance(dstate.get('golden'), dict) else {}
+                    readiness = {
+                        'engine_ready': bool(eng.get('ready')),
+                        'golden_ready': bool(gold.get('ready')),
+                        'mihomo_ready': bool(eng.get('mihomo_ready')),
+                        'gvproxy_ready': bool(eng.get('gvproxy_ready')),
+                        'qemu_ready': bool(eng.get('qemu_ready')) if 'qemu_ready' in eng else False,
+                        'ovmf_ready': bool(eng.get('ovmf_ready')) if 'ovmf_ready' in eng else False,
+                        'whpx_available': bool(eng.get('whpx_available')) if 'whpx_available' in eng else False,
+                    }
+            except Exception:  # noqa: BLE001
+                readiness = {}
+            try:
+                public_info, record = diag.export_diagnostics_bundle(
+                    STATE_DIR,
+                    app_version=VERSION,
+                    destination=destination,
+                    include_runtime_logs=include_runtime_logs,
+                    debian_readiness=readiness,
+                    home_dir=HOME,
+                )
+            except OSError:
+                raise AppError('无法写入诊断日志压缩包，请检查磁盘空间与权限', 'diagnostics_export_failed', 500) from None
+            self._diagnostics_last_export_at = time.monotonic()
+            self._diagnostics_exports[record['export_id']] = record
+            while len(self._diagnostics_exports) > 10:
+                oldest_key = next(iter(self._diagnostics_exports))
+                self._diagnostics_exports.pop(oldest_key, None)
+            revealed = diag.verify_and_reveal_export(record) if reveal else False
+            public_info['revealed'] = revealed
+            self.event('system', 'diagnostics_export', f"已导出脱敏诊断包：{public_info['filename']}")
+            return public_info
+        finally:
+            self.diagnostics_lock.release()
+
+    def reveal_diagnostics(self, payload):
+        if not isinstance(payload, dict) or set(payload) != {'export_id'}:
+            raise AppError('定位诊断包请求格式错误')
+        export_id = payload.get('export_id')
+        if type(export_id) is not str or not re.fullmatch(r'[0-9a-f]{32}', export_id):
+            raise AppError('诊断包标识无效', 'invalid_export_id', 400)
+        if not self.diagnostics_lock.acquire(blocking=False):
+            raise AppError('正在处理诊断日志请求，请稍候', 'busy', 409)
+        try:
+            now_mono = time.monotonic()
+            if self._diagnostics_last_reveal_at is not None and (now_mono - self._diagnostics_last_reveal_at) < 1.0:
+                raise AppError('操作过于频繁，请稍候再试', 'rate_limited', 429)
+            record = self._diagnostics_exports.get(export_id)
+            if not record:
+                raise AppError('未找到该诊断包记录（可能已重启服务），请重新导出', 'export_not_found', 404)
+            ok = diag.verify_and_reveal_export(record)
+            self._diagnostics_last_reveal_at = time.monotonic()
+            if not ok:
+                raise AppError('诊断包文件已移动、修改或无法在文件管理器中打开，请重新导出', 'reveal_failed', 404)
+            return {'ok': True, 'revealed': True}
+        finally:
+            self.diagnostics_lock.release()
 
     def project_star(self, operation, payload):
         expected = {'acknowledge_star'} if operation == 'start' else {'flow_id'}
@@ -1588,7 +1677,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(200, self.server.controller.preinstall_examples())
             elif path == '/api/debian/state':
                 self._json(200, self.server.controller.debian_state())
-            elif path in ('/', '/index.html', '/app.js', '/style.css', '/preinstall.js', '/preinstall.css', '/github-star.js', '/debian.js', '/debian.css', '/addon-bridge.js', '/addon-bridge.css'):
+            elif path in ('/', '/index.html', '/app.js', '/style.css', '/preinstall.js', '/preinstall.css', '/github-star.js', '/diagnostics.js', '/debian.js', '/debian.css', '/addon-bridge.js', '/addon-bridge.css'):
                 name = 'index.html' if path in ('/', '/index.html') else path[1:]
                 asset = STATIC / name
                 if asset.is_symlink() or asset.resolve() != STATIC.resolve() / name:
@@ -1662,6 +1751,10 @@ class Handler(BaseHTTPRequestHandler):
                     value = self.server.controller.pick_directory(payload)
                 else:
                     value = self.server.controller.reveal(payload)
+            elif path == '/api/diagnostics/export':
+                value = self.server.controller.export_diagnostics(payload)
+            elif path == '/api/diagnostics/reveal':
+                value = self.server.controller.reveal_diagnostics(payload)
             elif path == '/api/debian/golden/prepare':
                 value = self.server.controller.debian_prepare_golden(payload)
             elif path == '/api/debian/golden/build':

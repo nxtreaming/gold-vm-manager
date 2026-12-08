@@ -18,7 +18,7 @@ HERE=Path(__file__).resolve().parent
 HOME=Path.home()
 STATE=pcompat.default_state_dir(HOME)
 PORT=18765
-CONTROLLER_VERSION='1.7.12'
+CONTROLLER_VERSION='1.7.13'
 OPENER=build_opener(ProxyHandler({}))
 
 

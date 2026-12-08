@@ -485,12 +485,63 @@ class DebianBuilderFixesTests(unittest.TestCase):
         with patch.object(debian_builder.socket, 'create_connection', return_value=bad_sock):
             with self.assertRaises(artifacts.DebianArtifactError) as ctx:
                 debian_builder._preflight_proxy_port(7897)
-            self.assertEqual(ctx.exception.code, 'proxy_preflight_failed')
+            self.assertEqual(ctx.exception.code, 'proxy_http_rejected')
+            self.assertIn('407', str(ctx.exception))
+
+        socks_sock = _FakeSock(b'\x05\xff')
+        with patch.object(debian_builder.socket, 'create_connection', return_value=socks_sock):
+            with self.assertRaises(artifacts.DebianArtifactError) as ctx:
+                debian_builder._preflight_proxy_port(1082)
+            self.assertEqual(ctx.exception.code, 'proxy_not_http_protocol')
+
+        class _ResetSock(_FakeSock):
+            def recv(self, _n):
+                raise ConnectionResetError()
+
+        with patch.object(debian_builder.socket, 'create_connection', return_value=_ResetSock(b'')):
+            with self.assertRaises(artifacts.DebianArtifactError) as ctx:
+                debian_builder._preflight_proxy_port(1082)
+            self.assertEqual(ctx.exception.code, 'proxy_not_http_protocol')
+
+        class _TimeoutSock(_FakeSock):
+            def recv(self, _n):
+                raise TimeoutError()
+
+        with patch.object(debian_builder.socket, 'create_connection', return_value=_TimeoutSock(b'')):
+            with self.assertRaises(artifacts.DebianArtifactError) as ctx:
+                debian_builder._preflight_proxy_port(7897, timeout=1.0)
+            self.assertEqual(ctx.exception.code, 'proxy_connect_timeout')
 
         with patch.object(debian_builder.socket, 'create_connection', side_effect=ConnectionRefusedError()):
             with self.assertRaises(artifacts.DebianArtifactError) as ctx:
                 debian_builder._preflight_proxy_port(7897)
-            self.assertEqual(ctx.exception.code, 'proxy_preflight_failed')
+            self.assertEqual(ctx.exception.code, 'proxy_port_not_listening')
+
+        with patch.object(debian_builder.socket, 'create_connection', side_effect=PermissionError()):
+            with self.assertRaises(artifacts.DebianArtifactError) as ctx:
+                debian_builder._preflight_proxy_port(7897)
+            self.assertEqual(ctx.exception.code, 'proxy_port_not_listening')
+
+        with patch.object(debian_builder.socket, 'create_connection', side_effect=TimeoutError()):
+            with self.assertRaises(artifacts.DebianArtifactError) as ctx:
+                debian_builder._preflight_proxy_port(7897)
+            self.assertEqual(ctx.exception.code, 'proxy_connect_timeout')
+
+    def test_format_guest_failure_and_unmarked_failure(self):
+        err = debian_builder._format_guest_failure('claude_cli 22')
+        self.assertEqual(err.code, 'golden_build_failed')
+        self.assertIn('Claude Code CLI', str(err))
+        self.assertIn('22', str(err))
+        self.assertIn('HTTP 错误', str(err))
+
+        # Unicode digits and oversized exit codes must not pass through raw
+        err_bad = debian_builder._format_guest_failure('gui_deps \u0662\u0662')
+        self.assertIn('退出码 未知', str(err_bad))
+        err_long = debian_builder._format_guest_failure('gui_deps 123456')
+        self.assertIn('退出码 未知', str(err_long))
+
+        err_unmarked = debian_builder._format_unmarked_failure('STEP=claude_desktop')
+        self.assertIn('Claude Desktop', str(err_unmarked))
 
     def test_guest_marker_returns_empty_on_symlink_eloop(self):
         target = self.root / 'real.txt'

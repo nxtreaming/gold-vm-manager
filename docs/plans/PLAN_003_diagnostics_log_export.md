@@ -1,9 +1,9 @@
-# PLAN_002（v2.0）：开源底座一键导出脱敏诊断日志与结构化下载排错方案（macOS + Windows x64）
+# PLAN_003（v2.1）：开源底座一键导出脱敏诊断日志与结构化下载排错方案（macOS + Windows x64）
 
-- **版本目标**：`v1.7.12`（Build `27`）
-- **开发分支**：`feat/diagnostics-log-export`（基于最新 `origin/main` `9b9fe18`）
+- **版本目标**：`v1.7.13`（Build `28`）
+- **开发分支**：`feat/diagnostics-log-export`（基于最新 `origin/main` `8e3d4ce` / `v1.7.12`）
 - **覆盖平台**：macOS 14.0+（Apple Silicon WKWebView）与 Windows 10/11 x64（.NET 8 WebView2）
-- **版本修订记录**：v2.0 全面吸收独立安全与架构方案审查的全部 P0（4 项）、P1（8 项）、P2（11 项）与 Nit（7 项）意见，关闭所有阻断项。
+- **版本修订记录**：v2.1 吸收第 2 轮复审全部 R1–R5、P2-a~P2-l 与 Nit-1~5（含顺延 `v1.7.13`/Build `28`、锚定线性正则防 ReDoS、转义 JSON/CLI 参数/截断 PEM 状态机、`configure_sink(state_dir)`、`_report_progress` 补齐 `apt_mirror`/`proxy_port_configured` 与 `capabilities.host_platform`）。
 
 ---
 
@@ -198,13 +198,13 @@
 
 - `install_app.py`：加入 `diagnostics.py`、`static/diagnostics.js`；
 - `windows/build_windows_bundle.py`：`WINDOWS_PY_FILES` 加入 `diagnostics.py`，`WINDOWS_STATIC_FILES` 加入 `diagnostics.js`；
-- **6 处版本号升级至 `1.7.12` + Build `27`**：
-  1. `bootstrap.py`（`CONTROLLER_VERSION = '1.7.12'`）
-  2. `manager.py`（`VERSION = '1.7.12'`）
-  3. `install_app.py`（`CFBundleShortVersionString = '1.7.12'`, `CFBundleVersion = '27'`）
-  4. `debian_artifacts.py`（`USER_AGENT = 'GoldVMManager/1.7.12'`）
-  5. `windows/GoldVMManager/GoldVMManager.csproj`（`<Version>1.7.12</Version>`）
-  6. `windows/installer.iss`（`#define MyAppVersion "1.7.12"`）
+- **6 处版本号升级至 `1.7.13` + Build `28`**：
+  1. `bootstrap.py`（`CONTROLLER_VERSION = '1.7.13'`）
+  2. `manager.py`（`VERSION = '1.7.13'`）
+  3. `install_app.py`（`CFBundleShortVersionString = '1.7.13'`, `CFBundleVersion = '28'`）
+  4. `debian_artifacts.py`（`USER_AGENT = 'GoldVMManager/1.7.13'`）
+  5. `windows/GoldVMManager/GoldVMManager.csproj`（`<Version>1.7.13</Version>`）
+  6. `windows/installer.iss`（`#define MyAppVersion "1.7.13"`）
 - `packet_policy.py` SHA-256 保持零改动；外部私有仓的开源隔离扫描脚本核验 0 命中。
 
 ---

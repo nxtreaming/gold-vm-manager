@@ -21,6 +21,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from types import MappingProxyType
 import urllib.error
 import urllib.parse
@@ -28,8 +29,9 @@ import urllib.request
 import uuid
 
 _HEX_RE = re.compile(r'^[0-9a-f]+$')
-USER_AGENT = 'GoldVMManager/1.7.12'
+USER_AGENT = 'GoldVMManager/1.7.13'
 
+import diagnostics as diag
 import managed_registry as registry
 import platform_compat as pcompat
 if not pcompat.IS_WINDOWS:
@@ -308,6 +310,7 @@ class _PinnedHTTPSRedirectHandler(urllib.request.HTTPRedirectHandler):
     def __init__(self, allowed_hosts: tuple[str, ...]) -> None:
         super().__init__()
         self._allowed = tuple(h.lower() for h in allowed_hosts)
+        self.redirect_count = 0
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         target = urllib.parse.urljoin(req.full_url, newurl)
@@ -315,6 +318,7 @@ class _PinnedHTTPSRedirectHandler(urllib.request.HTTPRedirectHandler):
         host = (parsed.hostname or '').lower()
         if parsed.scheme != 'https' or not _host_allowed(host, self._allowed):
             raise DebianArtifactError('disallowed_redirect', '下载重定向到未授权地址，已拒绝')
+        self.redirect_count += 1
         return super().redirect_request(req, fp, code, msg, headers, target)
 
 
@@ -377,6 +381,16 @@ class _WindowsAutoRootHTTPSHandler(urllib.request.HTTPSHandler):
                         and _host_allowed(host, self._allowed)
                         and req.full_url not in self._retried_urls):
                     self._retried_urls.add(req.full_url)
+                    diag.record_download_event(
+                        component='debian_image',
+                        stage='tls_warm_retry',
+                        url_host=host,
+                        url_route='custom',
+                        proxy_configured=self._proxy_port is not None,
+                        proxy_port=self._proxy_port,
+                        error_code='ssl_cert_verify_failed',
+                        exc=exc.reason,
+                    )
                     self._warm_windows_root_store(host)
                     if callable(self._cancel_check) and self._cancel_check():
                         raise DebianArtifactError('golden_build_cancelled', 'Debian 13 母镜像构建已取消')
@@ -394,15 +408,41 @@ def pinned_urlopen(artifact: PinnedArtifact, *, timeout: int = 180, proxy_port: 
         if type(proxy_port) is not int or not 1024 <= proxy_port <= 65535:
             raise DebianArtifactError('invalid_proxy_port', '本机回环代理端口无效')
         proxies = {'https': f'http://127.0.0.1:{proxy_port}', 'http': f'http://127.0.0.1:{proxy_port}'}
+    redirect_handler = _PinnedHTTPSRedirectHandler(artifact.allowed_hosts)
     handlers = [
         urllib.request.ProxyHandler(proxies),
-        _PinnedHTTPSRedirectHandler(artifact.allowed_hosts),
+        redirect_handler,
     ]
     if pcompat.IS_WINDOWS:
         handlers.append(_WindowsAutoRootHTTPSHandler(artifact.allowed_hosts, proxy_port=proxy_port, cancel_check=cancel_check))
     opener = urllib.request.build_opener(*handlers)
     req = urllib.request.Request(artifact.url, headers={'User-Agent': USER_AGENT})
-    return opener.open(req, timeout=timeout)
+    try:
+        resp = opener.open(req, timeout=timeout)
+        try:
+            setattr(resp, '_gvm_redirect_count', redirect_handler.redirect_count)
+        except Exception:  # noqa: BLE001
+            pass
+        return resp
+    except Exception as exc:
+        comp = 'mihomo' if artifact.key.startswith('mihomo') else ('gvproxy' if artifact.key.startswith('gvproxy') else 'debian_image')
+        route = 'github_release' if 'github.com' in artifact.allowed_hosts else 'debian_cloud_image'
+        http_code = exc.code if isinstance(exc, urllib.error.HTTPError) else None
+        err_code = exc.code if isinstance(exc, DebianArtifactError) else (f'http_{http_code}' if isinstance(http_code, int) else 'connect_failed')
+        diag.record_download_event(
+            component=comp,
+            stage='cancelled' if err_code == 'golden_build_cancelled' else 'error',
+            artifact_key=artifact.key,
+            url=artifact.url,
+            url_route=route,
+            proxy_configured=proxy_port is not None,
+            proxy_port=proxy_port,
+            http_status=http_code if isinstance(http_code, int) else None,
+            redirect_count=redirect_handler.redirect_count,
+            error_code=err_code,
+            exc=exc,
+        )
+        raise
 
 
 def hash_file(path: Path, algo: str = 'sha256') -> str:
@@ -798,6 +838,12 @@ def ensure_windows_gvproxy(
 
     if (target.is_file() and not pcompat.is_reparse_or_symlink(target)
             and _windows_gvproxy_matches_pin(target, require_private_owner=True)):
+        diag.record_download_event(
+            component='gvproxy', stage='cache_hit', state_dir=state_dir,
+            artifact_key=GVPROXY_WINDOWS_AMD64.key, url_host='github.com', url_route='github_release',
+            proxy_configured=proxy_port is not None, proxy_port=proxy_port,
+            expected_bytes=GVPROXY_WINDOWS_AMD64.size_bytes, sha256_matched=True,
+        )
         return target
 
     bundled = locate_gvproxy_windows(state_dir, source_dir=source_dir)
@@ -810,10 +856,17 @@ def ensure_windows_gvproxy(
     fd, tmp_name = tempfile.mkstemp(prefix='.gvproxy-win-', suffix='.exe.part', dir=str(bin_dir))
     os.close(fd)
     tmp_exe = Path(tmp_name)
+    t0 = time.monotonic()
+    total = 0
+    diag.record_download_event(
+        component='gvproxy', stage='start', state_dir=state_dir,
+        artifact_key=GVPROXY_WINDOWS_AMD64.key, url=GVPROXY_WINDOWS_AMD64.url, url_route='github_release',
+        proxy_configured=proxy_port is not None, proxy_port=proxy_port,
+        expected_bytes=GVPROXY_WINDOWS_AMD64.size_bytes,
+    )
     try:
         with pinned_urlopen(GVPROXY_WINDOWS_AMD64, timeout=180, proxy_port=proxy_port, cancel_check=cancel_check) as resp, tmp_exe.open('wb') as out:
             h = hashlib.sha256()
-            total = 0
             while True:
                 if callable(cancel_check) and cancel_check():
                     raise DebianArtifactError('golden_build_cancelled', 'Debian 13 母镜像构建已取消')
@@ -839,7 +892,28 @@ def ensure_windows_gvproxy(
             'sha256': GVPROXY_WINDOWS_AMD64.sha256,
             'size_bytes': GVPROXY_WINDOWS_AMD64.size_bytes,
         })
+        diag.record_download_event(
+            component='gvproxy', stage='success', state_dir=state_dir,
+            artifact_key=GVPROXY_WINDOWS_AMD64.key, url=GVPROXY_WINDOWS_AMD64.url, url_route='github_release',
+            proxy_configured=proxy_port is not None, proxy_port=proxy_port,
+            http_status=200, bytes_downloaded=total, expected_bytes=GVPROXY_WINDOWS_AMD64.size_bytes,
+            duration_ms=int((time.monotonic() - t0) * 1000), sha256_matched=True,
+        )
         return target
+    except Exception as exc:
+        err_code = exc.code if isinstance(exc, DebianArtifactError) else 'download_failed'
+        diag.record_download_event(
+            component='gvproxy',
+            stage='cancelled' if err_code == 'golden_build_cancelled' else 'error',
+            state_dir=state_dir,
+            artifact_key=GVPROXY_WINDOWS_AMD64.key, url=GVPROXY_WINDOWS_AMD64.url, url_route='github_release',
+            proxy_configured=proxy_port is not None, proxy_port=proxy_port,
+            error_code=err_code, exc=exc,
+            bytes_downloaded=total, expected_bytes=GVPROXY_WINDOWS_AMD64.size_bytes,
+            duration_ms=int((time.monotonic() - t0) * 1000),
+            sha256_matched=False if err_code == 'gvproxy_digest_mismatch' else None,
+        )
+        raise
     finally:
         if tmp_exe.exists():
             try:
@@ -990,10 +1064,17 @@ def ensure_mihomo_linux(
         fd, tmp_name = tempfile.mkstemp(prefix='.mihomo-', suffix='.gz.part', dir=str(cdir))
         os.close(fd)
         tmp_gz = Path(tmp_name)
+        t0 = time.monotonic()
+        total = 0
+        diag.record_download_event(
+            component='mihomo', stage='start', state_dir=state_dir,
+            artifact_key=artifact.key, url=artifact.url, url_route='github_release',
+            proxy_configured=proxy_port is not None, proxy_port=proxy_port,
+            expected_bytes=artifact.size_bytes,
+        )
         try:
             with pinned_urlopen(artifact, timeout=120, proxy_port=proxy_port, cancel_check=cancel_check) as resp, tmp_gz.open('wb') as out:
                 h = hashlib.sha256()
-                total = 0
                 while True:
                     if callable(cancel_check) and cancel_check():
                         raise DebianArtifactError('golden_build_cancelled', 'Debian 13 母镜像构建已取消')
@@ -1011,6 +1092,27 @@ def ensure_mihomo_linux(
                 raise DebianArtifactError('mihomo_digest_mismatch', 'Mihomo 下载校验和不匹配，已拒绝使用')
             pcompat.harden_private_path(tmp_gz, is_dir=False)
             os.replace(str(tmp_gz), str(archive))
+            diag.record_download_event(
+                component='mihomo', stage='success', state_dir=state_dir,
+                artifact_key=artifact.key, url=artifact.url, url_route='github_release',
+                proxy_configured=proxy_port is not None, proxy_port=proxy_port,
+                http_status=200, bytes_downloaded=total, expected_bytes=artifact.size_bytes,
+                duration_ms=int((time.monotonic() - t0) * 1000), sha256_matched=True,
+            )
+        except Exception as exc:
+            err_code = exc.code if isinstance(exc, DebianArtifactError) else 'download_failed'
+            diag.record_download_event(
+                component='mihomo',
+                stage='cancelled' if err_code == 'golden_build_cancelled' else 'error',
+                state_dir=state_dir,
+                artifact_key=artifact.key, url=artifact.url, url_route='github_release',
+                proxy_configured=proxy_port is not None, proxy_port=proxy_port,
+                error_code=err_code, exc=exc,
+                bytes_downloaded=total, expected_bytes=artifact.size_bytes,
+                duration_ms=int((time.monotonic() - t0) * 1000),
+                sha256_matched=False if err_code == 'mihomo_digest_mismatch' else None,
+            )
+            raise
         finally:
             if tmp_gz.exists():
                 try:

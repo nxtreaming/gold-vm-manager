@@ -993,9 +993,15 @@
       if (job.recovery_required === true && job.published !== true) {
         region.append(button('归档此失败任务（保留暂存盘）', 'text-button', () => openArchiveJob(job), !connected));
       }
+      if (typeof window !== 'undefined' && window.GoldDiagnostics) {
+        region.append(button('导出诊断日志', 'text-button', () => window.GoldDiagnostics.exportNow(), typeof connected !== 'undefined' ? !connected : false));
+      }
     }
     if (job.mode === 'preinstall' && job.phase === 'interrupted' && job.published === false && job.interrupted_download_archivable === true) {
       region.append(button('归档已中断的下载', 'text-button', () => openArchiveJob(job), !connected));
+      if (typeof window !== 'undefined' && window.GoldDiagnostics) {
+        region.append(button('导出诊断日志', 'text-button', () => window.GoldDiagnostics.exportNow(), typeof connected !== 'undefined' ? !connected : false));
+      }
     }
     if (typeof job.progress === 'number') {
       const progress = el('progress'); progress.max = 1; progress.value = job.progress;
