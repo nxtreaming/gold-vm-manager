@@ -33,12 +33,6 @@ internal static class Program
     {
         ApplicationConfiguration.Initialize();
 
-        if (args.Any(a => string.Equals(a, "--browser", StringComparison.OrdinalIgnoreCase)))
-        {
-            LaunchInDefaultBrowser();
-            return;
-        }
-
         string userSid = WindowsIdentity.GetCurrent().User?.Value ?? "current";
         string mutexName = $@"Local\GoldVMManager_SingleInstance_{userSid}";
         using var singleInstance = new Mutex(true, mutexName, out bool createdNew);
@@ -195,24 +189,6 @@ internal static class Program
         }
     }
 
-    internal static void LaunchInDefaultBrowser()
-    {
-        var (url, err) = StartAndResolveControllerUrlAsync().GetAwaiter().GetResult();
-        if (url is null)
-        {
-            MessageBox.Show(err, "Gold VM Manager", MessageBoxButtons.OK, MessageBoxIcon.Error);
-            return;
-        }
-        try
-        {
-            Process.Start(new ProcessStartInfo(url.AbsoluteUri) { UseShellExecute = true });
-        }
-        catch (Exception ex)
-        {
-            MessageBox.Show($"无法打开默认浏览器：{ex.Message}", "Gold VM Manager", MessageBoxButtons.OK, MessageBoxIcon.Error);
-        }
-    }
-
     internal static bool IsAllowedExternalUrl(Uri uri)
     {
         if (uri.Scheme != "https") return false;
@@ -239,7 +215,6 @@ internal sealed class MainWindow : Form
     private readonly WebView2 _webView;
     private readonly TextBox _statusText;
     private readonly Button _retryButton;
-    private readonly Button _browserFallbackButton;
     private readonly Panel _overlayPanel;
     private bool _connecting;
 
@@ -297,21 +272,7 @@ internal sealed class MainWindow : Form
         };
         _retryButton.Click += async (_, _) => await ConnectAsync();
 
-        _browserFallbackButton = new Button
-        {
-            Text = "改用默认浏览器打开",
-            AutoSize = true,
-            Padding = new Padding(12, 6, 12, 6),
-            Visible = false,
-        };
-        _browserFallbackButton.Click += (_, _) =>
-        {
-            Program.LaunchInDefaultBrowser();
-            Close();
-        };
-
         buttonBar.Controls.Add(_retryButton);
-        buttonBar.Controls.Add(_browserFallbackButton);
 
         var centerWrapper = new TableLayoutPanel
         {
@@ -350,7 +311,6 @@ internal sealed class MainWindow : Form
         if (_connecting) return;
         _connecting = true;
         _retryButton.Visible = false;
-        _browserFallbackButton.Visible = false;
         _statusText.Text = "正在连接本机管理服务…";
         _overlayPanel.Visible = true;
         _webView.Visible = false;
@@ -360,7 +320,7 @@ internal sealed class MainWindow : Form
             var (url, err) = await Program.StartAndResolveControllerUrlAsync();
             if (url is null)
             {
-                ShowFailure(err, allowBrowserFallback: false);
+                ShowFailure(err);
                 return;
             }
 
@@ -372,12 +332,11 @@ internal sealed class MainWindow : Form
         catch (WebView2RuntimeNotFoundException)
         {
             ShowFailure(
-                "当前系统未检测到 Microsoft Edge WebView2 运行时。\n可点击下方按钮立即改用默认浏览器打开，或安装 WebView2 运行时后重开。",
-                allowBrowserFallback: true);
+                "当前系统未检测到 Microsoft Edge WebView2 运行时。\n请从微软官网安装 Evergreen WebView2 Runtime 后点击「重新连接」（为防止本机令牌进入浏览器历史，不再回退至外部浏览器）。");
         }
         catch (Exception ex)
         {
-            ShowFailure($"初始化桌面窗口失败：{ex.Message}", allowBrowserFallback: true);
+            ShowFailure($"初始化桌面窗口失败：{ex.Message}");
         }
         finally
         {
@@ -454,13 +413,12 @@ internal sealed class MainWindow : Form
         };
     }
 
-    private void ShowFailure(string message, bool allowBrowserFallback)
+    private void ShowFailure(string message)
     {
         _statusText.Text = message.Replace("\r\n", "\n").Replace("\n", "\r\n");
         _statusText.SelectionStart = 0;
         _statusText.SelectionLength = 0;
         _retryButton.Visible = true;
-        _browserFallbackButton.Visible = allowBrowserFallback;
         _overlayPanel.Visible = true;
         _webView.Visible = false;
     }

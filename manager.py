@@ -805,7 +805,7 @@ class Controller:
                     'vms': vms, 'events': events_snapshot, 'build_job': build,
                     'capabilities': {'native_picker': True, 'create_vm': True, 'rebuild_vm': True,
                                      'offline_validate': True, 'preinstall': True, 'tart': True,
-                                     'debian_vz': True, 'host_platform': 'macos'}}
+                                     'debian_vz': True, 'debian_qemu': False, 'host_platform': 'macos'}}
 
     def _debian_call(self, fn, *args, **kwargs):
         try:
@@ -1321,7 +1321,10 @@ class Handler(BaseHTTPRequestHandler):
             raise AppError('写操作必须由本机界面发起', 'origin_required', 403)
         if authenticated:
             value = self.headers.get('Authorization', '')
-            if not hmac.compare_digest(value, 'Bearer ' + self.server.token):
+            if not hmac.compare_digest(
+                value.encode('latin-1', errors='replace'),
+                ('Bearer ' + self.server.token).encode('ascii'),
+            ):
                 raise AppError('请从 Gold VM Manager App 重新打开界面以授权', 'unauthorized', 401)
 
     def do_GET(self):

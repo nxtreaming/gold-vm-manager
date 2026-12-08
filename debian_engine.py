@@ -577,15 +577,19 @@ class DebianController:
                     raise DebianControllerError('母镜像构建任务标识无效，无法取消', 'cancel_failed', 500)
                 cancel_file = artifacts.debian_root(self.state_dir) / f'cancel-{job_id}.request'
                 registry.write_private(cancel_file, {'job_id': job_id, 'requested_at': time.time()})
-                # Give cooperative cancel loop brief time to unwind cleanly; escalate if stuck.
-                deadline = time.monotonic() + 3.0
-                while time.monotonic() < deadline and self._builder_pid(job) == pid:
-                    time.sleep(0.15)
-                if self._builder_pid(job) == pid:
-                    try:
-                        pcompat.terminate_pid(pid)
-                    except OSError:
-                        pass
+                # Give cooperative cancel loop a full 30s cleanup window asynchronously
+                # so the HTTP call returns promptly while builder finishes QEMU/job cleanup (P2-3).
+                def _escalate_cancel(target_job: dict, target_pid: int) -> None:
+                    deadline = time.monotonic() + 30.0
+                    while time.monotonic() < deadline and self._builder_pid(target_job) == target_pid:
+                        time.sleep(0.5)
+                    if self._builder_pid(target_job) == target_pid:
+                        try:
+                            pcompat.terminate_pid(target_pid)
+                        except OSError:
+                            pass
+
+                threading.Thread(target=_escalate_cancel, args=(dict(job), pid), daemon=True).start()
             else:
                 try:
                     pgid = os.getpgid(pid)
@@ -1087,7 +1091,10 @@ class DebianController:
                 if pcompat.IS_WINDOWS and vm_state == 'unknown':
                     v_kind, orphan_vm_pid = self._vm_child_probe(vm_id, status)
                     if v_kind == 'match' and orphan_vm_pid is not None:
-                        pcompat.terminate_pid(orphan_vm_pid)
+                        try:
+                            pcompat.terminate_pid(orphan_vm_pid)
+                        except OSError as exc:
+                            raise DebianControllerError('无法强制终止残留的 Debian 虚拟机进程', 'force_stop_failed', 500) from exc
                         emit_args = (name, 'force-stop', '已强制终止孤儿 QEMU 虚拟机进程（用户明确确认）')
                         result = {'ok': True, 'message': '已强制终止残留的 Debian 虚拟机进程'}
                 if result is None:

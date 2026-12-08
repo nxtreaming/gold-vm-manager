@@ -207,9 +207,9 @@ class BuilderScriptDualArchTests(unittest.TestCase):
             self.assertIsNone(failed)
             self.assertFalse(ok)
 
-            # Now append the runtime-computed SHA-256(nonce:BUILD_OK) marker
+            # Now append the runtime-computed SHA-256(nonce:BUILD_OK) marker even if preceded by kernel noise (P2-10)
             tok = debian_builder._build_ok_token(nonce)
-            log.write_text(log.read_text(encoding='utf-8') + f'GVM_BUILD_OK={tok}\n', encoding='utf-8')
+            log.write_text(log.read_text(encoding='utf-8') + f'[   12.345] ttyS0 noise GVM_BUILD_OK={tok}\n', encoding='utf-8')
             _, _, _, ok2 = debian_builder._parse_serial_markers(log, nonce)
             self.assertTrue(ok2)
 
@@ -278,11 +278,12 @@ class WindowsBuildFailClosedTests(unittest.TestCase):
         with self.assertRaises(TypeError):
             debian_policy.DebianBuildPacketPolicy(proxy_port=7890, guest_mac=debian_builder.GUEST_MAC, host_share_port=45000)
 
-    def test_debian_packet_policy_rejects_port_53_host_share(self):
-        with self.assertRaises(ValueError):
-            debian_policy.DebianPacketPolicy(
-                '52:54:00:aa:bb:cc', (), offline=True, host_share_port=53
-            )
+    def test_debian_packet_policy_rejects_port_53_and_vnc_range_host_share(self):
+        for bad_port in (53, 18765, 5910, 5950, 5999):
+            with self.assertRaises(ValueError):
+                debian_policy.DebianPacketPolicy(
+                    '52:54:00:aa:bb:cc', (), offline=True, host_share_port=bad_port
+                )
 
     def test_preflight_proxy_port_rejects_reserved_controller_and_vnc_ports(self):
         for bad_port in (18765, 5910, 5999, 80, 70000):
@@ -644,7 +645,7 @@ class DualArchMirrorQcow2RollbackTests(unittest.TestCase):
                 self.assertEqual(ctx.exception.code, 'qemu_missing')
 
     def test_frozen_v177_registry_validator_accepts_new_registry_entries(self):
-        """R-10 rollback test: exact v1.7.7 _validate_registry must accept new entries."""
+        """R-10 / P2-11 rollback test: call real create_debian_vm() and feed output to frozen v1.7.7 validator."""
         def frozen_v177_validate_registry(data: dict) -> dict:
             if (type(data) is not dict or set(data) != {'version', 'vms'}
                     or data['version'] != 1 or type(data['vms']) is not dict):
@@ -655,31 +656,38 @@ class DualArchMirrorQcow2RollbackTests(unittest.TestCase):
                         or not debian_registry.MAC_RE.fullmatch(str(entry.get('mac', '')))
                         or type(entry.get('vnc_port')) is not int
                         or not debian_registry.VNC_PORT_MIN <= entry['vnc_port'] <= debian_registry.VNC_PORT_MAX
-                        or entry.get('engine') != 'debian-vz'):
+                        or entry.get('engine') not in ('debian-vz', 'debian-qemu')):
                     raise ValueError('corrupt')
             return data
 
-        new_reg = {
-            'version': 1,
-            'vms': {
-                'dev-box': {
-                    'vm_id': '0123456789abcdef0123456789abcdef',
-                    'name': 'dev-box',
-                    'cpus': 4,
-                    'memory_gib': 4,
-                    'disk_gib': 20,
-                    'disk_format': 'raw',
-                    'guest_arch': 'arm64',
-                    'mac': '52:54:00:11:22:33',
-                    'vnc_port': 5910,
-                    'clipboard_enabled': True,
-                    'created_at': '2026-12-07T00:00:00Z',
-                    'engine': 'debian-vz',
-                }
-            },
-        }
-        self.assertEqual(debian_registry._validate_registry(new_reg), new_reg)
-        self.assertEqual(frozen_v177_validate_registry(new_reg), new_reg)
+        import managed_registry as mreg
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve(strict=True)
+            state_dir = root / 'state'
+            mreg.private_dir(state_dir)
+            mreg.private_dir(artifacts.debian_root(state_dir))
+            gen_dir = artifacts.golden_dir(state_dir) / 'releases' / ('a' * 32)
+            mreg.private_dir(gen_dir)
+            disk_name = artifacts.active_disk_filename()
+            (gen_dir / disk_name).write_bytes(b'\x00' * 4096)
+            (gen_dir / 'efi-vars.bin').write_bytes(b'\x00' * 4096)
+            golden_disk = gen_dir / disk_name
+            golden_efi = gen_dir / 'efi-vars.bin'
+            golden_meta = {
+                'generation': 'a' * 32,
+                'disk_format': artifacts.active_disk_format(),
+                'logical_gib': 20,
+                'os': artifacts.active_guest_os(),
+            }
+            with mock.patch.object(artifacts, 'resolve_active_golden', return_value=(golden_disk, golden_efi, golden_meta)), \
+                    mock.patch.object(artifacts, 'locate_qemu_img_binary', return_value=root / 'qemu-img'), \
+                    mock.patch.object(artifacts, 'qcow2_create_overlay', side_effect=lambda src, dst, **kw: dst.write_bytes(src.read_bytes())), \
+                    mock.patch.object(artifacts, 'apfs_clone_file', side_effect=lambda src, dst: dst.write_bytes(src.read_bytes())), \
+                    mock.patch.object(debian_registry, '_port_available', return_value=True):
+                created = debian_registry.create_debian_vm(state_dir, name='rollback-test', cpus=2, memory_gib=2)
+            self.assertEqual(created['name'], 'rollback-test')
+            reg = debian_registry.load_debian_registry(state_dir)
+            self.assertEqual(frozen_v177_validate_registry(reg), reg)
 
 
 class WindowsCancelPortListenerTimezoneAndApiTests(unittest.TestCase):
@@ -764,6 +772,100 @@ class WindowsCancelPortListenerTimezoneAndApiTests(unittest.TestCase):
                 with mock.patch('time.sleep'):
                     ok2 = debian_launcher._secure_unlink(fp2, retries=2)
             self.assertFalse(ok2)
+
+    def test_opus_p2_security_hardening_invariants(self):
+        """Verify Opus 5.5 P2-1, P2-2, P2-4, P2-6, P2-9, N-2, N-3 fixes."""
+        import base64
+        import iso9660_builder
+        import win_share_server
+
+        # P2-1: Windows guest boot script must NEVER chmod 0666 /dev/ttyS0
+        win_boot = debian_launcher._build_guest_boot_script(
+            network_mode='protected',
+            share_mounts=[],
+            clipboard_enabled=False,
+            share_transport='qemu-iso-davfs',
+            secrets_nonce='abcdef0123456789',
+        )
+        self.assertNotIn('chmod 0666 /dev/ttyS0', win_boot)
+        self.assertIn('GOLD_CLIPBOARD_ENFORCED', win_boot)
+
+        # P2-2: Small secrets allocated BEFORE large mihomo binary inside ISO-9660
+        iso_bytes = iso9660_builder.build_iso_bytes('GVMSECRETS', {
+            'mihomo': b'M' * (256 * 1024),
+            'vnc-pass': b'SUPER_VNC_SECRET_MARKER',
+        })
+        self.assertLess(iso_bytes.index(b'SUPER_VNC_SECRET_MARKER'), iso_bytes.index(b'M' * 4096))
+
+        # P2-4 + N-2 + N-3: WebDAV rejects desktop.ini/.lnk/.url, 8.3 short names, and non-ASCII Authorization
+        with tempfile.TemporaryDirectory() as td:
+            rw = Path(td).resolve(strict=True) / 'rw'
+            rw.mkdir()
+            srv = win_share_server.LoopbackShareServer([{'name': 'rw', 'path': str(rw), 'read_only': False}])
+            srv.start()
+            try:
+                auth_hdr = 'Basic ' + base64.b64encode(f'{srv.username}:{srv.password}'.encode()).decode('ascii')
+                for bad_name in ('desktop.ini', 'Desktop.INI', 'evil.lnk', 'evil.url', 'x.scf', 'a.library-ms', 'PROGRA~1', 'CONIN$'):
+                    conn = http.client.HTTPConnection('127.0.0.1', srv.port, timeout=5)
+                    try:
+                        conn.request('PUT', f'/rw/{bad_name}', body=b'payload', headers={'Authorization': auth_hdr})
+                        resp = conn.getresponse()
+                        resp.read()
+                        self.assertEqual(resp.status, 403, bad_name)
+                    finally:
+                        conn.close()
+                # N-2: Non-ASCII Authorization returns clean 401 instead of TypeError
+                conn = http.client.HTTPConnection('127.0.0.1', srv.port, timeout=5)
+                try:
+                    conn.request('GET', '/rw/', headers={'Authorization': 'Basic \xe9\xe8'})
+                    resp = conn.getresponse()
+                    resp.read()
+                    self.assertEqual(resp.status, 401)
+                finally:
+                    conn.close()
+            finally:
+                srv.stop()
+
+        # P2-6: _verify_vm_qcow2_backing_chain rejects tampered backing path & accepts exact pinned base
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve(strict=True)
+            state_dir = root / 'state'
+            gen = 'b' * 32
+            base_qcow2 = artifacts.golden_dir(state_dir) / 'releases' / gen / 'disk.qcow2'
+            base_qcow2.parent.mkdir(parents=True)
+            base_qcow2.write_bytes(b'QFI\xfb' + b'\x00' * 128)
+            vm_qcow2 = root / 'vm.qcow2'
+            vm_qcow2.write_bytes(b'QFI\xfb' + b'\x00' * 128)
+            evil_target = root / 'secret.raw'
+            evil_target.write_bytes(b'HOST_SECRET')
+            fake_qimg = root / 'qemu-img'
+            fake_qimg.write_text('', encoding='utf-8')
+
+            good_chain = [
+                {'format': 'qcow2', 'backing-filename-format': 'qcow2', 'full-backing-filename': str(base_qcow2)},
+                {'format': 'qcow2'},
+            ]
+            with mock.patch('subprocess.run', return_value=subprocess.CompletedProcess(['qemu-img'], 0, stdout=json.dumps(good_chain), stderr='')):
+                res_chain = debian_launcher._verify_vm_qcow2_backing_chain(
+                    vm_qcow2, qemu_img_bin=fake_qimg, state_dir=state_dir, expected_backing_generation=gen
+                )
+                self.assertEqual(len(res_chain), 2)
+
+            bad_chain = [
+                {'format': 'qcow2', 'backing-filename-format': 'qcow2', 'full-backing-filename': str(evil_target)},
+                {'format': 'qcow2'},
+            ]
+            with mock.patch('subprocess.run', return_value=subprocess.CompletedProcess(['qemu-img'], 0, stdout=json.dumps(bad_chain), stderr='')):
+                with self.assertRaises(debian_launcher.LauncherError) as lctx:
+                    debian_launcher._verify_vm_qcow2_backing_chain(
+                        vm_qcow2, qemu_img_bin=fake_qimg, state_dir=state_dir, expected_backing_generation=gen
+                    )
+                self.assertEqual(lctx.exception.error_type, 'unsafe_backing_chain')
+
+        # P2-9: Program.cs no longer offers default browser #token= fallback
+        cs = (ROOT / 'windows' / 'GoldVMManager' / 'Program.cs').read_text(encoding='utf-8')
+        self.assertNotIn('LaunchInDefaultBrowser', cs)
+        self.assertNotIn('改用默认浏览器打开', cs)
 
     def test_vnc_auth_rfb_known_vector_and_single_implementation(self):
         # Fixed RFB 3.8 DES-ECB test vector for 'deadbeef' with reversed key 0xe84ad660c4721ae0

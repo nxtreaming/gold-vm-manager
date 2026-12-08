@@ -130,20 +130,19 @@ def main():
     if '--emit-url' in sys.argv[1:]:
         # Only the native wrapper consumes this captured pipe; never write it to logs.
         print(url)
-    elif '--browser' in sys.argv[1:]:
-        webbrowser.open(url)
-        print('Opened Gold VM Manager in default browser')
     elif pcompat.IS_WINDOWS:
-        # On Windows, launch native WebView2 shell only; never auto-leak #token= into browser history.
+        # On Windows, launch native WebView2 shell only; never leak #token= into default browser history (P2-9).
         win_exe = HERE.parent / 'GoldVMManager.exe'
         if win_exe.is_file():
             subprocess.Popen([str(win_exe)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             print('Opened native Gold VM Manager (WebView2); no external browser required')
         else:
             raise SystemExit(
-                'GoldVMManager.exe not found next to app/; install Gold VM Manager or Microsoft Edge WebView2 Runtime '
-                '(pass --browser explicitly only if you intentionally want to open in a browser)'
+                'GoldVMManager.exe not found next to app/; install Gold VM Manager and Microsoft Edge WebView2 Runtime'
             )
+    elif '--browser' in sys.argv[1:]:
+        webbrowser.open(url)
+        print('Opened Gold VM Manager in default browser')
     else:
         subprocess.run(['/usr/bin/open','/Applications/Gold VM 管理器.app'],check=True)
         print('Opened native Gold VM Manager; no Terminal or external browser required')

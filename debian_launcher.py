@@ -131,28 +131,32 @@ def _secure_unlink(path: Path | None, *, retries: int | None = None, retry_delay
             return attempt > 0
         except OSError:
             return False
+        overwrite_ok = True
         if stat.S_ISREG(info.st_mode) and not pcompat.is_reparse_or_symlink(path):
             try:
                 fd = pcompat.open_nofollow(path, os.O_WRONLY)
                 try:
-                    remaining = min(info.st_size, 64 * 1024 * 1024)
+                    # Wipe full file up to ISO safety cap + header margin (136 MiB) so
+                    # secrets at any offset are guaranteed overwritten before unlink (P2-2).
+                    remaining = min(info.st_size, 136 * 1024 * 1024)
                     chunk = b'\x00' * min(remaining, 1024 * 1024)
                     while remaining > 0:
                         to_write = chunk if remaining >= len(chunk) else b'\x00' * remaining
                         written = os.write(fd, to_write)
                         if written <= 0:
+                            overwrite_ok = False
                             break
                         remaining -= written
                     os.fsync(fd)
                 finally:
                     os.close(fd)
             except OSError:
-                pass
+                overwrite_ok = False
         try:
             path.unlink()
-            return True
+            return overwrite_ok
         except FileNotFoundError:
-            return True
+            return overwrite_ok
         except OSError:
             if attempt + 1 < attempts:
                 time.sleep(retry_delay)
@@ -424,8 +428,7 @@ umount /run/gold-vnc 2>/dev/null || true
 rmdir /run/gold-vnc 2>/dev/null || true"""
         secret_cleanup = ''
     elif share_transport == 'qemu-iso-davfs':
-        secret_preamble = """# Ensure golduser can write structured markers to QEMU serial console.
-[ -e /dev/ttyS0 ] && chmod 0666 /dev/ttyS0 2>/dev/null || true
+        secret_preamble = """# Keep /dev/ttyS0 root-only (never chmod 0666) so unprivileged golduser cannot flood serial.log or spoof markers.
 # Mount private read-only GVMSECRETS ISO once, consume secrets, then unmount.
 mkdir -p /run/gold-secrets /etc/mihomo /home/golduser/.vnc /home/golduser/.config/openbox
 chmod 0700 /run/gold-secrets /etc/mihomo /home/golduser/.vnc
@@ -581,7 +584,7 @@ chmod 0755 /usr/local/bin/gold-browser
 """
         proxy_exports = ''
 
-    return f"""#!/usr/bin/env bash
+    script = f"""#!/usr/bin/env bash
 set -u
 {secret_preamble}
 {mount_block}
@@ -771,6 +774,25 @@ CONFIG
   claude-desktop --no-sandbox --disable-gpu --password-store=basic >/tmp/claude-desk.log 2>&1 &
 ' >/dev/null 2>&1 &
 """
+    if share_transport == 'qemu-iso-davfs' and not clipboard_enabled:
+        script += """# Root-side one-shot clipboard state forwarder (keeps /dev/ttyS0 root-only: P2-1)
+(
+  _cf="/home/golduser/.gold-clipboard/state.json"
+  for _w in $(seq 1 60); do
+    if [ -f "$_cf" ]; then
+      if grep -q '"mode":"disabled_unenforced"' "$_cf" 2>/dev/null; then
+        echo "GOLD_CLIPBOARD_UNENFORCED" > /dev/ttyS0 2>/dev/null || true
+        exit 0
+      elif grep -q '"mode":"disabled"' "$_cf" 2>/dev/null; then
+        echo "GOLD_CLIPBOARD_ENFORCED" > /dev/ttyS0 2>/dev/null || true
+        exit 0
+      fi
+    fi
+    sleep 0.5
+  done
+) >/dev/null 2>&1 &
+"""
+    return script
 
 
 def build_seed_iso(
@@ -850,6 +872,77 @@ def _scan_serial_for_marker(serial_log: Path, offset: int, marker: str) -> tuple
         os.close(fd)
     text = chunk.decode('utf-8', errors='replace')
     return new_offset, (marker in text)
+
+
+def _verify_vm_qcow2_backing_chain(
+    disk_path: Path,
+    *,
+    qemu_img_bin: Path,
+    state_dir: Path,
+    expected_backing_generation: str | None,
+) -> list[dict]:
+    """Fail-closed qcow2 backing chain verification before launching Windows QEMU (P2-6).
+
+    - When `expected_backing_generation` is set (overlay VM): asserts chain length == 2,
+      backing format == 'qcow2', backing path resolves to the exact pinned
+      `golden/releases/<gen>/disk.qcow2`, and base layer has neither backing-filename nor data-file.
+    - When `expected_backing_generation` is None (standalone qcow2 VM): asserts chain length == 1
+      and no backing-filename / data-file.
+    """
+    safe_disk = registry.safe_path(disk_path, must_exist=True)
+    res = subprocess.run(
+        [str(qemu_img_bin), 'info', '--output=json', '--backing-chain', str(safe_disk)],
+        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20, check=False,
+        env=pcompat.clean_subprocess_env(), **pcompat.popen_hidden_kwargs(),
+    )
+    if res.returncode != 0:
+        raise LauncherError('unsafe_backing_chain', '无法校验虚拟机 qcow2 磁盘链')
+    try:
+        chain = json.loads(res.stdout)
+    except ValueError:
+        raise LauncherError('unsafe_backing_chain', 'qemu-img 磁盘链输出格式无效') from None
+    if not isinstance(chain, list) or not chain:
+        raise LauncherError('unsafe_backing_chain', '虚拟机 qcow2 磁盘链为空')
+
+    def _has_data_file(layer: dict) -> bool:
+        fs = layer.get('format-specific')
+        if isinstance(fs, dict):
+            data = fs.get('data')
+            if isinstance(data, dict) and data.get('data-file'):
+                return True
+        return False
+
+    if expected_backing_generation is None:
+        if len(chain) != 1 or chain[0].get('format') != 'qcow2' or chain[0].get('backing-filename') or _has_data_file(chain[0]):
+            raise LauncherError('unsafe_backing_chain', '独立 qcow2 磁盘存在未授权的 backing/data-file 引用')
+        return chain
+
+    if len(chain) != 2:
+        raise LauncherError('unsafe_backing_chain', f'虚拟机 qcow2 磁盘链长度异常（{len(chain)} != 2）')
+    top, base = chain[0], chain[1]
+    if top.get('format') != 'qcow2' or base.get('format') != 'qcow2':
+        raise LauncherError('unsafe_backing_chain', '虚拟机磁盘链必须全为 qcow2 格式')
+    if top.get('backing-filename-format') not in (None, 'qcow2'):
+        raise LauncherError('unsafe_backing_chain', '虚拟机磁盘 backing 格式非 qcow2')
+    if _has_data_file(top) or _has_data_file(base) or base.get('backing-filename') or base.get('full-backing-filename'):
+        raise LauncherError('unsafe_backing_chain', '母镜像基底层存在未授权的外部引用')
+
+    raw_backing = top.get('full-backing-filename') or top.get('backing-filename')
+    if not isinstance(raw_backing, str) or not raw_backing:
+        raise LauncherError('unsafe_backing_chain', '虚拟机 overlay 缺少 backing 路径')
+    expected_base = (artifacts.golden_dir(state_dir) / 'releases' / expected_backing_generation / 'disk.qcow2')
+    try:
+        actual_resolved = Path(raw_backing).resolve(strict=True)
+        expected_resolved = expected_base.resolve(strict=True)
+    except OSError:
+        raise LauncherError('unsafe_backing_chain', '虚拟机母镜像基底层不存在或不可访问') from None
+    same = (
+        os.path.normcase(str(actual_resolved)) == os.path.normcase(str(expected_resolved))
+        if pcompat.IS_WINDOWS else actual_resolved == expected_resolved
+    )
+    if not same:
+        raise LauncherError('unsafe_backing_chain', '虚拟机 qcow2 backing 路径与已登记母镜像代际不匹配')
+    return chain
 
 
 def _qemu_escape(path: Path) -> str:
@@ -1038,6 +1131,17 @@ def _run_vm_windows_qemu(
         memory_mib = int(config['memory_gib']) * 1024
         disk_path = dreg.vm_disk_path(state_dir, vm_id, config)
         disk_format = 'qcow2' if disk_path.suffix.lower() == '.qcow2' else 'raw'
+        if disk_format == 'qcow2':
+            qimg_bin = artifacts.locate_qemu_img_binary(state_dir, source_dir=source_dir)
+            if qimg_bin is None:
+                raise LauncherError('qemu_missing', '缺少 qemu-img，无法校验虚拟机磁盘 backing 链')
+            backing_gen = config.get('backing_generation')
+            _verify_vm_qcow2_backing_chain(
+                disk_path,
+                qemu_img_bin=qimg_bin,
+                state_dir=state_dir,
+                expected_backing_generation=str(backing_gen) if backing_gen else None,
+            )
         status['vnc_port'] = vnc_port
         vnc_password = dreg.read_vnc_password(state_dir, vm_id)
 
@@ -1269,18 +1373,24 @@ def _run_vm_windows_qemu(
 
             if (now - last_serial_scan) >= 0.5 and serial_log.is_file():
                 last_serial_scan = now
+                try:
+                    if serial_log.stat().st_size > 64 * 1024 * 1024:
+                        raise LauncherError('serial_flood', '客机串口日志超过 64 MiB 安全上限，已强制终止虚拟机')
+                except OSError:
+                    pass
                 if network_mode == 'protected' and not status.get('mihomo_error'):
                     mihomo_scan_offset, mihomo_err = _scan_serial_for_mihomo_failure(serial_log, mihomo_scan_offset)
                     if mihomo_err:
                         status['mihomo_failed'] = True
                         status['mihomo_error'] = mihomo_err
                         _write_status(vdir, status)
-                if not effective_clipboard and status.get('clipboard_guest_enforced') is None:
-                    clip_unenforced_offset, saw_un = _scan_serial_for_clipboard_unenforced(serial_log, clip_unenforced_offset)
-                    if saw_un:
-                        status['clipboard_guest_enforced'] = False
-                        _write_status(vdir, status)
-                    else:
+                if not effective_clipboard:
+                    if status.get('clipboard_guest_enforced') is not False:
+                        clip_unenforced_offset, saw_un = _scan_serial_for_clipboard_unenforced(serial_log, clip_unenforced_offset)
+                        if saw_un:
+                            status['clipboard_guest_enforced'] = False
+                            _write_status(vdir, status)
+                    if status.get('clipboard_guest_enforced') is None:
                         clip_enforced_offset, saw_en = _scan_serial_for_clipboard_enforced(serial_log, clip_enforced_offset)
                         if saw_en:
                             status['clipboard_guest_enforced'] = True

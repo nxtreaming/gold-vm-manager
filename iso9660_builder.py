@@ -233,19 +233,30 @@ def build_iso_bytes(volume_id: str, files: dict[str, bytes]) -> bytes:
     jol_dir_sectors = _ceil_sectors(len(_build_directory_sectors(jol_root_lba, dummy_jol_entries)))
 
     next_lba = jol_root_lba + jol_dir_sectors
-    iso_entries: list[tuple[bytes, int, int]] = []
-    jol_entries: list[tuple[bytes, int, int]] = []
+    # Allocate small files (e.g. vnc-pass, config.yaml, dav-secret) in the earliest
+    # data sectors before large binaries (e.g. mihomo), while keeping directory entries
+    # sorted by filename per ECMA-119.
+    alloc_order = sorted(range(len(ordered)), key=lambda idx: (len(ordered[idx][1]) > 65536, idx))
+    lba_by_idx: dict[int, int] = {}
     file_sectors: list[bytes] = []
-
-    for i, (name, data) in enumerate(ordered):
+    for idx in alloc_order:
+        _name, data = ordered[idx]
         size = len(data)
-        lba = next_lba if size > 0 else 0
-        iso_entries.append((iso_idents[i], lba, size))
-        jol_entries.append((_joliet_ident(name), lba, size))
-        padded = _pad_sector(data) if size > 0 else b''
-        if padded:
+        if size > 0:
+            lba_by_idx[idx] = next_lba
+            padded = _pad_sector(data)
             file_sectors.append(padded)
             next_lba += len(padded) // SECTOR_SIZE
+        else:
+            lba_by_idx[idx] = 0
+
+    iso_entries: list[tuple[bytes, int, int]] = []
+    jol_entries: list[tuple[bytes, int, int]] = []
+    for i, (name, data) in enumerate(ordered):
+        size = len(data)
+        lba = lba_by_idx[i]
+        iso_entries.append((iso_idents[i], lba, size))
+        jol_entries.append((_joliet_ident(name), lba, size))
 
     iso_root_bytes = _build_directory_sectors(iso_root_lba, iso_entries)
     jol_root_bytes = _build_directory_sectors(jol_root_lba, jol_entries)

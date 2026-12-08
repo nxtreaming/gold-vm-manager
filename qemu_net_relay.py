@@ -9,7 +9,7 @@ Security invariants:
 - One-shot listener accept (listening socket closes immediately after QEMU connects).
 - Optional peer PID verification (required on Windows via `GetExtendedTcpTable`) so
   a rogue local process cannot attach to the relay socket before QEMU.
-- Strict Ethernet frame length bounds (14..16384 bytes) and bounded send queues.
+- Strict Ethernet frame length bounds (14..1514 bytes) and bounded send queues.
 """
 from __future__ import annotations
 

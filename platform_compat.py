@@ -1053,18 +1053,21 @@ def copy_to_clipboard(text: str) -> None:
         if not _user32.EmptyClipboard():
             raise ctypes.WinError(ctypes.get_last_error())
         _win_set_clipboard_bytes(CF_UNICODETEXT, (text + '\0').encode('utf-16-le'))
-        # Exclude VNC secrets from Win+V clipboard history and cloud sync.
+        # Exclude VNC secrets from Win+V clipboard history and cloud sync (fail-closed: P2-5).
         for fmt_name, payload in (
             ('ExcludeClipboardContentFromMonitorProcessing', b'\x00\x00\x00\x00'),
             ('CanIncludeInClipboardHistory', b'\x00\x00\x00\x00'),
             ('CanUploadToCloudClipboard', b'\x00\x00\x00\x00'),
         ):
             fmt_id = _user32.RegisterClipboardFormatW(fmt_name)
-            if fmt_id:
-                try:
-                    _win_set_clipboard_bytes(fmt_id, payload)
-                except OSError:
-                    pass
+            if not fmt_id:
+                _user32.EmptyClipboard()
+                raise OSError(f'RegisterClipboardFormatW failed for {fmt_name}')
+            try:
+                _win_set_clipboard_bytes(fmt_id, payload)
+            except OSError:
+                _user32.EmptyClipboard()
+                raise
     finally:
         _user32.CloseClipboard()
 
@@ -1243,6 +1246,7 @@ def allocated_bytes(path: Path) -> int:
     p = Path(path)
     if IS_WINDOWS:
         high = wintypes.DWORD(0)
+        ctypes.set_last_error(0)
         low = _kernel32.GetCompressedFileSizeW(str(p), ctypes.byref(high))
         if low != 0xFFFFFFFF or ctypes.get_last_error() == 0:
             return (int(high.value) << 32) | int(low)

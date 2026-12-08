@@ -683,14 +683,14 @@ def _build_builder_script(
             f'BUILD_NONCE="{build_nonce}"\n'
             'exec > >(tee /dev/ttyS0) 2>&1\n'
             'stage=setup\n'
-            'trap \'rc=$?; set +e; if ((rc)); then echo "GVM_FAILED=${BUILD_NONCE} $stage $rc" > /dev/ttyS0; sync; poweroff -ff 2>/dev/null || { echo 1 > /proc/sys/kernel/sysrq 2>/dev/null; echo o > /proc/sysrq-trigger 2>/dev/null; }; fi\' EXIT\n'
-            'emit_step() { echo "GVM_STEP=$1" > /dev/ttyS0; }\n'
-            'emit_apt() { echo "GVM_APT=$1 $2 $3" > /dev/ttyS0; }\n'
+            'trap \'rc=$?; set +e; if ((rc)); then printf "\\nGVM_FAILED=%s %s %s\\n" "$BUILD_NONCE" "$stage" "$rc" > /dev/ttyS0; sync; poweroff -ff 2>/dev/null || { echo 1 > /proc/sys/kernel/sysrq 2>/dev/null; echo o > /proc/sysrq-trigger 2>/dev/null; }; fi\' EXIT\n'
+            'emit_step() { printf "\\nGVM_STEP=%s\\n" "$1" > /dev/ttyS0; }\n'
+            'emit_apt() { printf "\\nGVM_APT=%s %s %s\\n" "$1" "$2" "$3" > /dev/ttyS0; }\n'
         )
         emit_ok_final = (
             'sync\n'
             '_ok_tok="$(printf \'%s:BUILD_OK\' "$BUILD_NONCE" | sha256sum | awk \'{print $1}\')"\n'
-            'echo "GVM_BUILD_OK=${_ok_tok}" > /dev/ttyS0\n'
+            'printf "\\nGVM_BUILD_OK=%s\\n" "${_ok_tok}" > /dev/ttyS0\n'
             'sync\n'
             'sleep 1\n'
         )
@@ -975,19 +975,25 @@ def _parse_serial_markers(serial_path: Path, expected_nonce: str) -> tuple[str, 
     last_apt: str | None = None
     failed_marker: str | None = None
     ok_matched = False
-    ok_token = f'GVM_BUILD_OK={_build_ok_token(expected_nonce)}'
-    fail_prefix = f'GVM_FAILED={expected_nonce} '
+    ok_token = _build_ok_token(expected_nonce)
+    ok_re = re.compile(r'(?:^|\s)GVM_BUILD_OK=([0-9a-f]{64})(?:\s|$)')
+    step_re = re.compile(r'(?:^|\s)GVM_STEP=([A-Za-z0-9_.-]+)')
+    apt_re = re.compile(r'(?:^|\s)GVM_APT=([^\r\n]+)')
+    fail_re = re.compile(rf'(?:^|\s)GVM_FAILED={re.escape(expected_nonce)}\s+([^\r\n]+)')
     try:
         with serial_path.open('r', encoding='utf-8', errors='replace') as fin:
             for raw in fin:
-                line = raw.strip()
-                if line.startswith('GVM_STEP='):
-                    last_step = 'STEP=' + line.removeprefix('GVM_STEP=').strip()
-                elif line.startswith('GVM_APT='):
-                    last_apt = line.removeprefix('GVM_APT=').strip()
-                elif line.startswith(fail_prefix):
-                    failed_marker = line.removeprefix(fail_prefix).strip()
-                elif line == ok_token:
+                m_step = step_re.search(raw)
+                if m_step:
+                    last_step = 'STEP=' + m_step.group(1).strip()
+                m_apt = apt_re.search(raw)
+                if m_apt:
+                    last_apt = m_apt.group(1).strip()
+                m_fail = fail_re.search(raw)
+                if m_fail:
+                    failed_marker = m_fail.group(1).strip()
+                m_ok = ok_re.search(raw)
+                if m_ok and m_ok.group(1) == ok_token:
                     ok_matched = True
     except OSError:
         pass
@@ -1802,6 +1808,11 @@ def build_golden_template(
         report(terminal_phase, 0, msg, error=err_code)
         raise
     finally:
+        if cancel_file is not None and cancel_file.exists():
+            try:
+                cancel_file.unlink()
+            except OSError:
+                pass
         if build_lock_fd is not None:
             try:
                 os.close(build_lock_fd)

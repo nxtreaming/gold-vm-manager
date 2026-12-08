@@ -34,11 +34,16 @@ MAX_PROPFIND_ENTRIES = 10000
 DAV_NS = 'DAV:'
 _SHARE_NAME_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$')
 _WINDOWS_RESERVED_NAMES = frozenset({
-    'CON', 'PRN', 'AUX', 'NUL',
+    'CON', 'PRN', 'AUX', 'NUL', 'CONIN$', 'CONOUT$',
     *(f'COM{i}' for i in range(1, 10)),
     *(f'LPT{i}' for i in range(1, 10)),
 })
 _FORBIDDEN_PART_CHARS = frozenset(':*?"<>|/\\\x00')
+_DANGEROUS_WRITE_NAMES = frozenset({'desktop.ini', 'autorun.inf', 'thumbs.db'})
+_DANGEROUS_WRITE_EXTS = frozenset({
+    '.lnk', '.url', '.scf', '.library-ms', '.search-ms',
+    '.searchconnector-ms', '.settingcontent-ms', '.website',
+})
 
 
 def _is_safe_component(part: str) -> bool:
@@ -53,7 +58,27 @@ def _is_safe_component(part: str) -> bool:
     stem = part.split('.', 1)[0].upper()
     if stem in _WINDOWS_RESERVED_NAMES:
         return False
+    if pcompat._SHORT_NAME_RE.search(part):
+        return False
     return True
+
+
+def _is_dangerous_write_name(name: str) -> bool:
+    low = name.lower()
+    if low in _DANGEROUS_WRITE_NAMES:
+        return True
+    return any(low.endswith(ext) for ext in _DANGEROUS_WRITE_EXTS)
+
+
+def _apply_motw(target: Path) -> None:
+    """Apply Windows Mark-of-the-Web (ZoneId=3) to guest-written files on NTFS (best-effort)."""
+    if not pcompat.IS_WINDOWS:
+        return
+    try:
+        with open(f'{target}:Zone.Identifier', 'wb') as zf:
+            zf.write(b'[ZoneTransfer]\r\nZoneId=3\r\n')
+    except OSError:
+        pass
 
 
 def _safe_rmtree_nofollow(target: Path, root: Path) -> None:
@@ -150,6 +175,8 @@ class _ShareWebDAVHandler(BaseHTTPRequestHandler):
         return
 
     def _send_empty(self, status: int, extra_headers: dict[str, str] | None = None) -> None:
+        if status >= 400:
+            self.close_connection = True
         self.send_response(status)
         self.send_header('Content-Length', '0')
         if extra_headers:
@@ -170,7 +197,10 @@ class _ShareWebDAVHandler(BaseHTTPRequestHandler):
 
     def _authorized(self) -> bool:
         got = self.headers.get('Authorization', '')
-        return hmac.compare_digest(got, self.server.expected_auth)
+        return hmac.compare_digest(
+            got.encode('latin-1', errors='replace'),
+            self.server.expected_auth.encode('ascii'),
+        )
 
     def _parse_target(self, raw_path: str | None = None) -> tuple[ShareMountSpec | None, list[str], str]:
         path_str = urllib.parse.urlsplit(raw_path if raw_path is not None else self.path).path
@@ -348,7 +378,7 @@ class _ShareWebDAVHandler(BaseHTTPRequestHandler):
             self.close_connection = True
             return
         assert spec is not None
-        if not rel_parts:
+        if not rel_parts or _is_dangerous_write_name(rel_parts[-1]):
             self.close_connection = True
             self._send_empty(403)
             return
@@ -403,6 +433,7 @@ class _ShareWebDAVHandler(BaseHTTPRequestHandler):
                 self._send_empty(403)
                 return
             pcompat.safe_replace(tmp_path, target)
+            _apply_motw(target)
             self._send_empty(204 if existed else 201)
         except OSError:
             self._send_empty(500)
@@ -422,6 +453,9 @@ class _ShareWebDAVHandler(BaseHTTPRequestHandler):
         assert spec is not None
         if not rel_parts:
             self._send_empty(405)
+            return
+        if _is_dangerous_write_name(rel_parts[-1]):
+            self._send_empty(403)
             return
         parent = _resolve_jailed(spec.root, rel_parts[:-1], must_exist=True)
         if parent is None or not parent.is_dir():
@@ -483,7 +517,7 @@ class _ShareWebDAVHandler(BaseHTTPRequestHandler):
                 self._send_empty(403)
                 return
         dest_spec, dest_rel, _ = self._parse_target(dest_hdr)
-        if dest_spec is None or dest_spec.name != spec.name or not dest_rel:
+        if dest_spec is None or dest_spec.name != spec.name or not dest_rel or _is_dangerous_write_name(dest_rel[-1]):
             self._send_empty(403)
             return
         src = _resolve_jailed(spec.root, rel_parts, must_exist=True)

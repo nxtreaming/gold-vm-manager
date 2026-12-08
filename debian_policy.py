@@ -51,7 +51,8 @@ class DebianPacketPolicy(packet_policy.PacketPolicy):
         if host_share_port is not None:
             if (type(host_share_port) is not int
                     or not 1024 <= host_share_port <= 65535
-                    or host_share_port in (vnc_port, 53, 18765)):
+                    or host_share_port in (vnc_port, 53, 18765)
+                    or 5910 <= host_share_port <= 5999):
                 raise ValueError('host_share_port must be a valid ephemeral non-control TCP port distinct from vnc_port')
         parsed_endpoints = frozenset(self._endpoint(item) for item in endpoints)
         if offline:
