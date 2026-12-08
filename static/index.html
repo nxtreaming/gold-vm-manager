@@ -10,8 +10,10 @@
   <link rel="stylesheet" href="/style.css">
   <link rel="stylesheet" href="/preinstall.css">
   <link rel="stylesheet" href="/debian.css">
+  <link rel="stylesheet" href="/addon-bridge.css">
   <script src="/preinstall.js" defer></script>
   <script src="/github-star.js" defer></script>
+  <script src="/addon-bridge.js" defer></script>
   <script src="/debian.js" defer></script>
   <script src="/app.js" defer></script>
 </head>
@@ -25,7 +27,12 @@
       <nav id="debian-navigation" class="vm-navigation debian-navigation" aria-label="选择电脑"></nav>
       <div class="nav-label nav-label-secondary">macOS 虚拟机（兼容） <span id="vm-total">—</span></div>
       <nav id="vm-navigation" class="vm-navigation" aria-label="选择 macOS 虚拟机"></nav>
-      <div class="sidebar-note"><span class="local-icon" aria-hidden="true">⌘</span><strong>你的 Mac，你的边界。</strong><p>所有操作仅在本机执行。<br>目录共享由你明确授权。</p></div>
+      <div class="sidebar-note"><span class="local-icon" aria-hidden="true">⌘</span><strong>你的 Mac，你的边界。</strong><p>核心虚拟机与共享均在本机执行。<br>仅在你主动升级可选扩展或点 Star 时联网。</p></div>
+      <div id="addon-sidebar-wrap" class="addon-sidebar-wrap">
+        <button id="addon-upgrade-btn" class="addon-sidebar-btn" type="button" aria-haspopup="dialog" aria-controls="addon-upgrade-dialog">✨ 升级信箱版</button>
+        <button id="addon-hide-btn" class="addon-hide-btn" type="button" title="隐藏升级入口" aria-label="隐藏升级入口">×</button>
+      </div>
+      <button id="addon-restore-btn" class="addon-restore-link" type="button" hidden>显示信箱扩展入口</button>
       <button id="project-star" class="project-star" type="button" hidden aria-haspopup="dialog" aria-controls="project-star-dialog"><span aria-hidden="true">☆</span> Star 支持项目</button>
       <div class="sidebar-bottom"><span id="connection-indicator" class="connection-dot"></span><span id="connection-label">正在连接本机</span><button id="connection-settings" class="icon-button" type="button" aria-label="配置访问令牌" title="配置访问令牌">⚙</button></div>
     </aside>
@@ -73,6 +80,113 @@
       <footer class="page-footer"><span>GOLD / LOCAL COMPUTING, CONSIDERED.</span></footer>
     </main>
   </div>
+  <dialog id="addon-upgrade-dialog" class="modal addon-dialog" aria-labelledby="addon-dialog-title">
+    <div class="modal-heading">
+      <div><div class="eyebrow">OPTIONAL EXTENSION</div><h2 id="addon-dialog-title">GoldVMManager-Mailbox 信箱扩展</h2></div>
+      <button id="addon-close-btn" class="icon-button" type="button" aria-label="关闭对话框">×</button>
+    </div>
+
+    <div id="addon-pending-banner" class="addon-pending-banner" hidden>
+      <p id="addon-pending-text"></p>
+      <div class="addon-row-actions">
+        <button id="addon-pending-recover-btn" class="button button-primary" type="button">我已付款，一键找回安装</button>
+        <button id="addon-pending-dismiss-btn" class="button button-secondary" type="button">忽略此订单</button>
+      </div>
+    </div>
+
+    <div id="addon-flow-box" class="addon-card" hidden role="status" aria-live="polite">
+      <p id="addon-flow-text"></p>
+      <div class="addon-row-actions">
+        <button id="addon-flow-reopen-btn" class="button button-secondary" type="button" hidden>重新打开支付页面</button>
+        <button id="addon-flow-cancel-btn" class="button button-secondary" type="button" hidden>取消等待</button>
+        <button id="addon-flow-recover-btn" class="button button-primary" type="button" hidden>我已付款，立即找回</button>
+      </div>
+    </div>
+
+    <p id="addon-error-box" class="form-error" role="alert" hidden></p>
+
+    <section id="addon-upgrade-section">
+      <p class="modal-description">免费开源底座永久可用；升级信箱扩展（$29 USD 一次买断，支持支付宝 / Apple Pay / 银行卡）后，本机 AI 总控可通过单向信箱安全调度隔离虚拟机内的 Claude Code，全程 Ed25519 验签安装。</p>
+      <div class="addon-tabs" role="tablist">
+        <button id="addon-tab-online" class="addon-tab" type="button" role="tab" aria-selected="true">在线升级（自动检测付款）</button>
+        <button id="addon-tab-local" class="addon-tab" type="button" role="tab" aria-selected="false">已有许可证 / 找回</button>
+      </div>
+      <div id="addon-panel-online">
+        <div class="field">
+          <label for="addon-email-input">您的电子邮箱（用于签发与自助找回许可证）</label>
+          <input id="addon-email-input" type="email" autocomplete="email" placeholder="you@example.com">
+          <p class="addon-privacy-note">邮箱仅发往 goldvmmanager.com 用于订单核对与许可证找回；开源底座不会上传任何虚拟机或代码数据。</p>
+        </div>
+        <button id="addon-checkout-btn" class="button button-primary" type="button">前往支付升级（$29 USD）</button>
+      </div>
+      <div id="addon-panel-local" hidden>
+        <div class="addon-card">
+          <strong>方式 1：导入本机 license.gvmlic</strong>
+          <div class="addon-row-actions">
+            <button id="addon-pick-lic-btn" class="button button-primary" type="button">选择 .gvmlic 文件并安装…</button>
+          </div>
+        </div>
+        <div class="addon-card">
+          <strong>方式 2：凭订单号 + 购买邮箱一键找回并安装</strong>
+          <div class="field"><label for="addon-rec-order">订单号</label><input id="addon-rec-order" placeholder="GVMUS..."></div>
+          <div class="field"><label for="addon-rec-email">购买邮箱</label><input id="addon-rec-email" type="email" placeholder="you@example.com"></div>
+          <button id="addon-recover-submit-btn" class="button button-secondary" type="button">找回并自动安装</button>
+        </div>
+      </div>
+    </section>
+
+    <section id="addon-installed-section" hidden>
+      <div class="addon-card">
+        <p id="addon-installed-meta"></p>
+        <div class="addon-row-actions">
+          <button id="addon-check-update-btn" class="button button-secondary" type="button">检查更新</button>
+        </div>
+        <div id="addon-update-confirm-box" class="addon-update-confirm" hidden>
+          <p id="addon-update-confirm-text"></p>
+          <div class="addon-row-actions">
+            <button id="addon-apply-update-btn" class="button button-primary" type="button">确认升级</button>
+            <button id="addon-dismiss-update-btn" class="button button-secondary" type="button">暂不升级</button>
+          </div>
+        </div>
+        <ul id="addon-checklist" class="addon-checklist"></ul>
+      </div>
+
+      <div class="addon-card">
+        <strong>1. 选择要写入标准 Skill 的本机 AI 总控</strong>
+        <div id="addon-skill-list" class="addon-skill-list"></div>
+        <button id="addon-apply-skills-btn" class="button button-secondary" type="button">确认写入所选总控 Skill</button>
+      </div>
+
+      <div class="addon-card">
+        <strong>2. 为虚拟机一键初始化并挂载信箱共享目录</strong>
+        <div class="field">
+          <label for="addon-vm-select">选择虚拟机</label>
+          <select id="addon-vm-select"></select>
+        </div>
+        <label class="checkbox-label">
+          <input id="addon-bind-ack" type="checkbox">
+          <span>我明确授权为所选虚拟机挂载只读 <code>agent-in</code>（虚拟机可读其中全部任务文件）与读写 <code>agent-out</code>（虚拟机可向其中写入返回结果）。</span>
+        </label>
+        <div class="addon-row-actions">
+          <button id="addon-bind-btn" class="button button-primary" type="button" disabled>一键初始化并挂载信箱目录</button>
+          <button id="addon-unbind-btn" class="button button-secondary" type="button">解除本机别名</button>
+        </div>
+        <div id="addon-conflict-box" class="addon-conflict-box" hidden>
+          <p id="addon-conflict-text"></p>
+          <div class="addon-conflict-actions">
+            <button id="addon-conflict-replace-btn" class="button button-primary" type="button">替换为新信箱目录</button>
+          </div>
+        </div>
+        <div id="addon-bind-result" class="addon-bind-result" hidden>
+          <p id="addon-bind-result-msg" class="form-note"></p>
+          <div class="addon-cmd-box">
+            <code id="addon-bind-cmd"></code>
+            <button id="addon-copy-bind-cmd" class="button button-secondary" type="button">复制</button>
+          </div>
+        </div>
+      </div>
+    </section>
+  </dialog>
   <dialog id="project-star-dialog" class="modal confirm-modal project-star-dialog" aria-labelledby="project-star-title" aria-describedby="project-star-description">
     <div class="modal-heading"><h2 id="project-star-title">用 Star 支持 Gold VM</h2><button id="project-star-close" class="icon-button" type="button" aria-label="关闭 Star 对话框">×</button></div>
     <p id="project-star-description" class="modal-description">在 GitHub 登录并授权后，App 会用你的账号为 <strong>wbw20000/gold-vm-manager</strong> 点 Star。成功后不再显示提醒。</p>

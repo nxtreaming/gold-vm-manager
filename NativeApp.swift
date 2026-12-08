@@ -4,6 +4,17 @@ import Foundation
 import Darwin
 import ApplicationServices
 import CoreGraphics
+import UniformTypeIdentifiers
+
+private final class LoopbackNoRedirectDelegate: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession,
+                    task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+}
 
 @MainActor
 final class Delegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKScriptMessageHandler, WKScriptMessageHandlerWithReply {
@@ -14,10 +25,23 @@ final class Delegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKS
     private var credentials: GuestInitializationDriver.Credentials?
     private var connecting = false
     private var sheetPresented = false
+    private var checkoutOpening = false
+    private var lastCheckoutOpenAt: Date = .distantPast
     private var cancellingInitialization = false
     private var teardownGeneration: UInt64 = 0
     private var teardownTask: Task<Void, Never>?
     private var powerActivity: NSObjectProtocol?
+    private var localToken: String?
+    private lazy var loopbackSession: URLSession = {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.connectionProxyDictionary = [:]
+        cfg.httpCookieStorage = nil
+        cfg.httpShouldSetCookies = false
+        cfg.urlCache = nil
+        cfg.timeoutIntervalForRequest = 5
+        cfg.timeoutIntervalForResource = 5
+        return URLSession(configuration: cfg, delegate: LoopbackNoRedirectDelegate(), delegateQueue: nil)
+    }()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let main = NSMenu(), item = NSMenuItem(), menu = NSMenu()
@@ -49,6 +73,8 @@ final class Delegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKS
         config.userContentController.add(self,name:"startGuestInitialization")
         config.userContentController.addScriptMessageHandler(self, contentWorld: .page, name: "openGitHubLogin")
         config.userContentController.addScriptMessageHandler(self, contentWorld: .page, name: "saveYamlTemplate")
+        config.userContentController.addScriptMessageHandler(self, contentWorld: .page, name: "openExternalCheckout")
+        config.userContentController.addScriptMessageHandler(self, contentWorld: .page, name: "pickLicenseFile")
         web = WKWebView(frame:window.contentView!.bounds,configuration:config)
         web.autoresizingMask = [.width,.height]; web.navigationDelegate = self
         window.contentView!.addSubview(web)
@@ -63,6 +89,7 @@ final class Delegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKS
 
     private func connect() {
         guard !connecting else { return }
+        localToken = nil
         connecting = true; placeholder.isHidden = false; placeholder.stringValue = "正在连接本机管理服务…"
         let script = Bundle.main.resourceURL!.appendingPathComponent("app/bootstrap.py")
         DispatchQueue.global(qos:.userInitiated).async { [weak self] in
@@ -103,7 +130,12 @@ final class Delegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKS
             stateLock.unlock()
             DispatchQueue.main.async {
                 guard let self = self else { return }; self.connecting = false
-                if let url = result { self.web.load(URLRequest(url:url)) }
+                if let url = result {
+                    if let frag = url.fragment, frag.hasPrefix("token=") {
+                        self.localToken = String(frag.dropFirst("token=".count))
+                    }
+                    self.web.load(URLRequest(url:url))
+                }
                 else if didTimeout { self.placeholder.stringValue = "连接本机服务超时（15 秒）。请按 ⌘R 重连；不会关闭网络防护。" }
                 else { self.placeholder.stringValue = "本机服务未就绪。请查看私有日志，或按 ⌘R 重连；不会关闭网络防护。" }
             }
@@ -138,6 +170,101 @@ final class Delegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKS
             // token, accept an arbitrary destination, or load GitHub in our WebView.
             let opened = NSWorkspace.shared.open(URL(string: "https://github.com/login/device")!)
             replyHandler(opened, nil)
+            return
+        }
+        if message.name == "openExternalCheckout" {
+            // Frontend passes ONLY flow_id; native layer fetches the server-validated URL
+            // from 127.0.0.1:18765 over a proxy-free, no-redirect ephemeral session and
+            // re-verifies strict host + path on the exact URL object before opening.
+            guard let body = message.body as? [String: Any],
+                  Set(body.keys) == Set(["flow_id"]),
+                  let flowId = body["flow_id"] as? String,
+                  flowId.range(of: "^[A-Za-z0-9_-]{16,128}$", options: .regularExpression) != nil,
+                  let token = self.localToken, !token.isEmpty else {
+                replyHandler(nil, "支付会话参数无效"); return
+            }
+            guard !checkoutOpening else {
+                replyHandler(nil, "正在打开收银台，请稍候"); return
+            }
+            if Date().timeIntervalSince(lastCheckoutOpenAt) < 1.0 {
+                replyHandler(nil, "操作过于频繁，请稍候再试"); return
+            }
+            checkoutOpening = true
+            var req = URLRequest(url: URL(string: "http://127.0.0.1:18765/api/addon/checkout-url")!)
+            req.httpMethod = "POST"
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+            req.setValue("http://127.0.0.1:18765", forHTTPHeaderField: "Origin")
+            req.httpBody = try? JSONSerialization.data(withJSONObject: ["flow_id": flowId])
+            let replyBox = replyHandler
+            loopbackSession.dataTask(with: req) { [weak self] data, resp, _ in
+                DispatchQueue.main.async {
+                    self?.checkoutOpening = false
+                    guard let http = resp as? HTTPURLResponse, http.statusCode == 200,
+                          let data = data, data.count <= 4096,
+                          let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                          let raw = obj["checkout_url"] as? String,
+                          let targetUrl = Self.validatedCheckoutURL(raw) else {
+                        replyBox(nil, "收银台地址未通过官方白名单校验")
+                        return
+                    }
+                    self?.lastCheckoutOpenAt = Date()
+                    let opened = NSWorkspace.shared.open(targetUrl)
+                    replyBox(opened, nil)
+                }
+            }.resume()
+            return
+        }
+        if message.name == "pickLicenseFile" {
+            guard let body = message.body as? [String: Any], body.isEmpty else {
+                replyHandler(nil, "请求参数无效"); return
+            }
+            guard let token = self.localToken, !token.isEmpty else {
+                replyHandler(nil, "本机服务尚未连接，请稍后重试"); return
+            }
+            guard !sheetPresented, window.attachedSheet == nil else {
+                replyHandler(nil, "已有对话框打开，请先完成或关闭当前对话框"); return
+            }
+            sheetPresented = true
+            let panel = NSOpenPanel()
+            panel.title = "选择离线许可证文件 (.gvmlic)"
+            panel.canChooseFiles = true
+            panel.canChooseDirectories = false
+            panel.allowsMultipleSelection = false
+            panel.treatsFilePackagesAsDirectories = false
+            if let licType = UTType(filenameExtension: "gvmlic") {
+                panel.allowedContentTypes = [licType]
+            }
+            let replyBox = replyHandler
+            panel.beginSheetModal(for: window) { [weak self] response in
+                self?.sheetPresented = false
+                guard let self = self, response == .OK, let url = panel.url else {
+                    replyBox(nil, nil); return
+                }
+                if url.pathExtension.lowercased() != "gvmlic" {
+                    replyBox(nil, "请选择以 .gvmlic 结尾的离线许可证文件"); return
+                }
+                // Register path directly with local backend and return ONLY an opaque one-time pick_id
+                var req = URLRequest(url: URL(string: "http://127.0.0.1:18765/api/addon/license-pick")!)
+                req.httpMethod = "POST"
+                req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+                req.setValue("http://127.0.0.1:18765", forHTTPHeaderField: "Origin")
+                req.httpBody = try? JSONSerialization.data(withJSONObject: ["path": url.path])
+                self.loopbackSession.dataTask(with: req) { data, resp, _ in
+                    DispatchQueue.main.async {
+                        guard let http = resp as? HTTPURLResponse, http.statusCode == 200,
+                              let data = data, data.count <= 4096,
+                              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                              let pickId = obj["pick_id"] as? String,
+                              !pickId.isEmpty else {
+                            replyBox(nil, "所选许可证文件未通过格式校验，请确认选择有效的 .gvmlic 文件")
+                            return
+                        }
+                        replyBox(pickId, nil)
+                    }
+                }.resume()
+            }
             return
         }
         if message.name == "saveYamlTemplate" {
@@ -175,6 +302,33 @@ final class Delegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKS
             return
         }
         replyHandler(nil, "未知桥接请求")
+    }
+
+    private static func validatedCheckoutURL(_ raw: String) -> URL? {
+        guard !raw.isEmpty, raw.count <= 512 else { return nil }
+        for scalar in raw.unicodeScalars {
+            if CharacterSet.whitespacesAndNewlines.contains(scalar)
+                || scalar == "\\" || scalar == "%" || scalar == ";" || scalar == "?" || scalar == "#"
+                || scalar.value < 0x20 || scalar.value == 0x7f {
+                return nil
+            }
+        }
+        guard let comps = URLComponents(string: raw),
+              comps.string == raw,
+              comps.scheme == "https",
+              let host = comps.percentEncodedHost?.lowercased(),
+              host == "www.creem.io",
+              comps.user == nil,
+              comps.password == nil,
+              comps.port == nil || comps.port == 443,
+              comps.query == nil,
+              comps.fragment == nil,
+              comps.percentEncodedPath.range(of: "^/checkout/[A-Za-z0-9_]+/[A-Za-z0-9_]+$", options: .regularExpression) != nil,
+              let url = comps.url,
+              url.absoluteString == raw else {
+            return nil
+        }
+        return url
     }
 
     private func ownedJSON(_ url: URL) throws -> [String:Any] {

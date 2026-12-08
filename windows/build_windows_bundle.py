@@ -56,6 +56,8 @@ STATIC_FILES = (
     'github-star.js',
     'debian.js',
     'debian.css',
+    'addon-bridge.js',
+    'addon-bridge.css',
 )
 
 EXAMPLE_FILES = (
@@ -65,6 +67,7 @@ EXAMPLE_FILES = (
 
 # Modules that are strictly macOS-only (guarded behind `if not pcompat.IS_WINDOWS:`).
 MACOS_ONLY_MODULES = frozenset({
+    'addon_bridge',
     'lifecycle',
     'vm_deletion',
     'vm_disk_growth',

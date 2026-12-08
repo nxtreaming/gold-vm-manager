@@ -133,7 +133,10 @@
           lastError = '访问被拒绝，请检查访问令牌，并从本机启动器重新打开页面。';
           renderConnection();
         }
-        throw new Error(typeof result.error === 'string' ? result.error : `操作未完成（HTTP ${response.status}）。`);
+        const apiErr = new Error(typeof result.error === 'string' ? result.error : `操作未完成（HTTP ${response.status}）。`);
+        if (result.code) apiErr.code = result.code;
+        if (result.details) apiErr.details = result.details;
+        throw apiErr;
       }
       return result;
     } catch (error) {
@@ -1197,6 +1200,7 @@
   $('confirm-dialog').addEventListener('close', () => { confirmContext = null; });
   document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
   projectStarUI = window.GoldProjectStar?.mount({ document, api, toast, autoOpen: true });
+  window.GoldAddonBridge?.mount({ document, api, toast, onBound: () => refresh() });
   render();
   refresh();
   setInterval(() => { if (!document.hidden) refresh(); }, 3000);

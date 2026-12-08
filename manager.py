@@ -35,18 +35,20 @@ import debian_artifacts as dart
 import debian_engine
 import debian_registry as dreg
 if not pcompat.IS_WINDOWS:
+    import addon_bridge
     import lifecycle
     import vm_deletion
     import vm_disk_growth
     import oneclick
 else:
+    addon_bridge = None
     lifecycle = None
     vm_deletion = None
     vm_disk_growth = None
     oneclick = None
 
 APP = 'gold-vm-manager'
-VERSION = '1.7.8'
+VERSION = '1.7.11'
 VPN_VALIDATE_PATH = '/api/preinstall/vpn/validate'
 # Cover JSON escaping for the 256 KiB input limit without raising other routes' caps.
 VPN_VALIDATE_MAX_WIRE = 6 * 256 * 1024 + 16384
@@ -88,10 +90,11 @@ ENV = {
 
 
 class AppError(Exception):
-    def __init__(self, message, code='invalid_request', status=400):
+    def __init__(self, message, code='invalid_request', status=400, details=None):
         super().__init__(message)
         self.code = code
         self.status = status
+        self.details = details
 
 
 def strict_pairs(items):
@@ -203,6 +206,13 @@ class Controller:
         self.github_star = github_star.StarService(
             lambda: private_json(STATE_DIR / "github-star.json", {}),
             lambda receipt: atomic_json(STATE_DIR / "github-star.json", receipt))
+        self.addon = (
+            None if pcompat.IS_WINDOWS else addon_bridge.AddonUpgradeService(
+                lambda name, default=None: private_json(STATE_DIR / name, default),
+                lambda name, value: atomic_json(STATE_DIR / name, value),
+                lambda name: (STATE_DIR / name).unlink() if (STATE_DIR / name).exists() and not (STATE_DIR / name).is_symlink() else None,
+            )
+        )
         self.debian = debian_engine.DebianController(
             STATE_DIR, Path(__file__).resolve().parent, event_cb=self.event)
         self._cache = None
@@ -233,6 +243,185 @@ class Controller:
             raise AppError(messages.get(str(error), '暂时无法连接 GitHub，请稍后重试。'),
                            'github_star_' + str(error), 503) from None
 
+    def _macos_vm_stable_id(self, vm_name):
+        vm_dir = self._vm(vm_name)
+        meta = self._environment(vm_name)
+        env_id = meta.get('environment_id')
+        if isinstance(env_id, str) and env_id.strip():
+            return env_id.strip()
+        try:
+            return '%s@%d' % (vm_name, vm_dir.stat().st_ino)
+        except OSError:
+            return vm_name
+
+    def _all_vm_shares_map(self):
+        """Collect ground-truth saved shares across ALL Debian and macOS VMs for cross-VM uniqueness."""
+        result = {}
+        try:
+            reg = dreg.load_debian_registry(STATE_DIR)
+        except dreg.DebianRegistryError as exc:
+            raise AppError(str(exc), exc.code, exc.status) from None
+        for dname, dentry in (reg.get('vms') or {}).items():
+            vid = dentry.get('vm_id')
+            if not vid:
+                continue
+            try:
+                result['debian:' + vid] = dreg.read_debian_shares_for_ui(STATE_DIR, vid)
+            except dreg.DebianRegistryError as exc:
+                raise AppError(str(exc), exc.code, exc.status) from None
+        for mname in self.bases():
+            if _is_isolated_vm(mname):
+                continue
+            try:
+                sid = self._macos_vm_stable_id(mname)
+                result['macos:' + sid] = self._configured(mname)
+            except AppError:
+                raise
+        return result
+
+    def addon_action(self, op, payload):
+        if type(payload) is not dict:
+            raise AppError('请求格式无效')
+        try:
+            if op == 'checkout':
+                if set(payload) - {'email'}:
+                    raise AppError('参数格式错误')
+                return self.addon.start_checkout(payload.get('email'))
+            if op == 'checkout-url':
+                if set(payload) != {'flow_id'}:
+                    raise AppError('缺少支付会话标识')
+                return self.addon.get_checkout_url(payload.get('flow_id'))
+            if op == 'license-pick':
+                if set(payload) != {'path'} or type(payload.get('path')) is not str:
+                    raise AppError('参数格式错误')
+                return self.addon.register_picked_license(payload['path'])
+            if op == 'cancel':
+                if set(payload) != {'flow_id'}:
+                    raise AppError('缺少支付会话标识')
+                return self.addon.cancel(payload.get('flow_id'))
+            if op == 'dismiss-pending':
+                if payload:
+                    raise AppError('参数格式错误')
+                return self.addon.dismiss_pending()
+            if op == 'visibility':
+                if set(payload) != {'hidden'} or type(payload.get('hidden')) is not bool:
+                    raise AppError('参数格式错误')
+                return self.addon.set_hidden(payload['hidden'])
+            if op == 'install-local':
+                if set(payload) - {'pick_id', 'order_id', 'email'}:
+                    raise AppError('参数格式错误')
+                return self.addon.start_local_install(
+                    pick_id=payload.get('pick_id'),
+                    order_id=payload.get('order_id'),
+                    email=payload.get('email'),
+                )
+            if op == 'integrate':
+                if set(payload) != {'hosts'}:
+                    raise AppError('参数格式错误')
+                return self.addon.configure_hosts(payload.get('hosts'))
+            if op == 'check-update':
+                if payload:
+                    raise AppError('参数格式错误')
+                return self.addon.check_update()
+            if op == 'apply-update':
+                if set(payload) != {'target_version'} or type(payload.get('target_version')) is not str:
+                    raise AppError('请先检查更新并确认目标版本')
+                return self.addon.apply_update(payload['target_version'])
+            if op == 'unbind-alias':
+                if set(payload) != {'vm_type', 'vm_name'}:
+                    raise AppError('参数格式错误')
+                vm_type = payload.get('vm_type')
+                vm_name = payload.get('vm_name')
+                if type(vm_name) is not str or not vm_name:
+                    raise AppError('请选择虚拟机')
+                if vm_type == 'debian':
+                    try:
+                        reg = dreg.load_debian_registry(STATE_DIR)
+                    except dreg.DebianRegistryError as exc:
+                        raise AppError(str(exc), exc.code, exc.status) from None
+                    entry = (reg.get('vms') or {}).get(vm_name)
+                    if not entry:
+                        raise AppError('未找到该 Debian 虚拟机', 'unknown_vm', 404)
+                    vm_id = entry['vm_id']
+                elif vm_type == 'macos':
+                    vm_id = self._macos_vm_stable_id(vm_name)
+                else:
+                    raise AppError('虚拟机类型必须是 debian 或 macos', 'invalid_vm_type', 400)
+                return self.addon.unbind_vm_alias(vm_type, vm_name, vm_id)
+            if op == 'bind-vm':
+                allowed_keys = {'vm_type', 'vm_name', 'acknowledge_write', 'resolution', 'conflict_token'}
+                if set(payload) - allowed_keys:
+                    raise AppError('绑定参数格式错误')
+                vm_type = payload.get('vm_type')
+                vm_name = payload.get('vm_name')
+                resolution = payload.get('resolution')
+                conflict_token = payload.get('conflict_token')
+                if type(vm_name) is not str or not vm_name:
+                    raise AppError('请选择要绑定的虚拟机')
+                if resolution is not None and type(resolution) is not str:
+                    raise AppError('冲突处理方式参数类型无效', 'invalid_resolution', 400)
+                if conflict_token is not None and type(conflict_token) is not str:
+                    raise AppError('冲突确认凭证类型无效', 'conflict_token_invalid', 400)
+
+                if vm_type == 'debian':
+                    try:
+                        reg = dreg.load_debian_registry(STATE_DIR)
+                    except dreg.DebianRegistryError as exc:
+                        raise AppError(str(exc), exc.code, exc.status) from None
+                    entry = (reg.get('vms') or {}).get(vm_name)
+                    if not entry:
+                        raise AppError('未找到该 Debian 虚拟机', 'unknown_vm', 404)
+                    vm_id = entry['vm_id']
+                    if vm_name in self.debian.operations:
+                        raise AppError('此 VM 正在执行操作，请稍后再绑定', 'busy', 409)
+                    deb_state = self.debian_state()
+                    deb_row = next((v for v in (deb_state.get('vms') or []) if v.get('name') == vm_name), {})
+                    vm_running = deb_row.get('state') not in ('stopped', None)
+                    try:
+                        existing_shares = dreg.read_debian_shares_for_ui(STATE_DIR, vm_id)
+                    except dreg.DebianRegistryError as exc:
+                        raise AppError(str(exc), exc.code, exc.status) from None
+                    def read_fresh_debian():
+                        try:
+                            return dreg.read_debian_shares_for_ui(STATE_DIR, vm_id)
+                        except dreg.DebianRegistryError as exc:
+                            raise AppError(str(exc), exc.code, exc.status) from None
+                    read_fresh_fn = read_fresh_debian
+                    save_fn = lambda sp: self.debian_shares(vm_name, sp)
+                elif vm_type == 'macos':
+                    self._vm(vm_name)
+                    if _is_isolated_vm(vm_name):
+                        raise AppError('Purge 测试虚拟机禁止共享宿主目录', 'shares_disabled', 403)
+                    if vm_name in self.operations or self.build_busy(vm_name):
+                        raise AppError('此 VM 正在执行操作，请稍后再绑定', 'busy', 409)
+                    existing_shares = self._configured(vm_name)
+                    vm_id = self._macos_vm_stable_id(vm_name)
+                    st = self.state()
+                    vm_row = next((v for v in (st.get('vms') or []) if v.get('name') == vm_name), {})
+                    vm_running = vm_row.get('state') in ('running', 'starting', 'suspended')
+                    read_fresh_fn = lambda: self._configured(vm_name)
+                    save_fn = lambda sp: self.save_shares(vm_name, sp)
+                else:
+                    raise AppError('虚拟机类型必须是 debian 或 macos', 'invalid_vm_type', 400)
+
+                other_shares = self._all_vm_shares_map()
+                return self.addon.bind_vm(
+                    vm_type=vm_type,
+                    vm_name=vm_name,
+                    vm_id=vm_id,
+                    vm_running=vm_running,
+                    existing_shares=existing_shares,
+                    save_shares_fn=save_fn,
+                    acknowledge_write=payload.get('acknowledge_write') is True,
+                    resolution=resolution,
+                    conflict_token=conflict_token,
+                    other_vms_shares=other_shares,
+                    read_current_shares_fn=read_fresh_fn,
+                )
+            raise AppError('未知扩展操作', 'not_found', 404)
+        except addon_bridge.AddonError as err:
+            raise AppError(str(err), err.code, err.status, details=err.details or None) from None
+
     def bases(self):
         try:
             return managed_registry.registered_bases(VM_BASES, state_dir=STATE_DIR)
@@ -255,13 +444,17 @@ class Controller:
         self._vm(vm)
         if type(payload) is not dict or set(payload) != {'confirm_name', 'acknowledge_erase'}:
             raise AppError('删除请求格式错误')
+        stable_id = self._macos_vm_stable_id(vm)
         with self.lock:
             if self.operations or self.build_busy(vm):
                 raise AppError('请先等待当前操作完成', 'busy', 409)
             try:
-                return vm_deletion.start(vm, payload['confirm_name'], payload['acknowledge_erase'], set(self.bases()))
+                res = vm_deletion.start(vm, payload['confirm_name'], payload['acknowledge_erase'], set(self.bases()))
             except (ValueError, OSError) as error:
                 raise AppError(str(error) if isinstance(error, ValueError) else '删除前置检查失败，未删除 VM', 'delete_rejected', 409) from None
+        if self.addon is not None:
+            self.addon.remove_vm_alias('macos:' + stable_id)
+        return res
 
     def create_build(self, payload):
         with self.lock:
@@ -941,7 +1134,18 @@ class Controller:
         return self._debian_call(self.debian.bind_vpn, vm, payload)
 
     def debian_delete(self, vm, payload):
-        return self._debian_call(self.debian.delete_vm, vm, payload)
+        vm_id = None
+        try:
+            reg = dreg.load_debian_registry(STATE_DIR)
+            entry = (reg.get('vms') or {}).get(vm)
+            if entry:
+                vm_id = entry.get('vm_id')
+        except Exception:
+            vm_id = None
+        res = self._debian_call(self.debian.delete_vm, vm, payload)
+        if vm_id and self.addon is not None:
+            self.addon.remove_vm_alias('debian:' + vm_id)
+        return res
 
     def save_shares(self, vm, payload):
         self._vm(vm)
@@ -1369,6 +1573,11 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(200, self.server.controller.state())
             elif path == '/api/project-star':
                 self._json(200, self.server.controller.github_star.status())
+            elif path == '/api/addon/status':
+                if pcompat.IS_WINDOWS:
+                    self._json(200, {'ok': True, 'supported': False, 'installed': False, 'hidden': True})
+                else:
+                    self._json(200, self.server.controller.addon.status())
             elif path == '/api/preinstall/capabilities':
                 if pcompat.IS_WINDOWS:
                     raise AppError('Windows 不支持 macOS Tart 预装流程', 'unsupported_platform', 501)
@@ -1379,7 +1588,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(200, self.server.controller.preinstall_examples())
             elif path == '/api/debian/state':
                 self._json(200, self.server.controller.debian_state())
-            elif path in ('/', '/index.html', '/app.js', '/style.css', '/preinstall.js', '/preinstall.css', '/github-star.js', '/debian.js', '/debian.css'):
+            elif path in ('/', '/index.html', '/app.js', '/style.css', '/preinstall.js', '/preinstall.css', '/github-star.js', '/debian.js', '/debian.css', '/addon-bridge.js', '/addon-bridge.css'):
                 name = 'index.html' if path in ('/', '/index.html') else path[1:]
                 asset = STATIC / name
                 if asset.is_symlink() or asset.resolve() != STATIC.resolve() / name:
@@ -1430,6 +1639,11 @@ class Handler(BaseHTTPRequestHandler):
                 value = self.server.controller.validate_vpn(payload)
             elif path in ('/api/project-star/start', '/api/project-star/poll', '/api/project-star/cancel'):
                 value = self.server.controller.project_star(path.rsplit('/', 1)[1], payload)
+            elif path.startswith('/api/addon/'):
+                if pcompat.IS_WINDOWS:
+                    raise AppError('Windows 暂不支持此扩展组件', 'unsupported_platform', 501)
+                op = path[len('/api/addon/'):]
+                value = self.server.controller.addon_action(op, payload)
             elif path in ('/api/preinstall/create', '/api/preinstall/resume', '/api/preinstall/archive',
                           '/api/build', '/api/pick-ipsw', '/api/pick-directory', '/api/reveal-directory'):
                 if pcompat.IS_WINDOWS:
@@ -1495,7 +1709,10 @@ class Handler(BaseHTTPRequestHandler):
             self._json(202 if path.endswith(('/action','/delete')) or path in ('/api/build', '/api/preinstall/create', '/api/preinstall/resume', '/api/debian/golden/build') else 200, value)
         except AppError as e:
             self.close_connection = True
-            self._json(e.status, {'ok': False, 'error': str(e), 'code': e.code})
+            err_body = {'ok': False, 'error': str(e), 'code': e.code}
+            if e.details:
+                err_body['details'] = e.details
+            self._json(e.status, err_body)
         except (BrokenPipeError, ConnectionResetError):
             pass
         except Exception:

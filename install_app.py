@@ -13,7 +13,7 @@ import host_tools
 
 ROOT=Path(__file__).resolve().parent
 APP=Path('/Applications/Gold VM 管理器.app')
-FILES=('manager.py','github_star.py','bootstrap.py','runtime_shares.py','discard_state.py',
+FILES=('manager.py','github_star.py','addon_bridge.py','bootstrap.py','runtime_shares.py','discard_state.py',
        'managed_registry.py','lifecycle.py','process_identity.py','provisioning.py','protected_launcher.py','packet_policy.py',
        'setup_profile.py','vm_deletion.py','vm_disk_growth.py','vpn_config.py','vpn_store.py',
        'preinstall_materials.py','host_artifacts.py','host_tools.py','preinstall_runtime.py',
@@ -21,7 +21,7 @@ FILES=('manager.py','github_star.py','bootstrap.py','runtime_shares.py','discard
        'guest_app_artifacts.py','guest_app_pins.py','quarantine_policy.py','error_codes.py',
        'platform_compat.py','iso9660_builder.py','vnc_auth.py','qemu_net_relay.py','win_share_server.py','safe_yaml.py',
        'debian_artifacts.py','debian_policy.py','debian_registry.py','debian_launcher.py','debian_engine.py','debian_builder.py')
-STATIC_FILES=('index.html','style.css','app.js','preinstall.js','preinstall.css','github-star.js','debian.js','debian.css')
+STATIC_FILES=('index.html','style.css','app.js','preinstall.js','preinstall.css','github-star.js','addon-bridge.js','addon-bridge.css','debian.js','debian.css')
 SOURCE_FILES=('CleanVMInstaller.swift','CleanVMInstaller.entitlements.plist',
               'GoldDebianVM.swift','NativeApp.swift','GuestInitialization.swift')
 GUEST_SETUP_FILES=('Install.command','install_guest.rb','README.txt')
@@ -93,10 +93,10 @@ def package_app(output, private_build_root):
     portable_receipts={host_tools.HELPERS_PORTABLE_RECEIPT:hashlib.sha256(raw).hexdigest()}
     info={
         'CFBundleName':'Gold VM Manager','CFBundleDisplayName':'Gold VM 管理器',
-        'CFBundleIdentifier':'local.gold.vm-manager','CFBundleVersion':'23',
+        'CFBundleIdentifier':'local.gold.vm-manager','CFBundleVersion':'26',
         'CFBundleIconFile':'AppIcon',
         'LSApplicationCategoryType':'public.app-category.developer-tools',
-        'CFBundleShortVersionString':'1.7.8','CFBundleExecutable':'GoldVMManager',
+        'CFBundleShortVersionString':'1.7.11','CFBundleExecutable':'GoldVMManager',
         'CFBundlePackageType':'APPL','LSMinimumSystemVersion':'14.0',
         'NSHighResolutionCapable':True,
         'NSAppTransportSecurity':{'NSAllowsLocalNetworking':True},

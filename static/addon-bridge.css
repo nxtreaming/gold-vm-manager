@@ -1,0 +1,169 @@
+/* Optional Mailbox Add-on Upgrade & VM Binding UI */
+.addon-sidebar-wrap {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 8px;
+}
+.addon-sidebar-btn {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid rgba(180, 128, 24, 0.35);
+  background: linear-gradient(135deg, rgba(227, 180, 72, 0.16), rgba(138, 97, 16, 0.1));
+  color: #5c3d06;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+.addon-sidebar-btn:hover {
+  background: linear-gradient(135deg, rgba(227, 180, 72, 0.28), rgba(138, 97, 16, 0.16));
+  border-color: rgba(180, 128, 24, 0.6);
+}
+.addon-sidebar-btn[data-installed="true"] {
+  border-color: rgba(22, 163, 74, 0.35);
+  background: rgba(22, 163, 74, 0.1);
+  color: #14532d;
+}
+.addon-hide-btn {
+  width: 26px;
+  height: 26px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: #6b7280;
+  cursor: pointer;
+  font-size: 13px;
+}
+.addon-hide-btn:hover {
+  background: rgba(0, 0, 0, 0.06);
+  color: #111827;
+}
+.addon-restore-link {
+  background: none;
+  border: none;
+  color: #6b7280;
+  font-size: 11px;
+  cursor: pointer;
+  padding: 2px 4px;
+  text-decoration: underline;
+  margin-top: 4px;
+}
+.addon-dialog {
+  max-width: 580px;
+  width: calc(100vw - 32px);
+}
+.addon-tabs {
+  display: flex;
+  gap: 8px;
+  margin: 10px 0 14px;
+  border-bottom: 1px solid #e5e7eb;
+  padding-bottom: 8px;
+}
+.addon-tab {
+  padding: 6px 12px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background: transparent;
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  color: #4b5563;
+}
+.addon-tab[aria-selected="true"] {
+  background: #f3f4f6;
+  border-color: #d1d5db;
+  color: #111827;
+  font-weight: 600;
+}
+.addon-card {
+  background: #f9fafb;
+  border: 1px solid #e5e7eb;
+  border-radius: 10px;
+  padding: 12px 14px;
+  margin-bottom: 12px;
+}
+.addon-pending-banner {
+  background: #fffbeb;
+  border: 1px solid #fde68a;
+  border-radius: 10px;
+  padding: 10px 12px;
+  margin-bottom: 12px;
+  font-size: 12.5px;
+  color: #78350f;
+}
+.addon-cmd-box {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  background: #111827;
+  color: #f9fafb;
+  border-radius: 8px;
+  padding: 8px 10px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11.5px;
+  overflow-x: auto;
+}
+.addon-cmd-box code {
+  flex: 1;
+  white-space: nowrap;
+}
+.addon-skill-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 8px 0 10px;
+}
+.addon-checklist {
+  list-style: none;
+  padding: 0;
+  margin: 6px 0 0;
+  font-size: 12.5px;
+}
+.addon-checklist li {
+  padding: 2px 0;
+}
+.addon-conflict-box {
+  background: #fef2f2;
+  border: 1px solid #fecaca;
+  border-radius: 10px;
+  padding: 10px 12px;
+  margin-top: 10px;
+  font-size: 12.5px;
+  color: #991b1b;
+}
+.addon-conflict-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 8px;
+  flex-wrap: wrap;
+}
+.addon-row-actions {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+  margin-top: 8px;
+}
+.addon-privacy-note {
+  font-size: 11.5px;
+  color: #6b7280;
+  margin: 6px 0 0;
+}
+.addon-bind-result {
+  margin-top: 10px;
+}
+.addon-update-confirm {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid #bfdbfe;
+  background: #eff6ff;
+  font-size: 12.5px;
+  color: #1e3a8a;
+}
