@@ -817,7 +817,7 @@ class Controller:
         finally:
             with self.lock:
                 self.operations.pop(vm, None)
-        msg = '已开启双向剪贴板通道，下次正常启动后自动生效' if enabled else '已关闭剪贴板共享，下次启动将传入 --no-clipboard'
+        msg = '已开启宿主机剪贴板通道；客机内需已安装剪贴板组件，下次正常启动后生效' if enabled else '已关闭剪贴板共享，下次启动将传入 --no-clipboard'
         self.event(vm, 'clipboard', msg)
         return {
             'ok': True,
@@ -980,7 +980,7 @@ class Controller:
                     try:
                         preinstall_runtime.mark_isolated(self.bases()[vm])
                     except preinstall_runtime.RuntimePreparationError as exc:
-                        raise AppError('写入隔离标记失败（' + exc.code + '）', exc.code, 409) from None
+                        raise AppError('写入隔离标记失败（' + exc.code + '）', exc.code, 500) from None
                 code = (self.bases()[vm] / 'launcher.py').read_text()
                 if '# GOLD_VM_MANAGER_ISOLATED_V1' not in code or self._configured(vm):
                     raise AppError('专用隔离启动器或禁止共享配置未通过核对', 'integration_missing', 409)

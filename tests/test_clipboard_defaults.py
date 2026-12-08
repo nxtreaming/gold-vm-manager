@@ -208,7 +208,8 @@ class TestDebianClipboardDefaults(unittest.TestCase):
         self.assertIn('-SendCutText=0', out['xvnc_calls'][0])
         self.assertIn('-AllowOverride=desktop', out['xvnc_calls'][0])
         self.assertEqual(out['vncconfig_calls'], [])
-        self.assertEqual(out['hvc0'], '')
+        self.assertIn('GOLD_CLIPBOARD_ENFORCED', out['hvc0'])
+        self.assertNotIn('GOLD_CLIPBOARD_UNENFORCED', out['hvc0'])
 
     def test_stub_exec_disabled_fallback_keeps_gui_alive_and_reports_unenforced_over_serial(self):
         modern_help = '  AcceptCutText  - Accept\n  SendCutText    - Send\n  AllowOverride  - Lock\n'
@@ -477,13 +478,13 @@ class TestReleaseVersionConsistency(unittest.TestCase):
         m_build = re.search(r"'CFBundleVersion'\s*:\s*'(\d+)'", src)
         self.assertIsNotNone(m_build)
         self.assertEqual(int(m_build.group(1)), 23)
-        # Scan public docs download URLs to ensure zero stale version links (L-5).
-        for doc in ('README.md', 'README.en.md'):
-            text = (ROOT / doc).read_text(encoding='utf-8')
-            for ver in re.findall(r'releases/download/v(\d+\.\d+\.\d+)', text):
-                self.assertEqual(ver, manager.VERSION, f'Stale release link v{ver} in {doc}')
+        # Scan all root markdown docs for gold-vm-manager release URLs to ensure zero stale links (N-6).
+        for doc_path in sorted(ROOT.glob('*.md')):
+            text = doc_path.read_text(encoding='utf-8')
+            for ver in re.findall(r'gold-vm-manager/releases/download/v(\d+\.\d+\.\d+)', text):
+                self.assertEqual(ver, manager.VERSION, f'Stale release link v{ver} in {doc_path.name}')
             for ver in re.findall(r'Gold-VM-Manager-(\d+\.\d+\.\d+)-arm64\.dmg', text):
-                self.assertEqual(ver, manager.VERSION, f'Stale DMG version {ver} in {doc}')
+                self.assertEqual(ver, manager.VERSION, f'Stale DMG version {ver} in {doc_path.name}')
         # Ensure source_snapshot Python import closure still passes cleanly.
         snap = install_app.source_snapshot()
         self.assertIn('manager.py', snap)

@@ -383,9 +383,9 @@ class DebianController:
 
                 clip_cfg = entry.get('clipboard_enabled', True) is not False
                 clip_eff = _effective_clipboard(status, is_active)
+                raw_enforced = status.get('clipboard_guest_enforced')
                 clip_guest_enforced = (
-                    status.get('clipboard_guest_enforced', True) is not False
-                    if is_active else None
+                    raw_enforced if (is_active and type(raw_enforced) is bool) else None
                 )
                 vms.append({
                     'id': name,

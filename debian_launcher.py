@@ -255,7 +255,7 @@ def _scan_serial_for_mihomo_failure(serial_log: Path, offset: int) -> tuple[int,
 
 
 def _scan_serial_for_clipboard_unenforced(serial_log: Path, offset: int) -> tuple[int, bool]:
-    """Incrementally scan serial.log for GOLD_CLIPBOARD_UNENFORCED markers."""
+    """Incrementally scan serial.log for GOLD_CLIPBOARD_UNENFORCED markers (with 32-byte overlap)."""
     try:
         fd = os.open(str(serial_log), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError:
@@ -264,13 +264,34 @@ def _scan_serial_for_clipboard_unenforced(serial_log: Path, offset: int) -> tupl
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_size <= offset:
             return offset, False
-        os.lseek(fd, offset, os.SEEK_SET)
-        chunk = os.read(fd, 65536)
-        new_offset = offset + len(chunk)
+        read_start = max(0, offset - 32)
+        os.lseek(fd, read_start, os.SEEK_SET)
+        chunk = os.read(fd, 65536 + (offset - read_start))
+        new_offset = read_start + len(chunk)
     finally:
         os.close(fd)
     text = chunk.decode('utf-8', errors='replace')
     return new_offset, ('GOLD_CLIPBOARD_UNENFORCED' in text)
+
+
+def _scan_serial_for_clipboard_enforced(serial_log: Path, offset: int) -> tuple[int, bool]:
+    """Incrementally scan serial.log for positive GOLD_CLIPBOARD_ENFORCED markers (with 32-byte overlap)."""
+    try:
+        fd = os.open(str(serial_log), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return offset, False
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size <= offset:
+            return offset, False
+        read_start = max(0, offset - 32)
+        os.lseek(fd, read_start, os.SEEK_SET)
+        chunk = os.read(fd, 65536 + (offset - read_start))
+        new_offset = read_start + len(chunk)
+    finally:
+        os.close(fd)
+    text = chunk.decode('utf-8', errors='replace')
+    return new_offset, ('GOLD_CLIPBOARD_ENFORCED' in text)
 
 
 def _probe_rfb(port: int, timeout: float = 0.8) -> str | None:
@@ -597,6 +618,7 @@ CONFIG
       echo "GOLD_CLIPBOARD_UNENFORCED" > /dev/hvc0 2>/dev/null || true
     else
       clip_state disabled "" none
+      echo "GOLD_CLIPBOARD_ENFORCED" > /dev/hvc0 2>/dev/null || true
     fi
   fi
   tint2 >/tmp/tint2.log 2>&1 &
@@ -791,6 +813,7 @@ def run_vm(
             cfg_clip = True
         eff_clip = cfg_clip if clipboard_enabled is None else bool(clipboard_enabled)
         status['clipboard_enabled'] = eff_clip
+        status['clipboard_guest_enforced'] = None if not eff_clip else True
         _write_status(vdir, status)
 
         mac = str(config['mac'])
@@ -1099,13 +1122,20 @@ def run_vm(
 
             if (
                 not eff_clip
-                and status.get('clipboard_guest_enforced', True)
+                and status.get('clipboard_guest_enforced') is not False
                 and (now - last_clip_serial_check >= 2.0)
             ):
                 last_clip_serial_check = now
-                clip_serial_offset, clip_unenforced = _scan_serial_for_clipboard_unenforced(serial_log, clip_serial_offset)
+                next_off, clip_unenforced = _scan_serial_for_clipboard_unenforced(serial_log, clip_serial_offset)
+                _, clip_enforced = _scan_serial_for_clipboard_enforced(serial_log, clip_serial_offset)
+                clip_serial_offset = next_off
                 if clip_unenforced:
                     status['clipboard_guest_enforced'] = False
+                    status['packet_stats'] = policy.snapshot()
+                    _write_status(vdir, status)
+                    last_status_flush = now
+                elif clip_enforced and status.get('clipboard_guest_enforced') is None:
+                    status['clipboard_guest_enforced'] = True
                     status['packet_stats'] = policy.snapshot()
                     _write_status(vdir, status)
                     last_status_flush = now

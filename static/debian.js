@@ -1305,7 +1305,9 @@
         ? `剪贴板：${clipOn ? '已设为开启' : '已设为关闭'}（重启后生效）`
         : running && !clipOn && vm.clipboard_guest_enforced === false
           ? '剪贴板：已关闭（客机侧未能强制，仅宿主机查看器拦截）'
-          : (clipOn ? '剪贴板：已开启（客机可读写宿主机剪贴板）' : '剪贴板：已关闭');
+          : running && !clipOn && vm.clipboard_guest_enforced === null
+            ? '剪贴板：已关闭（客机侧强制状态未知，由宿主机查看器拦截）'
+            : (clipOn ? '剪贴板：已开启（客机可读写宿主机剪贴板）' : '剪贴板：已关闭');
     card.append(el('p', 'debian-card-facts', `${vm.cpu} 核 · ${vm.memory_gib} GiB 内存 · 已用 ${gib(vm.allocated_mib)} · ${clipText}`));
     card.append(networkLine(vm));
     const pl = passwordLine(vm);
