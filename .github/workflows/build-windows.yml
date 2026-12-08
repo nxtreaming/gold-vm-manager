@@ -70,6 +70,7 @@ jobs:
           }
           if (-not $iscc) { throw "Inno Setup 6 (iscc.exe) not found on windows-2022 runner" }
           & $iscc.Source "/DMyAppVersion=$ver" "/Odist\release" windows/installer.iss
+          if ($LASTEXITCODE -ne 0) { throw "iscc.exe failed with exit code $LASTEXITCODE" }
           $exePath = "dist/release/Gold-VM-Manager-$ver-win64-setup.exe"
           if (-not (Test-Path $exePath)) { throw "Expected installer not produced: $exePath" }
           $sums = @()

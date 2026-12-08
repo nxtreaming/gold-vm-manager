@@ -6,6 +6,9 @@
 #ifndef MyAppVersion
 #define MyAppVersion "1.7.8"
 #endif
+#ifndef MyAppSourceDir
+#define MyAppSourceDir "..\dist\GoldVMManager"
+#endif
 #define MyAppPublisher "Gold VM Manager"
 #define MyAppExeName "GoldVMManager.exe"
 
@@ -32,7 +35,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "desktopicon"; Description: "Create a &desktop shortcut"; GroupDescription: "Additional icons:"
 
 [Files]
-Source: "dist\GoldVMManager\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#MyAppSourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
