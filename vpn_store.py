@@ -395,11 +395,12 @@ def _read_record(fd, name):
         rfd = pcompat.open_nofollow(target, os.O_RDONLY)
         try:
             initial = os.fstat(rfd)
-            _need(stat.S_ISREG(initial.st_mode) and initial.st_nlink == 1
+            win_id = pcompat.windows_file_identity(rfd)
+            _need(win_id is not None and stat.S_ISREG(initial.st_mode) and initial.st_nlink == 1
                   and 0 <= initial.st_size <= _MAX_RECORD_BYTES, _UNSAFE_FILE)
             with os.fdopen(rfd, 'rb', closefd=False) as stream:
                 raw = stream.read(_MAX_RECORD_BYTES + 1)
-            _need(len(raw) == initial.st_size, _UNSAFE_FILE)
+            _need(len(raw) == initial.st_size and pcompat.windows_file_identity(rfd) == win_id, _UNSAFE_FILE)
         finally:
             os.close(rfd)
         try:
@@ -407,7 +408,7 @@ def _read_record(fd, name):
                                 parse_int=_parse_int, parse_float=_parse_float, parse_constant=_invalid_constant)
         except (ValueError, RecursionError):
             raise VPNStoreError(_INVALID_RECORD) from None
-        return record, initial
+        return record, (initial, win_id)
     initial = _entry(fd, name)
     _private_file(initial)
     current = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
@@ -599,9 +600,17 @@ def _unlink_verified(state, fd, name, expected_info):
         target = Path(fd) / name
         _need(not pcompat.is_reparse_or_symlink(target), _UNSAFE_FILE)
         _need(pcompat.verify_windows_owner(target, is_dir=False), _UNSAFE_FILE)
-        entry = target.lstat()
-        _need(stat.S_ISREG(entry.st_mode) and entry.st_nlink == 1 and 0 <= entry.st_size <= _MAX_RECORD_BYTES, _UNSAFE_FILE)
-        _need(_snapshot(entry) == _snapshot(expected_info), _UNSAFE_FILE)
+        exp_stat, exp_win_id = expected_info
+        cfd = pcompat.open_nofollow(target, os.O_RDONLY)
+        try:
+            cur_stat = os.fstat(cfd)
+            cur_win_id = pcompat.windows_file_identity(cfd)
+            _need(cur_win_id is not None and cur_win_id == exp_win_id, _UNSAFE_FILE)
+            _need(stat.S_ISREG(cur_stat.st_mode) and cur_stat.st_nlink == 1
+                  and 0 <= cur_stat.st_size <= _MAX_RECORD_BYTES, _UNSAFE_FILE)
+            _need(cur_stat.st_size == exp_stat.st_size and cur_stat.st_mtime_ns == exp_stat.st_mtime_ns, _UNSAFE_FILE)
+        finally:
+            os.close(cfd)
         target.unlink()
         return
     entry = _entry(fd, name)
