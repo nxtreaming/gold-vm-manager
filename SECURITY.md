@@ -30,3 +30,11 @@
 当前公开的是源码原型，不是经过 Developer ID 公证的通用安装包。不要关闭 Gatekeeper、降低宿主安全设置或使用未经审核的第三方材料。
 
 第三方组件遵守各自许可和条款，本仓库不打包其二进制、账号或节点。仓库公开可见不自动授予开源许可证；在项目明确提供许可证之前，不应假定存在 MIT、Apache 或其他再分发授权。
+
+
+## Optional Add-on Bridge Network & Verification Boundaries
+
+- The core open-source VM manager operates strictly locally without outbound telemetry.
+- Only when the user explicitly initiates an optional add-on upgrade, recovery, or update check does `addon_bridge.py` send HTTPS requests to `https://goldvmmanager.com` (including the user-provided email for checkout/recovery) and open allowlisted `https://www.creem.io/checkout/...` URLs in the system browser via `NSWorkspace`.
+- All downloaded add-on tarballs are verified offline against pinned dual Ed25519 release public keys (`ssh-keygen -Y verify`, supporting optional revocation lists and key rotation by shipping updated public keys) before streaming safe extraction and anti-rollback enforcement.
+- No remote shell scripts are downloaded or executed, and `access_token` values are never persisted to disk, logged, or exposed to WebView JavaScript.

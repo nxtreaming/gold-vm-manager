@@ -27,7 +27,7 @@
       <nav id="debian-navigation" class="vm-navigation debian-navigation" aria-label="选择电脑"></nav>
       <div class="nav-label nav-label-secondary">macOS 虚拟机（兼容） <span id="vm-total">—</span></div>
       <nav id="vm-navigation" class="vm-navigation" aria-label="选择 macOS 虚拟机"></nav>
-      <div class="sidebar-note"><span class="local-icon" aria-hidden="true">⌘</span><strong>你的 Mac，你的边界。</strong><p>所有操作仅在本机执行。<br>目录共享由你明确授权。</p></div>
+      <div class="sidebar-note"><span class="local-icon" aria-hidden="true">⌘</span><strong>你的 Mac，你的边界。</strong><p>核心虚拟机与共享均在本机执行。<br>仅在你主动升级可选扩展或点 Star 时联网。</p></div>
       <div id="addon-sidebar-wrap" class="addon-sidebar-wrap">
         <button id="addon-upgrade-btn" class="addon-sidebar-btn" type="button" aria-haspopup="dialog" aria-controls="addon-upgrade-dialog">✨ 升级信箱版</button>
         <button id="addon-hide-btn" class="addon-hide-btn" type="button" title="隐藏升级入口" aria-label="隐藏升级入口">×</button>
@@ -141,6 +141,13 @@
         <div class="addon-row-actions">
           <button id="addon-check-update-btn" class="button button-secondary" type="button">检查更新</button>
         </div>
+        <div id="addon-update-confirm-box" class="addon-update-confirm" hidden>
+          <p id="addon-update-confirm-text"></p>
+          <div class="addon-row-actions">
+            <button id="addon-apply-update-btn" class="button button-primary" type="button">确认升级</button>
+            <button id="addon-dismiss-update-btn" class="button button-secondary" type="button">暂不升级</button>
+          </div>
+        </div>
         <ul id="addon-checklist" class="addon-checklist"></ul>
       </div>
 
@@ -162,15 +169,15 @@
         </label>
         <div class="addon-row-actions">
           <button id="addon-bind-btn" class="button button-primary" type="button" disabled>一键初始化并挂载信箱目录</button>
+          <button id="addon-unbind-btn" class="button button-secondary" type="button">解除本机别名</button>
         </div>
         <div id="addon-conflict-box" class="addon-conflict-box" hidden>
           <p id="addon-conflict-text"></p>
           <div class="addon-conflict-actions">
-            <button id="addon-conflict-reuse-btn" class="button button-secondary" type="button">沿用现有信箱目录</button>
             <button id="addon-conflict-replace-btn" class="button button-primary" type="button">替换为新信箱目录</button>
           </div>
         </div>
-        <div id="addon-bind-result" style="margin-top:10px;" hidden>
+        <div id="addon-bind-result" class="addon-bind-result" hidden>
           <p id="addon-bind-result-msg" class="form-note"></p>
           <div class="addon-cmd-box">
             <code id="addon-bind-cmd"></code>

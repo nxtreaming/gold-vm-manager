@@ -215,6 +215,42 @@ class Controller:
             raise AppError(messages.get(str(error), '暂时无法连接 GitHub，请稍后重试。'),
                            'github_star_' + str(error), 503) from None
 
+    def _macos_vm_stable_id(self, vm_name):
+        vm_dir = self._vm(vm_name)
+        meta = self._environment(vm_name)
+        env_id = meta.get('environment_id')
+        if isinstance(env_id, str) and env_id.strip():
+            return env_id.strip()
+        try:
+            return '%s@%d' % (vm_name, vm_dir.stat().st_ino)
+        except OSError:
+            return vm_name
+
+    def _all_vm_shares_map(self):
+        """Collect ground-truth saved shares across ALL Debian and macOS VMs for cross-VM uniqueness."""
+        result = {}
+        try:
+            reg = dreg.load_debian_registry(STATE_DIR)
+        except dreg.DebianRegistryError as exc:
+            raise AppError(str(exc), exc.code, exc.status) from None
+        for dname, dentry in (reg.get('vms') or {}).items():
+            vid = dentry.get('vm_id')
+            if not vid:
+                continue
+            try:
+                result['debian:' + vid] = dreg.read_debian_shares_for_ui(STATE_DIR, vid)
+            except dreg.DebianRegistryError as exc:
+                raise AppError(str(exc), exc.code, exc.status) from None
+        for mname in self.bases():
+            if mname in ISOLATED_VMS:
+                continue
+            try:
+                sid = self._macos_vm_stable_id(mname)
+                result['macos:' + sid] = self._configured(mname)
+            except AppError:
+                raise
+        return result
+
     def addon_action(self, op, payload):
         if type(payload) is not dict:
             raise AppError('请求格式无效')
@@ -227,6 +263,10 @@ class Controller:
                 if set(payload) != {'flow_id'}:
                     raise AppError('缺少支付会话标识')
                 return self.addon.get_checkout_url(payload.get('flow_id'))
+            if op == 'license-pick':
+                if set(payload) != {'path'} or type(payload.get('path')) is not str:
+                    raise AppError('参数格式错误')
+                return self.addon.register_picked_license(payload['path'])
             if op == 'cancel':
                 if set(payload) != {'flow_id'}:
                     raise AppError('缺少支付会话标识')
@@ -240,10 +280,10 @@ class Controller:
                     raise AppError('参数格式错误')
                 return self.addon.set_hidden(payload['hidden'])
             if op == 'install-local':
-                if set(payload) - {'license_path', 'order_id', 'email'}:
+                if set(payload) - {'pick_id', 'order_id', 'email'}:
                     raise AppError('参数格式错误')
                 return self.addon.start_local_install(
-                    license_path=payload.get('license_path'),
+                    pick_id=payload.get('pick_id'),
                     order_id=payload.get('order_id'),
                     email=payload.get('email'),
                 )
@@ -256,39 +296,87 @@ class Controller:
                     raise AppError('参数格式错误')
                 return self.addon.check_update()
             if op == 'apply-update':
-                if payload:
+                if set(payload) != {'target_version'} or type(payload.get('target_version')) is not str:
+                    raise AppError('请先检查更新并确认目标版本')
+                return self.addon.apply_update(payload['target_version'])
+            if op == 'unbind-alias':
+                if set(payload) != {'vm_type', 'vm_name'}:
                     raise AppError('参数格式错误')
-                return self.addon.apply_update()
-            if op == 'bind-vm':
-                allowed_keys = {'vm_type', 'vm_name', 'acknowledge_write', 'resolution', 'existing_alias'}
-                if set(payload) - allowed_keys:
-                    raise AppError('绑定参数格式错误')
                 vm_type = payload.get('vm_type')
                 vm_name = payload.get('vm_name')
-                if not isinstance(vm_name, str) or not vm_name:
-                    raise AppError('请选择要绑定的虚拟机')
+                if type(vm_name) is not str or not vm_name:
+                    raise AppError('请选择虚拟机')
                 if vm_type == 'debian':
-                    reg = dreg.load_debian_registry(STATE_DIR)
+                    try:
+                        reg = dreg.load_debian_registry(STATE_DIR)
+                    except dreg.DebianRegistryError as exc:
+                        raise AppError(str(exc), exc.code, exc.status) from None
                     entry = (reg.get('vms') or {}).get(vm_name)
                     if not entry:
                         raise AppError('未找到该 Debian 虚拟机', 'unknown_vm', 404)
                     vm_id = entry['vm_id']
-                    vm_state, _, _ = self.debian._live_state(vm_id)
-                    existing_shares = dreg.read_debian_shares_for_ui(STATE_DIR, vm_id)
+                elif vm_type == 'macos':
+                    vm_id = self._macos_vm_stable_id(vm_name)
+                else:
+                    raise AppError('虚拟机类型必须是 debian 或 macos', 'invalid_vm_type', 400)
+                return self.addon.unbind_vm_alias(vm_type, vm_name, vm_id)
+            if op == 'bind-vm':
+                allowed_keys = {'vm_type', 'vm_name', 'acknowledge_write', 'resolution', 'conflict_token'}
+                if set(payload) - allowed_keys:
+                    raise AppError('绑定参数格式错误')
+                vm_type = payload.get('vm_type')
+                vm_name = payload.get('vm_name')
+                resolution = payload.get('resolution')
+                conflict_token = payload.get('conflict_token')
+                if type(vm_name) is not str or not vm_name:
+                    raise AppError('请选择要绑定的虚拟机')
+                if resolution is not None and type(resolution) is not str:
+                    raise AppError('冲突处理方式参数类型无效', 'invalid_resolution', 400)
+                if conflict_token is not None and type(conflict_token) is not str:
+                    raise AppError('冲突确认凭证类型无效', 'conflict_token_invalid', 400)
+
+                if vm_type == 'debian':
+                    try:
+                        reg = dreg.load_debian_registry(STATE_DIR)
+                    except dreg.DebianRegistryError as exc:
+                        raise AppError(str(exc), exc.code, exc.status) from None
+                    entry = (reg.get('vms') or {}).get(vm_name)
+                    if not entry:
+                        raise AppError('未找到该 Debian 虚拟机', 'unknown_vm', 404)
+                    vm_id = entry['vm_id']
+                    if vm_name in self.debian.operations:
+                        raise AppError('此 VM 正在执行操作，请稍后再绑定', 'busy', 409)
+                    deb_state = self.debian_state()
+                    deb_row = next((v for v in (deb_state.get('vms') or []) if v.get('name') == vm_name), {})
+                    vm_running = deb_row.get('state') not in ('stopped', None)
+                    try:
+                        existing_shares = dreg.read_debian_shares_for_ui(STATE_DIR, vm_id)
+                    except dreg.DebianRegistryError as exc:
+                        raise AppError(str(exc), exc.code, exc.status) from None
+                    def read_fresh_debian():
+                        try:
+                            return dreg.read_debian_shares_for_ui(STATE_DIR, vm_id)
+                        except dreg.DebianRegistryError as exc:
+                            raise AppError(str(exc), exc.code, exc.status) from None
+                    read_fresh_fn = read_fresh_debian
                     save_fn = lambda sp: self.debian_shares(vm_name, sp)
-                    vm_running = vm_state in ('starting', 'running', 'stopping')
                 elif vm_type == 'macos':
                     self._vm(vm_name)
-                    cfg = private_json(CONFIG_PATH, {'version': 1, 'vms': {}})
-                    existing_shares = ((cfg.get('vms') or {}).get(vm_name) or {}).get('shares') or []
-                    vm_id = vm_name
+                    if vm_name in ISOLATED_VMS:
+                        raise AppError('Purge 测试虚拟机禁止共享宿主目录', 'shares_disabled', 403)
+                    if vm_name in self.operations or self.build_busy(vm_name):
+                        raise AppError('此 VM 正在执行操作，请稍后再绑定', 'busy', 409)
+                    existing_shares = self._configured(vm_name)
+                    vm_id = self._macos_vm_stable_id(vm_name)
                     st = self.state()
                     vm_row = next((v for v in (st.get('vms') or []) if v.get('name') == vm_name), {})
-                    vm_running = vm_row.get('state') in ('running', 'starting')
+                    vm_running = vm_row.get('state') in ('running', 'starting', 'suspended')
+                    read_fresh_fn = lambda: self._configured(vm_name)
                     save_fn = lambda sp: self.save_shares(vm_name, sp)
                 else:
                     raise AppError('虚拟机类型必须是 debian 或 macos', 'invalid_vm_type', 400)
 
+                other_shares = self._all_vm_shares_map()
                 return self.addon.bind_vm(
                     vm_type=vm_type,
                     vm_name=vm_name,
@@ -297,8 +385,10 @@ class Controller:
                     existing_shares=existing_shares,
                     save_shares_fn=save_fn,
                     acknowledge_write=payload.get('acknowledge_write') is True,
-                    resolution=payload.get('resolution'),
-                    existing_alias=payload.get('existing_alias'),
+                    resolution=resolution,
+                    conflict_token=conflict_token,
+                    other_vms_shares=other_shares,
+                    read_current_shares_fn=read_fresh_fn,
                 )
             raise AppError('未知扩展操作', 'not_found', 404)
         except addon_bridge.AddonError as err:
@@ -326,13 +416,16 @@ class Controller:
         self._vm(vm)
         if type(payload) is not dict or set(payload) != {'confirm_name', 'acknowledge_erase'}:
             raise AppError('删除请求格式错误')
+        stable_id = self._macos_vm_stable_id(vm)
         with self.lock:
             if self.operations or self.build_busy(vm):
                 raise AppError('请先等待当前操作完成', 'busy', 409)
             try:
-                return vm_deletion.start(vm, payload['confirm_name'], payload['acknowledge_erase'], set(self.bases()))
+                res = vm_deletion.start(vm, payload['confirm_name'], payload['acknowledge_erase'], set(self.bases()))
             except (ValueError, OSError) as error:
                 raise AppError(str(error) if isinstance(error, ValueError) else '删除前置检查失败，未删除 VM', 'delete_rejected', 409) from None
+        self.addon.remove_vm_alias('macos:' + stable_id)
+        return res
 
     def create_build(self, payload):
         with self.lock:
@@ -928,7 +1021,18 @@ class Controller:
         return self._debian_call(self.debian.bind_vpn, vm, payload)
 
     def debian_delete(self, vm, payload):
-        return self._debian_call(self.debian.delete_vm, vm, payload)
+        vm_id = None
+        try:
+            reg = dreg.load_debian_registry(STATE_DIR)
+            entry = (reg.get('vms') or {}).get(vm)
+            if entry:
+                vm_id = entry.get('vm_id')
+        except Exception:
+            vm_id = None
+        res = self._debian_call(self.debian.delete_vm, vm, payload)
+        if vm_id:
+            self.addon.remove_vm_alias('debian:' + vm_id)
+        return res
 
     def save_shares(self, vm, payload):
         self._vm(vm)

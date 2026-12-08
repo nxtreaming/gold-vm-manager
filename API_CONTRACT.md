@@ -90,3 +90,18 @@ Zero-Tart native `Virtualization.framework` engine (`GoldDebianVM.swift` via `VZ
 Note on CSP & native bridge: `static/index.html` meta CSP matches server response headers (`img-src 'self' data:`; `font-src 'self'`; no inline scripts/handlers). In the native AppKit wrapper (`NativeApp.swift`), `saveYamlTemplate` is a main-frame same-origin (`http://127.0.0.1:18765`) script message handler that opens `NSSavePanel` for YAML/JSON templates, while standard browsers fall back to `Blob` download. `GET /api/state.build_job` may include a backend-computed boolean `active` that `buildActive()` prioritizes over its fallback phase list.
 
 Visual language Chinese; light gray/white surfaces, black text, blue primary controls and clearly outlined red destructive controls. Main operation buttons have at least 44-point height; responsive cards, status chips and per-VM shared-folder list; native directory picker plus manual entry; clear share read-only/readwrite, guest mountpath `/Volumes/My Shared Files/<name>` and guest-only Claude workflow. Empty state deliberate. Show in-app confirmation dialogs, toast success/errors; avoid alert()/confirm() for main UX. Control busy + client async status polling every3s without overwriting edited form. No mock runtime data in production UI. Data rendered via textContent not unsafeHTML. CSPallows only self; no inline event handlers or externalfonts/scripts. Provide static/index.html, style.css, app.js only in delegated UI scope.
+
+
+## Optional Add-on Bridge (`/api/addon/*`)
+
+All routes require the same local Bearer token (and same-origin check on `POST`) as other local API endpoints:
+
+- `GET /api/addon/status` — Returns cached installation status (5s TTL), whitelisted license summary (`valid`, `license_id`, `updates_until`), detected host Skills, checklist, visibility flag, pending order summary (never `access_token`), and active flow state.
+- `POST /api/addon/checkout` (`{"email": "..."}`) — Initiates an optional upgrade checkout session against `https://goldvmmanager.com/api/checkout/creem`; returns only `{flow_id, status, order_id}` (never `access_token` or `checkout_url`).
+- `POST /api/addon/checkout-url` (`{"flow_id": "..."}`) — Used by native `openExternalCheckout` handler to fetch the allowlisted `https://www.creem.io/checkout/...` URL over an ephemeral proxy-free loopback session.
+- `POST /api/addon/license-pick` (`{"path": "..."}`) — Used by native `pickLicenseFile` (`NSOpenPanel`) to register a user-selected `.gvmlic` file and return an opaque one-time `pick_id` to WebView JS.
+- `POST /api/addon/install-local` (`{"pick_id": "..."}` or `{"order_id": "...", "email": "..."}`) — Runs Ed25519 signature verification (`ssh-keygen -Y verify`), streaming single-parser safe tar extraction, anti-rollback check, and delegates installation to protocol-1 `<INSTALL_ROOT>/current/installer/entry.py`.
+- `POST /api/addon/cancel` (`{"flow_id": "..."}`), `POST /api/addon/dismiss-pending` (`{}`), `POST /api/addon/visibility` (`{"hidden": bool}`).
+- `POST /api/addon/integrate` (`{"hosts": [...]}`), `POST /api/addon/check-update` (`{}`), `POST /api/addon/apply-update` (`{"target_version": "X.Y.Z"}`).
+- `POST /api/addon/bind-vm` (`{"vm_type", "vm_name", "acknowledge_write": true, "resolution"?, "conflict_token"?}`) — Performs dry-run path resolution, cross-VM uniqueness & overlap checks, conflict decision table, live prepare, CAS share save via `Controller.debian_shares` / `Controller.save_shares`, and post-save alias persistence.
+- `POST /api/addon/unbind-alias` (`{"vm_type", "vm_name"}`) — Explicitly releases a VM's stored local alias without deleting host directories.

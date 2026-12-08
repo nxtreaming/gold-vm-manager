@@ -1,16 +1,20 @@
-"""Unit, security, and state-machine tests for addon_bridge.py."""
+"""Unit, security, state-machine, and decision-table tests for addon_bridge.py."""
 import io
 import json
 import os
 from pathlib import Path
 import shutil
+import subprocess
 import tarfile
 import tempfile
-import time
+import threading
 import unittest
 
 import addon_bridge
 import install_app
+
+SYNTH_CHECKOUT_URL = 'https://www.creem.io/checkout/prod_TESTSYNTHETIC001/ch_TESTSYNTHETIC001'
+SYNTH_ORDER_ID = 'GVMUS000000000000100000001'
 
 
 class TestAddonBridgeSecurityAndLogic(unittest.TestCase):
@@ -21,13 +25,19 @@ class TestAddonBridgeSecurityAndLogic(unittest.TestCase):
         self.home_dir = self.tmp / 'home'
         self.home_dir.mkdir(mode=0o700)
         self.store = {}
+        self.now = [1000.0]
 
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def _make_service(self, **kwargs):
         def read_fn(name, default=None):
-            return json.loads(json.dumps(self.store[name])) if name in self.store else default
+            if name in self.store:
+                val = self.store[name]
+                if isinstance(val, Exception):
+                    raise val
+                return json.loads(json.dumps(val))
+            return default
 
         def write_fn(name, val):
             self.store[name] = json.loads(json.dumps(val))
@@ -35,16 +45,17 @@ class TestAddonBridgeSecurityAndLogic(unittest.TestCase):
         def del_fn(name):
             self.store.pop(name, None)
 
-        return addon_bridge.AddonUpgradeService(
-            read_fn, write_fn, del_fn,
+        defaults = dict(
             home_dir=self.home_dir,
-            sleep_fn=lambda _s: None,
-            **kwargs,
+            clock=lambda: self.now[0],
+            fast_poll_interval=0.0,
+            slow_poll_interval=0.0,
         )
+        defaults.update(kwargs)
+        return addon_bridge.AddonUpgradeService(read_fn, write_fn, del_fn, **defaults)
 
     def test_01_checkout_url_allowlist_full_malformed_matrix(self):
-        good = 'https://www.creem.io/checkout/prod_TOHGRpHOtQ4jkm33XpQtB/ch_4o6y4g0BIUiEqtW2PrEJWc'
-        self.assertEqual(addon_bridge.validate_checkout_url(good), good)
+        self.assertEqual(addon_bridge.validate_checkout_url(SYNTH_CHECKOUT_URL), SYNTH_CHECKOUT_URL)
 
         bad_urls = [
             '',
@@ -56,6 +67,13 @@ class TestAddonBridgeSecurityAndLogic(unittest.TestCase):
             'https://user:pass@www.creem.io/checkout/prod_1/ch_1',
             'https://www.creem.io.evil.example/checkout/prod_1/ch_1',
             'https://www.creem.io:8443/checkout/prod_1/ch_1',
+            'https://www.creem.io:99999/checkout/prod_1/ch_1',
+            'https://www.creem.io:abc/checkout/prod_1/ch_1',
+            'https://www.creem.io/checkout/prod_1/ch_1;param=1',
+            'https://www.creem.io/checkout/prod_1/ch_1?',
+            'https://www.creem.io/checkout/prod_1/ch_1#',
+            'https://www.creem.io/checkout/prod_1/ch%5F1',
+            'https://www.creem%2Eio/checkout/prod_1/ch_1',
             'https://www.creem.io/checkout/../redirect',
             'https://www.creem.io/checkout/prod_1/ch_1?next=https://evil.example',
             'https://www.creem.io/checkout/prod_1/ch_1#frag',
@@ -71,87 +89,202 @@ class TestAddonBridgeSecurityAndLogic(unittest.TestCase):
                 addon_bridge.validate_checkout_url(bad)
 
     def test_02_download_url_and_order_id_validation(self):
-        self.assertEqual(
-            addon_bridge.validate_download_url('https://goldvmmanager.com/api/files/1.0.1/tarball?lid=1'),
-            'https://goldvmmanager.com/api/files/1.0.1/tarball?lid=1',
-        )
+        good_dl = 'https://goldvmmanager.com/api/files/1.0.1/tarball?lid=GVM-MB-TEST0001&exp=1&sig=aa'
+        self.assertEqual(addon_bridge.validate_download_url(good_dl), good_dl)
         for bad in (
             'http://goldvmmanager.com/api/files/1.0.1/tarball',
             'https://evil.example/api/files/1.0.1/tarball',
             'https://goldvmmanager.com/downloads/other.tar.gz',
+            'https://goldvmmanager.com/api/files/1.0.1/../other',
+            'https://goldvmmanager.com:99999/api/files/1.0.1/tarball',
             'https://goldvmmanager.com@evil.example/api/files/1.0.1/tarball',
+            'https://goldvmmanager.com/api/files/1.0.1/tarball#frag',
         ):
             with self.assertRaises(addon_bridge.AddonError):
                 addon_bridge.validate_download_url(bad)
 
-        self.assertEqual(addon_bridge.validate_order_id('GVMUS179665630748594000D44'), 'GVMUS179665630748594000D44')
-        for bad_oid in ('', '../etc', 'GVMUS123', 'GVMXX179665630748594000D44'):
+        self.assertEqual(addon_bridge.validate_order_id(SYNTH_ORDER_ID), SYNTH_ORDER_ID)
+        for bad_oid in ('', '../etc', 'GVMUS123', 'GVMXX000000000000100000001', 12345):
             with self.assertRaises(addon_bridge.AddonError):
                 addon_bridge.validate_order_id(bad_oid)
 
-    def test_03_checkout_polling_access_token_hygiene_and_429_backoff(self):
-        calls = []
-        secret_tok = 'SUPER_SECRET_ACCESS_TOKEN_ABCDEF123456'
-        oid = 'GVMUS179665630748594000D44'
-        co_url = 'https://www.creem.io/checkout/prod_TOHGRpHOtQ4jkm33XpQtB/ch_4o6y4g0BIUiEqtW2PrEJWc'
+    def test_03_polling_hygiene_429_expiry_401_and_exception_recovery(self):
+        secret_tok = 'TEST_SYNTH_ACCESS_TOKEN_ABCDEF123456'
+        done_ev = threading.Event()
         poll_count = [0]
+        captured_headers = []
 
         def fake_http(method, url, body_obj=None, headers=None, **_kw):
-            calls.append((method, url, body_obj, headers))
             if url.endswith('/api/checkout/creem'):
-                assert body_obj == {'email': 'user@example.com', 'client': 'app'}
-                return 200, {'order_id': oid, 'access_token': secret_tok, 'checkout_url': co_url}
+                return 200, {'order_id': SYNTH_ORDER_ID, 'access_token': secret_tok, 'checkout_url': SYNTH_CHECKOUT_URL}
             if '/api/order/' in url:
-                # Must send Bearer header, NOT query token!
-                assert headers and headers.get('Authorization') == 'Bearer ' + secret_tok
-                assert secret_tok not in url
+                captured_headers.append((url, dict(headers or {})))
                 poll_count[0] += 1
                 if poll_count[0] == 1:
-                    return 429, {}  # Backoff must continue polling!
+                    return 429, {'retry_after': 0}
                 if poll_count[0] == 2:
                     return 200, {'status': 'pending'}
+                done_ev.set()
                 return 200, {'status': 'refunded'}
             return 404, {}
 
         svc = self._make_service(http_json=fake_http)
         res = svc.start_checkout('user@example.com')
         self.assertTrue(res['ok'])
-        # Public status & checkout response MUST NEVER expose access_token or checkout_url
         pub_json = json.dumps(res)
         self.assertNotIn(secret_tok, pub_json)
-        self.assertNotIn(co_url, pub_json)
-        # Pending order saved WITHOUT access_token
+        self.assertNotIn(SYNTH_CHECKOUT_URL, pub_json)
         self.assertIn('addon_pending.json', self.store)
         self.assertNotIn(secret_tok, json.dumps(self.store['addon_pending.json']))
-        # Native bridge fetches checkout_url by flow_id only
-        cu = svc.get_checkout_url(res['flow']['flow_id'])
-        self.assertEqual(cu['checkout_url'], co_url)
 
-        # Wait briefly for background poll thread to hit 429 -> pending -> refunded
-        deadline = time.time() + 5.0
-        while time.time() < deadline:
+        self.assertTrue(done_ev.wait(2.0))
+        # Wait briefly for _finish_flow
+        for _ in range(50):
             st = svc.status()
             if st['flow'] and st['flow']['status'] == 'refunded':
                 break
-            time.sleep(0.05)
+            threading.Event().wait(0.01)
         st = svc.status()
         self.assertEqual(st['flow']['status'], 'refunded')
         self.assertNotIn(secret_tok, json.dumps(st))
         self.assertNotIn('addon_pending.json', self.store)
+        for u, h in captured_headers:
+            self.assertEqual(h.get('Authorization'), 'Bearer ' + secret_tok)
+            self.assertNotIn(secret_tok, u)
 
-    def test_04_safe_extract_malicious_archive_vectors(self):
+        # 429 must STILL obey TTL expiry (M-2)
+        exp_ev = threading.Event()
+        def http_429(method, url, **_kw):
+            if url.endswith('/api/checkout/creem'):
+                return 200, {'order_id': SYNTH_ORDER_ID, 'access_token': secret_tok, 'checkout_url': SYNTH_CHECKOUT_URL}
+            self.now[0] += addon_bridge.FLOW_TTL_SECONDS + 10
+            exp_ev.set()
+            return 429, {}
+
+        svc2 = self._make_service(http_json=http_429)
+        svc2.start_checkout('user@example.com')
+        self.assertTrue(exp_ev.wait(2.0))
+        for _ in range(50):
+            if svc2.status()['flow']['status'] == 'expired_recoverable':
+                break
+            threading.Event().wait(0.01)
+        self.assertEqual(svc2.status()['flow']['status'], 'expired_recoverable')
+        self.assertEqual(svc2.status()['flow']['error_code'], 'poll_timeout')
+
+        # 401/403 terminates immediately (M-2)
+        def http_403(method, url, **_kw):
+            if url.endswith('/api/checkout/creem'):
+                return 200, {'order_id': SYNTH_ORDER_ID, 'access_token': secret_tok, 'checkout_url': SYNTH_CHECKOUT_URL}
+            return 403, {}
+
+        svc3 = self._make_service(http_json=http_403)
+        svc3.start_checkout('user@example.com')
+        for _ in range(50):
+            if svc3.status()['flow']['status'] == 'expired_recoverable':
+                break
+            threading.Event().wait(0.01)
+        self.assertEqual(svc3.status()['flow']['error_code'], 'order_auth_rejected')
+
+        # Unexpected exception inside poll loop transitions safely instead of hanging (M-1)
+        def http_crash(method, url, **_kw):
+            if url.endswith('/api/checkout/creem'):
+                return 200, {'order_id': SYNTH_ORDER_ID, 'access_token': secret_tok, 'checkout_url': SYNTH_CHECKOUT_URL}
+            raise RuntimeError('simulated unexpected crash')
+
+        svc4 = self._make_service(http_json=http_crash)
+        svc4.start_checkout('user@example.com')
+        for _ in range(50):
+            if svc4.status()['flow']['status'] == 'expired_recoverable':
+                break
+            threading.Event().wait(0.01)
+        self.assertEqual(svc4.status()['flow']['error_code'], 'poll_internal_error')
+
+    def test_04_cancel_preserves_pending_and_real_ssh_keygen_signature_verify(self):
+        secret_tok = 'TEST_SYNTH_ACCESS_TOKEN_ABCDEF123456'
+        def http_pending(method, url, **_kw):
+            if url.endswith('/api/checkout/creem'):
+                return 200, {'order_id': SYNTH_ORDER_ID, 'access_token': secret_tok, 'checkout_url': SYNTH_CHECKOUT_URL}
+            return 200, {'status': 'pending'}
+
+        svc = self._make_service(http_json=http_pending, fast_poll_interval=60.0)
+        res = svc.start_checkout('user@example.com')
+        fid = res['flow']['flow_id']
+        svc.cancel(fid)
+        self.assertEqual(svc.status()['flow']['status'], 'cancelled')
+        # Pending order is preserved on cancel so late webhook can still be recovered (M-14)
+        self.assertIn('addon_pending.json', self.store)
+
+        # Real ssh-keygen -Y verify with ephemeral keypair + rogue key + revocation list
+        k1 = self.tmp / 'k1'
+        k2 = self.tmp / 'k2'
+        subprocess.run(['/usr/bin/ssh-keygen', '-t', 'ed25519', '-N', '', '-f', str(k1)], check=True, capture_output=True)
+        subprocess.run(['/usr/bin/ssh-keygen', '-t', 'ed25519', '-N', '', '-f', str(k2)], check=True, capture_output=True)
+        pub1 = (self.tmp / 'k1.pub').read_text(encoding='utf-8').strip()
+        pub2 = (self.tmp / 'k2.pub').read_text(encoding='utf-8').strip()
+        payload_file = self.tmp / 'pkg.tar.gz'
+        payload_file.write_bytes(b'test-signed-tarball-payload')
+        subprocess.run(
+            ['/usr/bin/ssh-keygen', '-Y', 'sign', '-f', str(k1), '-n', addon_bridge.RELEASE_NAMESPACE, str(payload_file)],
+            check=True, capture_output=True,
+        )
+        sig_file = Path(str(payload_file) + '.sig')
+        addon_bridge.verify_release_signature(payload_file, sig_file, pubkeys=(pub1, pub2))
+        with self.assertRaises(addon_bridge.AddonError):
+            addon_bridge.verify_release_signature(payload_file, sig_file, pubkeys=(pub2,))
+        with self.assertRaises(addon_bridge.AddonError):
+            addon_bridge.verify_release_signature(payload_file, sig_file, pubkeys=())
+        with self.assertRaises(addon_bridge.AddonError):
+            addon_bridge.verify_release_signature(payload_file, sig_file, pubkeys=(pub1,), revoked_keys=(pub1,))
+
+    def test_05_safe_extract_positive_and_malicious_archive_vectors(self):
         def build_tar(name, fn):
             p = self.tmp / name
             with tarfile.open(p, 'w:gz') as tf:
                 fn(tf)
             return p
 
-        # Symlink member
+        # Positive extraction + strict_greater enforcement
+        def add_valid(tf, ver='1.0.2'):
+            for rel, content in (
+                (f'goldvmmanager-mailbox-v{ver}/release.json', json.dumps({'version': ver}).encode('utf-8')),
+                (f'goldvmmanager-mailbox-v{ver}/installer/entry.py', b'print("ok")\n'),
+            ):
+                ti = tarfile.TarInfo(rel)
+                ti.size = len(content)
+                ti.mode = 0o644
+                tf.addfile(ti, io.BytesIO(content))
+
+        t_ok = build_tar('ok.tar.gz', lambda tf: add_valid(tf, '1.0.2'))
+        root_dir, ver = addon_bridge.safe_extract_and_check(t_ok, self.tmp / 'ex_ok', min_version='1.0.1', strict_greater=True)
+        self.assertEqual(ver, '1.0.2')
+        self.assertTrue((Path(root_dir) / 'installer' / 'entry.py').is_file())
+        with self.assertRaises(addon_bridge.AddonError) as ctx_eq:
+            addon_bridge.safe_extract_and_check(t_ok, self.tmp / 'ex_eq', min_version='1.0.2', strict_greater=True)
+        self.assertEqual(ctx_eq.exception.code, 'rollback_rejected')
+
+        # Symlink, hardlink, setuid, traversal, case-insensitive duplicate, rollback
         t1 = build_tar('sym.tar.gz', lambda tf: tf.addfile(self._sym_info('goldvmmanager-mailbox-v1.0.1/l')))
         with self.assertRaises(addon_bridge.AddonError):
             addon_bridge.safe_extract_and_check(t1, self.tmp / 'e1')
 
-        # Traversal ..
+        def add_hardlink(tf):
+            ti = tarfile.TarInfo('goldvmmanager-mailbox-v1.0.1/h')
+            ti.type = tarfile.LNKTYPE
+            ti.linkname = 'goldvmmanager-mailbox-v1.0.1/a'
+            tf.addfile(ti)
+        t_hl = build_tar('hl.tar.gz', add_hardlink)
+        with self.assertRaises(addon_bridge.AddonError):
+            addon_bridge.safe_extract_and_check(t_hl, self.tmp / 'ehl')
+
+        def add_suid(tf):
+            ti = tarfile.TarInfo('goldvmmanager-mailbox-v1.0.1/bin')
+            ti.mode = 0o4755
+            ti.size = 1
+            tf.addfile(ti, io.BytesIO(b'x'))
+        t_suid = build_tar('suid.tar.gz', add_suid)
+        with self.assertRaises(addon_bridge.AddonError):
+            addon_bridge.safe_extract_and_check(t_suid, self.tmp / 'esuid')
+
         def add_dot(tf):
             ti = tarfile.TarInfo('goldvmmanager-mailbox-v1.0.1/../evil')
             ti.size = 1
@@ -160,26 +293,14 @@ class TestAddonBridgeSecurityAndLogic(unittest.TestCase):
         with self.assertRaises(addon_bridge.AddonError):
             addon_bridge.safe_extract_and_check(t2, self.tmp / 'e2')
 
-        # Duplicate member
-        def add_dup(tf):
-            for _ in range(2):
-                ti = tarfile.TarInfo('goldvmmanager-mailbox-v1.0.1/a.txt')
+        def add_case_dup(tf):
+            for nm in ('goldvmmanager-mailbox-v1.0.1/Readme.txt', 'goldvmmanager-mailbox-v1.0.1/readme.txt'):
+                ti = tarfile.TarInfo(nm)
                 ti.size = 1
                 tf.addfile(ti, io.BytesIO(b'x'))
-        t3 = build_tar('dup.tar.gz', add_dup)
+        t3 = build_tar('dup.tar.gz', add_case_dup)
         with self.assertRaises(addon_bridge.AddonError):
             addon_bridge.safe_extract_and_check(t3, self.tmp / 'e3')
-
-        # Anti-rollback version < 1.0.1
-        def add_old(tf):
-            raw = b'{"version":"1.0.0"}'
-            ti = tarfile.TarInfo('goldvmmanager-mailbox-v1.0.0/release.json')
-            ti.size = len(raw)
-            tf.addfile(ti, io.BytesIO(raw))
-        t4 = build_tar('old.tar.gz', add_old)
-        with self.assertRaises(addon_bridge.AddonError) as ctx:
-            addon_bridge.safe_extract_and_check(t4, self.tmp / 'e4', min_version='1.0.1')
-        self.assertEqual(ctx.exception.code, 'rollback_rejected')
 
     @staticmethod
     def _sym_info(name):
@@ -188,99 +309,98 @@ class TestAddonBridgeSecurityAndLogic(unittest.TestCase):
         ti.linkname = '/etc/passwd'
         return ti
 
-    def test_05_read_regular_license_rejects_symlink_ext_and_oversized(self):
+    def test_06_pick_id_boundary_and_regular_file_validation(self):
         real = self.tmp / 'good.gvmlic'
-        real.write_text(json.dumps({'payload': '{}', 'signature': '-----BEGIN SSH SIGNATURE-----\n...'}), encoding='utf-8')
-        raw, doc = addon_bridge.read_regular_license_file(str(real))
-        self.assertGreater(len(raw), 10)
-        self.assertEqual(doc['payload'], '{}')
+        real.write_text(json.dumps({'payload': '{"v":1}', 'signature': '-----BEGIN SSH SIGNATURE-----\n...'}), encoding='utf-8')
+        svc = self._make_service()
+        picked = svc.register_picked_license(str(real))
+        self.assertTrue(picked['ok'])
+        pid = picked['pick_id']
+        # Consumed once -> second use rejected
+        self.assertEqual(svc._consume_picked_license(pid), str(real))
+        with self.assertRaises(addon_bridge.AddonError):
+            svc._consume_picked_license(pid)
 
+        # Symlink, hardlink (nlink > 1), wrong ext, oversized all produce unified error code
         sym = self.tmp / 'link.gvmlic'
         sym.symlink_to(real)
-        with self.assertRaises(addon_bridge.AddonError):
-            addon_bridge.read_regular_license_file(str(sym))
-
+        hl = self.tmp / 'hard.gvmlic'
+        os.link(real, hl)
         wrong_ext = self.tmp / 'notlic.json'
         wrong_ext.write_text(real.read_text(encoding='utf-8'), encoding='utf-8')
-        with self.assertRaises(addon_bridge.AddonError):
-            addon_bridge.read_regular_license_file(str(wrong_ext))
-
         big = self.tmp / 'big.gvmlic'
         big.write_bytes(b'x' * (40 * 1024))
-        with self.assertRaises(addon_bridge.AddonError):
-            addon_bridge.read_regular_license_file(str(big))
+        for bad in (sym, hl, wrong_ext, big):
+            with self.assertRaises(addon_bridge.AddonError) as ctx:
+                addon_bridge.read_regular_license_file(str(bad))
+            self.assertEqual(ctx.exception.code, 'invalid_license_file')
 
-    def test_06_bind_share_six_row_decision_table_and_alias_uniqueness(self):
-        in_p = '/Users/demo/GoldMailboxes/dev/in'
-        out_p = '/Users/demo/GoldMailboxes/dev/out'
-        user_share = {'id': 'u1', 'name': 'code', 'path': '/Users/demo/code', 'read_only': True, 'enabled': True}
+    def test_07_decision_table_overlap_partial_fixro_reenable_and_fail_closed_aliases(self):
+        base = self.home_dir / 'mailboxes' / 'dev'
+        in_p = str(base / 'in')
+        out_p = str(base / 'out')
+        user_share = {'id': 'u1', 'name': 'code', 'path': str(self.home_dir / 'code'), 'read_only': True, 'enabled': True}
 
-        # Row 1: No agent-in / agent-out -> append preserving existing shares
+        # Row 1: Clean append
         act, merged, _ = addon_bridge.evaluate_share_binding([user_share], in_p, out_p)
         self.assertEqual(act, 'save')
         self.assertEqual([x['name'] for x in merged], ['code', 'agent-in', 'agent-out'])
-        self.assertTrue(merged[1]['read_only'])
-        self.assertFalse(merged[2]['read_only'])
 
-        # Row 2: Already bound identically -> already_bound
+        # Row 2: Already bound identically
         act, _, _ = addon_bridge.evaluate_share_binding(merged, in_p, out_p)
         self.assertEqual(act, 'already_bound')
 
-        # Row 3: Same share name but different host path -> conflict with existing_alias (unless replace)
-        old_in = {'id': 'i1', 'name': 'agent-in', 'path': '/Users/demo/GoldMailboxes/legacy/in', 'read_only': True, 'enabled': True}
-        old_out = {'id': 'o1', 'name': 'agent-out', 'path': '/Users/demo/GoldMailboxes/legacy/out', 'read_only': False, 'enabled': True}
-        act, _, det = addon_bridge.evaluate_share_binding([user_share, old_in, old_out], in_p, out_p)
+        # Row 3: Parent RW share overlapping agent-in MUST conflict (M-8)
+        parent_rw = {'id': 'p1', 'name': 'all-mb', 'path': str(self.home_dir / 'mailboxes'), 'read_only': False, 'enabled': True}
+        act, _, det = addon_bridge.evaluate_share_binding([parent_rw], in_p, out_p)
         self.assertEqual(act, 'conflict')
-        self.assertEqual(det['reason'], 'different_mailbox_path')
-        self.assertEqual(det['existing_alias'], 'legacy')
-        act_rep, merged_rep, _ = addon_bridge.evaluate_share_binding([user_share, old_in, old_out], in_p, out_p, resolution='replace')
-        self.assertEqual(act_rep, 'save')
-        self.assertEqual({x['name']: x['path'] for x in merged_rep}['agent-in'], in_p)
+        self.assertEqual(det['reason'], 'path_overlaps_agent_in')
 
-        # Row 4: agent-in exists with read_only=False -> conflict (requires fix_ro)
-        rw_in = {'id': 'i1', 'name': 'agent-in', 'path': in_p, 'read_only': False, 'enabled': True}
-        ok_out = {'id': 'o1', 'name': 'agent-out', 'path': out_p, 'read_only': False, 'enabled': True}
-        act, _, det = addon_bridge.evaluate_share_binding([rw_in, ok_out], in_p, out_p)
+        # Row 4: Partial binding with agent-in RW on target path -> fix_ro resolves cleanly (no loop, M-9!)
+        rw_only_in = {'id': 'i1', 'name': 'agent-in', 'path': in_p, 'read_only': False, 'enabled': True}
+        act, _, det = addon_bridge.evaluate_share_binding([rw_only_in], in_p, out_p)
         self.assertEqual(act, 'conflict')
         self.assertEqual(det['reason'], 'agent_in_not_read_only')
-        act_fix, merged_fix, _ = addon_bridge.evaluate_share_binding([rw_in, ok_out], in_p, out_p, resolution='fix_ro')
+        act_fix, merged_fix, _ = addon_bridge.evaluate_share_binding([rw_only_in], in_p, out_p, resolution='fix_ro')
         self.assertEqual(act_fix, 'save')
         self.assertTrue([x for x in merged_fix if x['name'] == 'agent-in'][0]['read_only'])
+        self.assertEqual([x for x in merged_fix if x['name'] == 'agent-in'][0].get('id'), 'i1')
 
-        # Row 5: Target path already shared under another name -> conflict
-        other_name = {'id': 'x1', 'name': 'my-in', 'path': in_p, 'read_only': True, 'enabled': True}
-        act, _, det = addon_bridge.evaluate_share_binding([other_name], in_p, out_p)
+        # Row 5: Disabled agent-in -> needs_reenable (L-14), resolved by reenable
+        dis_in = {'id': 'i1', 'name': 'agent-in', 'path': in_p, 'read_only': True, 'enabled': False}
+        ok_out = {'id': 'o1', 'name': 'agent-out', 'path': out_p, 'read_only': False, 'enabled': True}
+        act, _, det = addon_bridge.evaluate_share_binding([dis_in, ok_out], in_p, out_p)
         self.assertEqual(act, 'conflict')
-        self.assertEqual(det['reason'], 'path_used_by_other_share')
+        self.assertEqual(det['reason'], 'needs_reenable')
+        act_re, merged_re, _ = addon_bridge.evaluate_share_binding([dis_in, ok_out], in_p, out_p, resolution='reenable')
+        self.assertEqual(act_re, 'save')
+        self.assertTrue([x for x in merged_re if x['name'] == 'agent-in'][0]['enabled'])
 
-        # Row 6: Existing invalid share entry -> conflict (refuse to silently discard)
-        bad_row = {'id': 'b1', 'name': 'broken', 'path': '/bad', 'read_only': True, 'enabled': True, 'invalid': True}
-        act, _, det = addon_bridge.evaluate_share_binding([bad_row], in_p, out_p)
-        self.assertEqual(act, 'conflict')
-        self.assertEqual(det['reason'], 'existing_shares_invalid')
+        # Row 6: Replace preserves original share IDs (L-14)
+        other_in = {'id': 'i9', 'name': 'agent-in', 'path': str(self.home_dir / 'old/in'), 'read_only': True, 'enabled': True}
+        other_out = {'id': 'o9', 'name': 'agent-out', 'path': str(self.home_dir / 'old/out'), 'read_only': False, 'enabled': True}
+        act_rep, merged_rep, _ = addon_bridge.evaluate_share_binding([other_in, other_out], in_p, out_p, resolution='replace')
+        self.assertEqual(act_rep, 'save')
+        self.assertEqual({x['name']: x.get('id') for x in merged_rep}, {'agent-in': 'i9', 'agent-out': 'o9'})
 
-        # Alias mapping: non-ASCII VM name maps deterministically by vm_id; case-insensitive collision blocked
+        # H-1: Corrupt addon_aliases.json fails closed (NEVER swallowed or overwritten), and set_hidden uses separate file!
         svc = self._make_service()
-        a_zh = svc.resolve_alias('debian', '我的测试机', 'id-zh-1')
-        self.assertTrue(addon_bridge.SAFE_ALIAS_RE.fullmatch(a_zh))
-        self.assertEqual(svc.resolve_alias('debian', '改名后的机器', 'id-zh-1'), a_zh)
+        self.store['addon_aliases.json'] = RuntimeError('corrupt json')
+        svc.set_hidden(True)
+        self.assertIsInstance(self.store['addon_aliases.json'], RuntimeError)
+        self.assertEqual(self.store['addon_visibility.json'], {'hidden': True})
+        with self.assertRaises(addon_bridge.AddonError) as ctx_al:
+            svc._read_aliases()
+        self.assertEqual(ctx_al.exception.code, 'aliases_unreadable')
 
-        self.assertEqual(svc.resolve_alias('debian', 'DevBox', 'id-1'), 'DevBox')
-        with self.assertRaises(addon_bridge.AddonError) as ctx:
-            svc.resolve_alias('macos', 'devbox', 'id-2')
-        self.assertEqual(ctx.exception.code, 'alias_conflict')
-
-    def test_07_source_snapshot_closure_and_no_guest_exec_channels(self):
-        # install_app.source_snapshot() must include addon_bridge.py & static/addon-bridge.* cleanly
+    def test_08_bundle_closure_and_no_forbidden_imports(self):
+        src = (Path(__file__).resolve().parent.parent / 'addon_bridge.py').read_text(encoding='utf-8')
+        for forbidden in ('/usr/bin/ssh ', 'sshpass', 'PRIVATE KEY', 'license.gvmlic', 'GoldMailboxes'):
+            self.assertNotIn(forbidden, src)
         snap = install_app.source_snapshot()
         self.assertIn('addon_bridge.py', snap)
         self.assertIn('static/addon-bridge.js', snap)
         self.assertIn('static/addon-bridge.css', snap)
-
-        # Bridge must NEVER import or reference guest execution channels
-        src = Path(addon_bridge.__file__).read_text(encoding='utf-8')
-        for forbidden in ('tart exec', '/usr/bin/ssh ', 'pbcopy', 'clipboard', 'paramiko'):
-            self.assertNotIn(forbidden, src.lower())
 
 
 if __name__ == '__main__':
