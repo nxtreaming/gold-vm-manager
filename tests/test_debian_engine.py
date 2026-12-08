@@ -294,6 +294,7 @@ class DebianRegistryAndControllerTests(unittest.TestCase):
                 patch.object(debian_engine.subprocess, 'run') as run_mock:
             run_mock.return_value = type('R', (), {'returncode': 0})()
             with patch.object(debian_engine, '_tigervnc_viewer', return_value=Path('/test/viewer')), \
+                    patch.object(debian_engine, '_find_tigervnc_viewers', return_value=[]), \
                     patch.object(debian_engine, '_open_tigervnc') as launch:
                 result = ctrl.action('vnc-safe', {'action': 'open-vnc'})
                 self.assertEqual(result['viewer'], 'tigervnc')

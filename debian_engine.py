@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 import errno
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import subprocess
@@ -184,7 +185,507 @@ def _effective_clipboard(status: dict, is_active: bool) -> bool | None:
     return val if type(val) is bool else None
 
 
-def _open_tigervnc(viewer: Path, port: int, password: str, *, clipboard_enabled: bool = True) -> None:
+_PS_ETIME_RE = re.compile(r'^(?:(\d+)-)?(?:(\d+):)?(\d+):(\d+)$')
+
+_FOCUS_AND_VERIFY_SCRIPT = r"""
+import ctypes, os, sys, time
+from ctypes import c_bool, c_char_p, c_int32, c_long, c_uint32, c_ulong, c_void_p
+
+if len(sys.argv) != 3:
+    sys.exit(2)
+try:
+    pid = int(sys.argv[1])
+except ValueError:
+    sys.exit(2)
+if pid <= 1:
+    sys.exit(2)
+expected_paths = {sys.argv[2], os.path.realpath(sys.argv[2])}
+
+objc = ctypes.CDLL('/usr/lib/libobjc.A.dylib')
+ctypes.CDLL('/System/Library/Frameworks/AppKit.framework/AppKit')
+cg = ctypes.CDLL('/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics')
+cf = ctypes.CDLL('/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation')
+
+objc.objc_getClass.argtypes = [c_char_p]
+objc.objc_getClass.restype = c_void_p
+objc.sel_registerName.argtypes = [c_char_p]
+objc.sel_registerName.restype = c_void_p
+
+msg_addr = ctypes.cast(objc.objc_msgSend, c_void_p).value
+msg_ptr_0 = ctypes.CFUNCTYPE(c_void_p, c_void_p, c_void_p)(msg_addr)
+msg_void_0 = ctypes.CFUNCTYPE(None, c_void_p, c_void_p)(msg_addr)
+msg_ptr_i32 = ctypes.CFUNCTYPE(c_void_p, c_void_p, c_void_p, c_int32)(msg_addr)
+msg_bool_0 = ctypes.CFUNCTYPE(c_bool, c_void_p, c_void_p)(msg_addr)
+msg_bool_ulong = ctypes.CFUNCTYPE(c_bool, c_void_p, c_void_p, c_ulong)(msg_addr)
+msg_i32_0 = ctypes.CFUNCTYPE(c_int32, c_void_p, c_void_p)(msg_addr)
+msg_cstr_0 = ctypes.CFUNCTYPE(c_char_p, c_void_p, c_void_p)(msg_addr)
+
+def sel(name: bytes):
+    s = objc.sel_registerName(name)
+    if not s:
+        sys.exit(3)
+    return s
+
+cls_pool = objc.objc_getClass(b'NSAutoreleasePool')
+cls_app = objc.objc_getClass(b'NSRunningApplication')
+cls_ws = objc.objc_getClass(b'NSWorkspace')
+if not cls_app or not cls_ws:
+    sys.exit(3)
+pool = None
+if cls_pool:
+    pool_alloc = msg_ptr_0(cls_pool, sel(b'alloc'))
+    if pool_alloc:
+        pool = msg_ptr_0(pool_alloc, sel(b'init'))
+
+try:
+    app = msg_ptr_i32(cls_app, sel(b'runningApplicationWithProcessIdentifier:'), pid)
+    if not app:
+        sys.exit(4)
+
+    exe_url = msg_ptr_0(app, sel(b'executableURL'))
+    if not exe_url:
+        sys.exit(4)
+    exe_path_ns = msg_ptr_0(exe_url, sel(b'path'))
+    if not exe_path_ns:
+        sys.exit(4)
+    exe_bytes = msg_cstr_0(exe_path_ns, sel(b'UTF8String'))
+    if not exe_bytes:
+        sys.exit(4)
+    exe_path = exe_bytes.decode('utf-8', 'strict')
+    if exe_path not in expected_paths and os.path.realpath(exe_path) not in expected_paths:
+        sys.exit(5)
+
+    msg_bool_0(app, sel(b'unhide'))
+    # NSApplicationActivateAllWindows (1) | NSApplicationActivateIgnoringOtherApps (2) = 3
+    msg_bool_ulong(app, sel(b'activateWithOptions:'), 3)
+
+    ws = msg_ptr_0(cls_ws, sel(b'sharedWorkspace'))
+    if not ws:
+        sys.exit(6)
+
+    cg.CGWindowListCopyWindowInfo.argtypes = [c_uint32, c_uint32]
+    cg.CGWindowListCopyWindowInfo.restype = c_void_p
+    cf.CFArrayGetCount.argtypes = [c_void_p]
+    cf.CFArrayGetCount.restype = c_long
+    cf.CFArrayGetValueAtIndex.argtypes = [c_void_p, c_long]
+    cf.CFArrayGetValueAtIndex.restype = c_void_p
+    cf.CFDictionaryGetValue.argtypes = [c_void_p, c_void_p]
+    cf.CFDictionaryGetValue.restype = c_void_p
+    cf.CFNumberGetValue.argtypes = [c_void_p, c_long, c_void_p]
+    cf.CFNumberGetValue.restype = c_bool
+    cf.CFRelease.argtypes = [c_void_p]
+    cf.CFRelease.restype = None
+
+    k_owner = c_void_p.in_dll(cg, 'kCGWindowOwnerPID')
+    k_layer = c_void_p.in_dll(cg, 'kCGWindowLayer')
+    if not k_owner.value or not k_layer.value:
+        sys.exit(8)
+
+    last_rc = 7
+    for _ in range(3):
+        time.sleep(0.15)
+        front = msg_ptr_0(ws, sel(b'frontmostApplication'))
+        if not front:
+            last_rc = 6
+            continue
+        front_pid = msg_i32_0(front, sel(b'processIdentifier'))
+        if front_pid != pid:
+            last_rc = 7
+            continue
+        # kCGWindowListOptionOnScreenOnly = 1
+        arr = cg.CGWindowListCopyWindowInfo(1, 0)
+        if not arr:
+            last_rc = 8
+            continue
+        found_onscreen = False
+        try:
+            count = cf.CFArrayGetCount(arr)
+            for i in range(count):
+                d = cf.CFArrayGetValueAtIndex(arr, i)
+                if not d:
+                    continue
+                p_num = cf.CFDictionaryGetValue(d, k_owner)
+                l_num = cf.CFDictionaryGetValue(d, k_layer)
+                if not p_num or not l_num:
+                    continue
+                owner_v = c_int32(0)
+                layer_v = c_int32(-1)
+                # kCFNumberSInt32Type = 3
+                if cf.CFNumberGetValue(p_num, 3, ctypes.byref(owner_v)) and cf.CFNumberGetValue(l_num, 3, ctypes.byref(layer_v)):
+                    if owner_v.value == pid and layer_v.value == 0:
+                        found_onscreen = True
+                        break
+        finally:
+            cf.CFRelease(arr)
+        if found_onscreen:
+            print('OK')
+            sys.exit(0)
+        last_rc = 9
+    sys.exit(last_rc)
+finally:
+    if pool:
+        msg_void_0(pool, sel(b'drain'))
+"""
+
+
+def _ps_clean_env() -> dict[str, str]:
+    env = os.environ.copy()
+    env.pop('COLUMNS', None)
+    return env
+
+
+def _isolated_python_env() -> dict[str, str]:
+    return {
+        k: v for k, v in os.environ.items()
+        if not k.startswith('PYTHON') and not k.startswith('DYLD_')
+    }
+
+
+def _expected_viewer_paths(viewer: Path) -> set[str]:
+    raw = str(viewer)
+    paths = {raw}
+    try:
+        resolved = os.path.realpath(raw)
+        if resolved:
+            paths.add(resolved)
+    except OSError:
+        pass
+    return paths
+
+
+def _parse_etime_seconds(etime: str) -> int | None:
+    m = _PS_ETIME_RE.match(etime.strip())
+    if not m:
+        return None
+    days_s, hours_s, mins_s, secs_s = m.groups()
+    days = int(days_s) if days_s is not None else 0
+    hours = int(hours_s) if hours_s is not None else 0
+    mins = int(mins_s)
+    secs = int(secs_s)
+    if secs >= 60 or mins >= 60:
+        return None
+    if days_s is not None and hours >= 24:
+        return None
+    return ((days * 24 + hours) * 60 + mins) * 60 + secs
+
+
+def _parse_tigervnc_clipboard_mode(args: list[str]) -> str:
+    """Return 'enabled', 'disabled', or 'unknown' for TigerVNC viewer argv tokens."""
+    accept: str | None = None
+    send: str | None = None
+    skip_next = False
+    for tok in args:
+        if skip_next:
+            skip_next = False
+            continue
+        if tok in ('-PasswordFile', '--PasswordFile'):
+            skip_next = True
+            continue
+        if tok in ('-AcceptClipboard=0', '-AcceptClipboard=1'):
+            if accept is not None:
+                return 'unknown'
+            accept = tok[-1]
+        elif tok in ('-SendClipboard=0', '-SendClipboard=1'):
+            if send is not None:
+                return 'unknown'
+            send = tok[-1]
+        elif 'clipboard' in tok.lower():
+            return 'unknown'
+    if skip_next:
+        return 'unknown'
+    if accept is None and send is None:
+        return 'enabled'
+    if accept == '1' and send == '1':
+        return 'enabled'
+    if accept == '0' and send == '0':
+        return 'disabled'
+    return 'unknown'
+
+
+def _strip_viewer_command_prefix(command: str, prefixes: list[str]) -> str | None:
+    for prefix in prefixes:
+        if not prefix:
+            continue
+        if command == prefix:
+            return ''
+        if command.startswith(prefix) and command[len(prefix):len(prefix) + 1].isspace():
+            return command[len(prefix):].strip()
+    return None
+
+
+def _match_comm_path(comm: str, expected_paths: set[str]) -> bool:
+    if comm in expected_paths:
+        return True
+    try:
+        return os.path.realpath(comm) in expected_paths
+    except OSError:
+        return False
+
+
+def _pid_is_esrch(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+        return False
+    except OSError as exc:
+        return exc.errno == errno.ESRCH
+
+
+def _find_tigervnc_viewers(viewer: Path, vnc_port: int) -> list[dict] | None:
+    """Find live non-zombie TigerVNC viewers owned by current user targeting 127.0.0.1::<vnc_port>.
+
+    Returns None on probe failure (ps error/timeout or unreadable live candidate) so callers fail closed.
+    """
+    expected_paths = _expected_viewer_paths(viewer)
+    target = f'127.0.0.1::{vnc_port}'
+    env = _ps_clean_env()
+    try:
+        res = subprocess.run(
+            ['/bin/ps', '-ww', '-u', str(os.getuid()), '-o', 'pid=,stat=,comm='],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=3, env=env,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if res.returncode != 0:
+        return None
+
+    candidates: list[tuple[int, str]] = []
+    for line in res.stdout.splitlines():
+        parts = line.strip().split(None, 2)
+        if len(parts) != 3:
+            continue
+        pid_s, stat_s, comm = parts
+        if not pid_s.isdigit() or not stat_s or stat_s.startswith('Z'):
+            continue
+        pid = int(pid_s)
+        if pid <= 1:
+            continue
+        comm_clean = comm.strip()
+        if _match_comm_path(comm_clean, expected_paths):
+            candidates.append((pid, comm_clean))
+
+    matches: list[dict] = []
+    sorted_expected = sorted(expected_paths, key=len, reverse=True)
+    for pid, comm_clean in candidates:
+        try:
+            detail = subprocess.run(
+                ['/bin/ps', '-ww', '-o', 'pid=,stat=,etime=,command=', '-p', str(pid)],
+                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=3, env=env,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        if detail.returncode != 0:
+            if _pid_is_esrch(pid):
+                continue
+            return None
+        lines = [ln.strip() for ln in detail.stdout.splitlines() if ln.strip()]
+        if not lines:
+            if _pid_is_esrch(pid):
+                continue
+            return None
+        parts = lines[0].split(None, 3)
+        if len(parts) != 4:
+            return None
+        d_pid, d_stat, d_etime, command = parts
+        if d_pid != str(pid) or not d_stat or d_stat.startswith('Z'):
+            continue
+        prefixes = [comm_clean] + [p for p in sorted_expected if p != comm_clean]
+        rest = _strip_viewer_command_prefix(command, prefixes)
+        if not rest:
+            continue
+        tokens = rest.split()
+        if not tokens or tokens[-1] != target:
+            continue
+        matches.append({
+            'pid': pid,
+            'comm': comm_clean,
+            'etime_sec': _parse_etime_seconds(d_etime),
+            'args': tokens[:-1],
+            'clipboard_mode': _parse_tigervnc_clipboard_mode(tokens[:-1]),
+        })
+    return matches
+
+
+def _verify_tigervnc_pid_for_signal(pid: int, viewer: Path, vnc_port: int) -> str:
+    """Re-verify pid before SIGTERM. Returns 'match', 'dead', 'other', or 'uncertain'."""
+    expected_paths = _expected_viewer_paths(viewer)
+    target = f'127.0.0.1::{vnc_port}'
+    env = _ps_clean_env()
+    try:
+        comm_res = subprocess.run(
+            ['/bin/ps', '-ww', '-o', 'pid=,uid=,stat=,comm=', '-p', str(pid)],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=3, env=env,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return 'uncertain'
+    if comm_res.returncode != 0:
+        return 'dead' if _pid_is_esrch(pid) else 'uncertain'
+    comm_lines = [ln.strip() for ln in comm_res.stdout.splitlines() if ln.strip()]
+    if not comm_lines:
+        return 'dead' if _pid_is_esrch(pid) else 'uncertain'
+    c_parts = comm_lines[0].split(None, 3)
+    if len(c_parts) != 4 or c_parts[0] != str(pid):
+        return 'uncertain'
+    if c_parts[1] != str(os.getuid()):
+        return 'other'
+    if not c_parts[2] or c_parts[2].startswith('Z'):
+        return 'dead'
+    comm_clean = c_parts[3].strip()
+    if not _match_comm_path(comm_clean, expected_paths):
+        return 'other'
+
+    try:
+        cmd_res = subprocess.run(
+            ['/bin/ps', '-ww', '-o', 'pid=,stat=,command=', '-p', str(pid)],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=3, env=env,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return 'uncertain'
+    if cmd_res.returncode != 0:
+        return 'dead' if _pid_is_esrch(pid) else 'uncertain'
+    cmd_lines = [ln.strip() for ln in cmd_res.stdout.splitlines() if ln.strip()]
+    if not cmd_lines:
+        return 'dead' if _pid_is_esrch(pid) else 'uncertain'
+    d_parts = cmd_lines[0].split(None, 2)
+    if len(d_parts) != 3 or d_parts[0] != str(pid):
+        return 'uncertain'
+    if not d_parts[1] or d_parts[1].startswith('Z'):
+        return 'dead'
+    sorted_expected = sorted(expected_paths, key=len, reverse=True)
+    prefixes = [comm_clean] + [p for p in sorted_expected if p != comm_clean]
+    rest = _strip_viewer_command_prefix(d_parts[2], prefixes)
+    if not rest:
+        return 'other'
+    tokens = rest.split()
+    return 'match' if (tokens and tokens[-1] == target) else 'other'
+
+
+def _tigervnc_has_established_connection(pid: int, vnc_port: int) -> bool:
+    """Return True iff pid currently holds an ESTABLISHED TCP socket to 127.0.0.1:<vnc_port>."""
+    try:
+        res = subprocess.run(
+            ['/usr/sbin/lsof', '-nP', '-a', '-p', str(pid),
+             f'-iTCP@127.0.0.1:{vnc_port}', '-sTCP:ESTABLISHED', '-Fn'],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=3,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    if res.returncode != 0:
+        return False
+    lines = res.stdout.splitlines()
+    suffix = f'->127.0.0.1:{vnc_port}'
+    return f'p{pid}' in lines and any(ln.startswith('n') and ln.endswith(suffix) for ln in lines)
+
+
+def _is_process_alive(
+    pid: int,
+    tracked: dict[int, object] | None = None,
+    tracked_lock: threading.Lock | None = None,
+) -> bool:
+    """Zombie-safe liveness probe: returns False for exited or zombie ('Z*') processes."""
+    if type(pid) is not int or pid <= 1:
+        return False
+    if tracked is not None:
+        if tracked_lock is not None:
+            with tracked_lock:
+                proc = tracked.get(pid)
+        else:
+            proc = tracked.get(pid)
+        if proc is not None:
+            poll = getattr(proc, 'poll', None)
+            if callable(poll) and poll() is not None:
+                if tracked_lock is not None:
+                    with tracked_lock:
+                        if tracked.get(pid) is proc:
+                            tracked.pop(pid, None)
+                elif tracked.get(pid) is proc:
+                    tracked.pop(pid, None)
+                # Fall through to ps so a reused live PID is never treated as dead.
+    try:
+        res = subprocess.run(
+            ['/bin/ps', '-ww', '-o', 'stat=', '-p', str(pid)],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=2, env=_ps_clean_env(),
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        try:
+            os.kill(pid, 0)
+            return True
+        except OSError as exc:
+            return exc.errno != errno.ESRCH
+    if res.returncode != 0:
+        return not _pid_is_esrch(pid)
+    stat_s = res.stdout.strip()
+    if not stat_s:
+        return not _pid_is_esrch(pid)
+    if stat_s.startswith('Z'):
+        if tracked is not None:
+            if tracked_lock is not None:
+                with tracked_lock:
+                    tracked.pop(pid, None)
+            else:
+                tracked.pop(pid, None)
+        return False
+    return True
+
+
+def _focus_and_verify_tigervnc(pid: int, viewer: Path) -> bool:
+    """Bring pid to front and verify frontmost + on-screen layer-0 window in an isolated subprocess."""
+    if type(pid) is not int or pid <= 1 or not sys.executable:
+        return False
+    real_viewer = os.path.realpath(str(viewer))
+    try:
+        res = subprocess.run(
+            [sys.executable, '-I', '-S', '-B', '-c', _FOCUS_AND_VERIFY_SCRIPT, str(pid), real_viewer],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5, env=_isolated_python_env(),
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return res.returncode == 0 and res.stdout.strip() == 'OK'
+
+
+def _terminate_verified_viewers(
+    pids: list[int],
+    viewer: Path,
+    vnc_port: int,
+    tracked: dict[int, object] | None = None,
+    timeout_s: float = 1.5,
+    tracked_lock: threading.Lock | None = None,
+) -> bool:
+    """Re-verify and SIGTERM each matching viewer PID; return True iff all exited within timeout_s."""
+    seen: set[int] = set()
+    watch_pids: list[int] = []
+    uncertain = False
+    for pid in pids:
+        if pid in seen or type(pid) is not int or pid <= 1:
+            continue
+        seen.add(pid)
+        if not _is_process_alive(pid, tracked, tracked_lock):
+            continue
+        state = _verify_tigervnc_pid_for_signal(pid, viewer, vnc_port)
+        if state in ('dead', 'other'):
+            continue
+        if state != 'match':
+            uncertain = True
+            continue
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            continue
+        except PermissionError:
+            watch_pids.append(pid)
+            continue
+        watch_pids.append(pid)
+
+    deadline = time.monotonic() + max(0.0, timeout_s)
+    while watch_pids and time.monotonic() < deadline:
+        watch_pids = [p for p in watch_pids if _is_process_alive(p, tracked, tracked_lock)]
+        if not watch_pids:
+            break
+        time.sleep(0.05)
+    still_alive = [p for p in watch_pids if _is_process_alive(p, tracked, tracked_lock)]
+    return (not uncertain) and (not still_alive)
+
+
+def _open_tigervnc(viewer: Path, port: int, password: str, *, clipboard_enabled: bool = True) -> subprocess.Popen:
     # TigerVNC's PasswordFile format is one obfuscated eight-byte DES block.
     # Pass it through an anonymous pipe, never a disk file, clipboard or argv.
     clip_flag = '1' if clipboard_enabled else '0'
@@ -203,6 +704,7 @@ def _open_tigervnc(viewer: Path, port: int, password: str, *, clipboard_enabled:
                 start_new_session=True,
             )
         _reap_process(proc)
+        return proc
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         raise DebianControllerError('无法启动 TigerVNC 桌面连接', 'open_vnc_failed', 500) from exc
 
@@ -224,6 +726,21 @@ class DebianController:
         self.lock = threading.RLock()
         self.operations: dict[str, dict] = {}
         self.errors: dict[str, str] = {}
+        self._viewer_procs: dict[int, object] = {}
+        self._viewer_procs_lock = threading.Lock()
+
+    def _record_viewer_proc(self, proc: object) -> None:
+        if proc is None:
+            return
+        pid = getattr(proc, 'pid', None)
+        with self._viewer_procs_lock:
+            for old_pid in list(self._viewer_procs):
+                old_proc = self._viewer_procs.get(old_pid)
+                poll = getattr(old_proc, 'poll', None)
+                if callable(poll) and poll() is not None:
+                    self._viewer_procs.pop(old_pid, None)
+            if type(pid) is int and pid > 1:
+                self._viewer_procs[pid] = proc
 
     def _emit(self, vm: str, action: str, message: str, level: str = 'info') -> None:
         if callable(self._event_cb):
@@ -735,6 +1252,8 @@ class DebianController:
 
         with self.lock:
             if name in self.operations:
+                if act == 'open-vnc' and self.operations[name].get('action') == 'open-vnc':
+                    return {'ok': True, 'viewer': 'tigervnc', 'reused': True, 'message': '桌面窗口正在打开，请稍候'}
                 raise DebianControllerError('此 VM 正在执行操作', 'busy', 409)
             self.operations[name] = {'action': 'create', 'started_at': _now_iso()}
 
@@ -1032,6 +1551,8 @@ class DebianController:
             entry = self._require_entry(name)
             vm_id = entry['vm_id']
             if name in self.operations:
+                if act == 'open-vnc' and self.operations[name].get('action') == 'open-vnc':
+                    return {'ok': True, 'viewer': 'tigervnc', 'reused': True, 'message': '桌面窗口正在打开，请稍候'}
                 raise DebianControllerError('此 VM 正在执行操作', 'busy', 409)
             vm_state, status, pid = self._live_state(vm_id)
 
@@ -1134,12 +1655,66 @@ class DebianController:
                     raise DebianControllerError(str(exc), exc.code, exc.status) from None
                 clip_eff = _effective_clipboard(status, True)
                 eff_clip = clip_eff if clip_eff is not None else (entry.get('clipboard_enabled', True) is not False)
-                if eff_clip:
-                    _open_tigervnc(viewer, vnc_port, password)
+                expected_clip_mode = 'enabled' if eff_clip else 'disabled'
+                existing_viewers = _find_tigervnc_viewers(viewer, vnc_port)
+                if existing_viewers is None:
+                    raise DebianControllerError(
+                        '无法确认已有桌面窗口状态，请稍后重试',
+                        'vnc_viewer_probe_failed', 503,
+                    )
+                clip_conflicts = [v for v in existing_viewers if v['clipboard_mode'] != expected_clip_mode]
+
+                if (len(existing_viewers) == 1 and not clip_conflicts
+                        and existing_viewers[0]['etime_sec'] is not None
+                        and existing_viewers[0]['etime_sec'] < 5):
+                    emit_args = (name, 'open-vnc', '桌面窗口正在打开，已复用当前 TigerVNC 连接')
+                    result = {'ok': True, 'viewer': 'tigervnc', 'reused': True, 'message': '桌面窗口正在打开，请稍候'}
                 else:
-                    _open_tigervnc(viewer, vnc_port, password, clipboard_enabled=False)
-                emit_args = (name, 'open-vnc', '已启动 TigerVNC 桌面连接')
-                result = {'ok': True, 'viewer': 'tigervnc', 'message': '已启动 TigerVNC，正在连接桌面'}
+                    reused_result: dict | None = None
+                    if existing_viewers and not clip_conflicts:
+                        connected = [
+                            v for v in existing_viewers
+                            if _tigervnc_has_established_connection(v['pid'], vnc_port)
+                        ]
+                        connected.sort(key=lambda v: (v['etime_sec'] is None, v['etime_sec'] or 0))
+                        for cand in connected:
+                            if _focus_and_verify_tigervnc(cand['pid'], viewer):
+                                extra_pids = [v['pid'] for v in existing_viewers if v['pid'] != cand['pid']]
+                                if extra_pids and not _terminate_verified_viewers(
+                                    extra_pids, viewer, vnc_port,
+                                    tracked=self._viewer_procs, tracked_lock=self._viewer_procs_lock,
+                                ):
+                                    raise DebianControllerError(
+                                        '旧的桌面窗口未能自动关闭，请先手动关闭旧的 TigerVNC 窗口后重试',
+                                        'vnc_viewer_busy', 409,
+                                    )
+                                emit_args = (name, 'open-vnc', '已复用并置前现有 TigerVNC 桌面窗口')
+                                reused_result = {
+                                    'ok': True, 'viewer': 'tigervnc', 'reused': True,
+                                    'message': '桌面窗口已打开，已为您置前显示',
+                                }
+                                break
+
+                    if reused_result is not None:
+                        result = reused_result
+                    else:
+                        if existing_viewers:
+                            all_pids = [v['pid'] for v in existing_viewers]
+                            if not _terminate_verified_viewers(
+                                all_pids, viewer, vnc_port,
+                                tracked=self._viewer_procs, tracked_lock=self._viewer_procs_lock,
+                            ):
+                                raise DebianControllerError(
+                                    '旧的桌面窗口未能自动关闭，请先手动关闭旧的 TigerVNC 窗口后重试',
+                                    'vnc_viewer_busy', 409,
+                                )
+                        if eff_clip:
+                            proc = _open_tigervnc(viewer, vnc_port, password)
+                        else:
+                            proc = _open_tigervnc(viewer, vnc_port, password, clipboard_enabled=False)
+                        self._record_viewer_proc(proc)
+                        emit_args = (name, 'open-vnc', '已启动 TigerVNC 桌面连接')
+                        result = {'ok': True, 'viewer': 'tigervnc', 'reused': False, 'message': '已启动 TigerVNC，正在连接桌面'}
             elif act == 'copy-vnc-password':
                 try:
                     password = dreg.read_vnc_password(self.state_dir, vm_id)
