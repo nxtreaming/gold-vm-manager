@@ -93,10 +93,10 @@ def package_app(output, private_build_root):
     portable_receipts={host_tools.HELPERS_PORTABLE_RECEIPT:hashlib.sha256(raw).hexdigest()}
     info={
         'CFBundleName':'Gold VM Manager','CFBundleDisplayName':'Gold VM 管理器',
-        'CFBundleIdentifier':'local.gold.vm-manager','CFBundleVersion':'26',
+        'CFBundleIdentifier':'local.gold.vm-manager','CFBundleVersion':'27',
         'CFBundleIconFile':'AppIcon',
         'LSApplicationCategoryType':'public.app-category.developer-tools',
-        'CFBundleShortVersionString':'1.7.11','CFBundleExecutable':'GoldVMManager',
+        'CFBundleShortVersionString':'1.7.12','CFBundleExecutable':'GoldVMManager',
         'CFBundlePackageType':'APPL','LSMinimumSystemVersion':'14.0',
         'NSHighResolutionCapable':True,
         'NSAppTransportSecurity':{'NSAllowsLocalNetworking':True},

@@ -28,7 +28,7 @@ import urllib.request
 import uuid
 
 _HEX_RE = re.compile(r'^[0-9a-f]+$')
-USER_AGENT = 'GoldVMManager/1.7.11'
+USER_AGENT = 'GoldVMManager/1.7.12'
 
 import managed_registry as registry
 import platform_compat as pcompat
