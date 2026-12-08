@@ -45,12 +45,13 @@
     proxy_preflight_failed: '本机代理端口测试未通过。请确认代理软件已启动，且填的是 HTTP/混合端口（不是 SOCKS 端口）。',
     proxy_port_not_listening: '该本地端口未监听或连接被拒绝。请确认代理软件已开启，并在其设置中查看正确的本地 HTTP/混合端口号。',
     proxy_not_http_protocol: '端口已监听，但它不是 HTTP 代理协议（很可能是 SOCKS5 端口，如 1082）。请改填代理软件的 HTTP 或混合端口（如 7897 / 7890 / 1087）。',
-    proxy_connect_timeout: '本地代理端口响应超时。请确认填写的是 HTTP/混合端口，代理软件未卡死，或切换节点后重试。',
-    proxy_http_rejected: '本地 HTTP 代理拒绝了 CONNECT 请求。请检查当前代理节点是否可用，或确认代理未强制要求用户名密码认证。',
+    proxy_connect_timeout: '连接本地代理端口超时。请检查本机防火墙或代理软件监听设置。',
+    proxy_response_timeout: '端口已监听，但 12 秒内未返回 HTTP 代理响应（疑似填成了 SOCKS5 端口或代理卡死）。请改填 HTTP/混合端口或重启代理软件。',
+    proxy_http_rejected: '本地 HTTP 代理拒绝了 CONNECT 请求。请检查代理认证设置、代理端口类型或切换可用节点后重试。',
     golden_build_timeout: '下载或安装耗时超过上限。请点「重新准备」，填写本机代理软件的 HTTP 端口（如 7897 / 7890）或选择国内镜像源后重试。',
     golden_build_stalled: '准备过程长时间无网络或安装进展。请点「重新准备」，检查代理端口与节点连通性后重试。',
     debian_download_failed: 'Debian 13 系统镜像下载失败。请点「重新准备」，尝试切换国内镜像源（如中科大/南大）或填写代理端口后重试。',
-    debian_disk_write_failed: '写入本地磁盘缓存失败，请检查 Mac 剩余磁盘空间后重试。',
+    debian_disk_write_failed: '写入本地磁盘缓存失败，请检查本机剩余磁盘空间后重试。',
   };
 
   const BUILD_PROXY_STORAGE_KEY = 'gold-debian-build-proxy-port';

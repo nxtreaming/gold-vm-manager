@@ -961,6 +961,9 @@ class WindowsQemuCommandBuilderAndClosureTests(unittest.TestCase):
                         pid = info.get('pid')
                         if isinstance(pid, int) and pid > 4:
                             pcompat.terminate_pid(pid)
+                            deadline = time.monotonic() + 2.0
+                            while time.monotonic() < deadline and pcompat.pid_alive(pid):
+                                time.sleep(0.05)
                     except Exception:
                         pass
 

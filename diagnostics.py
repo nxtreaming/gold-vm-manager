@@ -88,9 +88,9 @@ _EXPORT_ZIP_NAME_RE = re.compile(r'^GoldVMManager-Diagnostics-\d{8}-\d{6}-[0-9a-
 _ANSI_ESCAPE_RE = re.compile(r'\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)')
 _CTRL_CHARS_RE = re.compile(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]')
 
-_PEM_BEGIN_RE = re.compile(r'-----BEGIN (?:[A-Z0-9]+ )*(?:PRIVATE KEY|SSH SIGNATURE)-----')
-_PEM_END_RE = re.compile(r'-----END (?:[A-Z0-9]+ )*(?:PRIVATE KEY|SSH SIGNATURE)-----')
-_BASE64_BODY_LINE_RE = re.compile(r'^[A-Za-z0-9+/=_-]{16,256}$')
+_PEM_BEGIN_RE = re.compile(r'-----BEGIN (?:(?:[A-Z0-9]+ )*(?:PRIVATE KEY|PGP PRIVATE KEY BLOCK)|SSH SIGNATURE)-----')
+_PEM_END_RE = re.compile(r'-----END (?:(?:[A-Z0-9]+ )*(?:PRIVATE KEY|PGP PRIVATE KEY BLOCK)|SSH SIGNATURE)-----')
+_BASE64_BODY_LINE_RE = re.compile(r'^[A-Za-z0-9+/=_-]{4,256}$')
 
 _WIN_USER_PATH_RE = re.compile(
     r'''(?i)(?:file:///)?(?:[A-Z]:(?:\\\\|\\|/)|(?:\\\\\\\\|\\\\)[^\\/\s"'<>|*?]+(?:\\\\|\\)[^\\/\s"'<>|*?]+(?:\\\\|\\))(?:Users|Documents and Settings)(?:\\\\|\\|/)[^\\/\r\n"'`,;}\]:*?<>|]+'''
@@ -108,17 +108,20 @@ _URL_QUERY_RE = re.compile(r'''(https?://[^\s"'<>?#]+)[?#][^\s"'<>]+''')
 _BEARER_RE = re.compile(r'(?i)\bBearer[ \t]+[A-Za-z0-9._~+/=-]{8,}')
 _HEADER_SECRET_RE = re.compile(r'(?i)\b(Authorization|Proxy-Authorization|Cookie|Set-Cookie)[ \t]*:[ \t]*[^\r\n]+')
 
-# Anchored linear-time credential key=value / JSON / YAML matcher (handles escaped JSON quotes & quoted values).
-# Short terms `auth` and `sig` are boundary-guarded so `author:`, `design:`, `signal=`, `SIGTERM:` are preserved.
+# Anchored strictly-bounded linear-time credential key=value / JSON / YAML matcher.
+# Short terms `auth`, `sig`, `pwd`, `pass` are boundary-guarded so `author:`, `design:`, `signal=`, `SIGTERM:`, `passed:` are preserved.
+_YAML_LINE_SECRET_RE = re.compile(
+    r'''(?i)^([ \t]*(?:-[ \t]+)?(?:password|passwd|passphrase|secret|token|api[_-]?key|private[_-]?key|pre[_-]?shared[_-]?key|psk)[ \t]*:[ \t]+)(?![\w.-]{1,48}:(?:[ \t]|$))[^"'\r\n]+$'''
+)
 _CRED_KV_RE = re.compile(
     r'''(?i)(?<![\w.-])(\\{0,2}["']?(?:'''
-    r'''[\w.-]*(?:token|secret|passw(?:or)?d|passwd|api[_-]?key|private[_-]?key|pre[_-]?shared[_-]?key|psk|uuid|signature|hmac|cookie|credential)[\w.-]*'''
-    r'''|(?:[\w.-]*[_-])?(?:auth(?:[_-]?str)?|sig)(?:[_-][\w.-]*)?'''
-    r''')\\{0,2}["']?[ \t]*[:=][ \t]*)(?:\\"(?:[^"\\]|\\.)*\\"(?![ \t]*[:=])|"(?:[^"\\]|\\.)*"(?![ \t]*[:=])|'(?:[^'\\]|\\.)*'(?![ \t]*[:=])|(?![\w.-]+(?:[:](?:[ \t]|$)|=(?![=\s&"'`,;}\]]|$)))[^\s&"'`,;}\]{[]+)'''
+    r'''[\w.-]{0,48}(?:token|secret|passw(?:or)?d|passwd|passphrase|api[_-]?key|private[_-]?key|pre[_-]?shared[_-]?key|psk|uuid|signature|hmac|cookie|credential)[\w.-]{0,48}'''
+    r'''|(?:[\w.-]{0,48}[_-])?(?:auth(?:[_-]?str)?|sig|pwd|pass)(?:[_-][\w.-]{0,48})?'''
+    r''')\\{0,2}["']?[ \t]*[:=][ \t]*)(?:\\"(?:[^"\\]|\\.)*\\"(?![ \t]*[:=])|"(?:[^"\\]|\\.)*"(?![ \t]*[:=])|'(?:[^'\\]|\\.)*'(?![ \t]*[:=])|(?![\w.-]{1,48}:(?:[ \t]|$))[^\s"'`]+)'''
 )
 
 _CLI_FLAG_SECRET_RE = re.compile(
-    r'''(?i)(?<![\w-])(--?[\w-]*(?:password|passwd|token|secret|api[_-]?key|psk)[\w-]*[ \t]+)(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\s"'`]+)'''
+    r'''(?i)(?<![\w-])(--[\w-]{0,32}(?:password|passwd|passphrase|pass|pwd|token|secret|api[_-]?key|key|psk)[\w-]{0,16}[ \t]+)(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\s"'`]+)'''
 )
 _CURL_USER_FLAG_RE = re.compile(r'''(?i)(?<![\w-])(-u[ \t]+)[^\s:]+:[^\s"'`]+''')
 
@@ -128,9 +131,16 @@ _KNOWN_SECRET_PREFIX_RE = re.compile(
     r'\b(?:sk-ant-[A-Za-z0-9_-]{12,}|sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9_]{16,}|AIza[0-9A-Za-z_-]{20,}|glpat-[A-Za-z0-9_-]{16,}|npm_[A-Za-z0-9]{20,}|hf_[A-Za-z0-9]{20,})\b'
 )
 _EMAIL_RE = re.compile(r'\b[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,128}\.[A-Za-z]{2,24}\b')
-_HIGH_ENTROPY_RE = re.compile(r'(?<![A-Za-z0-9_+/-])[A-Za-z0-9_+/-]{36,128}={0,2}(?![A-Za-z0-9_+/=-])')
+# Exclude `/` from general high-entropy charset so APT mirror URLs and filesystem paths stay readable;
+# allow unbounded length (`{36,}`) so bare JWT payloads/signatures (>128 chars) are fully redacted.
+_HIGH_ENTROPY_RE = re.compile(r'(?<![A-Za-z0-9_+-])[A-Za-z0-9_+-]{36,}={0,2}(?![A-Za-z0-9_+=-])')
+_BASE64_PADDED_KEY_RE = re.compile(r'(?<![A-Za-z0-9_+/-])[A-Za-z0-9_+/-]{38,}={1,2}(?![A-Za-z0-9_+/=-])')
 _PURE_HEX_64_RE = re.compile(r'^[0-9a-fA-F]{64}$')
 _UUID_LIKE_RE = re.compile(r'^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$')
+_ISO_TS_RE = re.compile(r'^[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9:.+-Z]{5,30}$')
+_ACTION_RE = re.compile(r'^[A-Za-z0-9_.:-]{1,64}$')
+_COUNTER_KEY_RE = re.compile(r'^[a-z0-9_.]{1,64}$')
+_ALLOWED_EVENT_LEVELS = frozenset(('debug', 'info', 'warn', 'warning', 'error'))
 
 _USERNAME_STOPWORDS = frozenset((
     'root', 'admin', 'administrator', 'user', 'users', 'home', 'local', 'gold', 'golduser',
@@ -449,6 +459,7 @@ def redact_text(
     *,
     home_dir: Path | None = None,
     username: str | None = None,
+    deadline: float | None = None,
 ) -> str:
     """Multi-stage linear-time redactor for diagnostic logs and structured text."""
     if not text:
@@ -458,7 +469,7 @@ def redact_text(
     cleaned = _ANSI_ESCAPE_RE.sub('', cleaned)
     cleaned = _CTRL_CHARS_RE.sub('', cleaned)
 
-    # 2. Line-by-line PEM / SSHSIG state machine (handles complete, head-only, and tail-only blocks in O(N))
+    # 2. Line-by-line PEM / SSHSIG / PGP state machine (handles complete, head-only, and tail-only blocks in O(N))
     raw_lines = cleaned.split('\n')
     lines = _strip_pem_and_sshsig_lines(raw_lines)
 
@@ -475,7 +486,10 @@ def redact_text(
         user_re = re.compile(r'(?<![A-Za-z0-9_])' + re.escape(username) + r'(?![A-Za-z0-9_])')
 
     redacted_lines: list[str] = []
-    for line in lines:
+    for idx, line in enumerate(lines):
+        if deadline is not None and (idx & 63) == 0 and time.monotonic() > deadline:
+            redacted_lines.append('[TRUNCATED_TIME_BUDGET]')
+            break
         # 3. Hard cap single line BEFORE regex passes to prevent ReDoS / binary bloat
         if len(line) > SINGLE_LINE_MAX_CHARS:
             line = line[:SINGLE_LINE_MAX_CHARS] + ' [TRUNCATED_LINE]'
@@ -496,9 +510,11 @@ def redact_text(
         line = _URL_SUB_PATH_RE.sub(r'\1[REDACTED_PATH_TOKEN]', line)
         line = _URL_QUERY_RE.sub(r'\1?[REDACTED_QUERY]', line)
 
-        # 6. Headers, Bearer, KV credentials, CLI flags, Order/License IDs, Known keys, Emails, High-entropy fallback
+        # 6. Headers, Bearer, standalone YAML secret line, KV credentials, CLI flags, Order/License IDs, Known keys, Emails, High-entropy fallback
         line = _HEADER_SECRET_RE.sub(r'\1: [REDACTED]', line)
         line = _BEARER_RE.sub('Bearer [REDACTED]', line)
+        if '=' not in line:
+            line = _YAML_LINE_SECRET_RE.sub(r'\1[REDACTED]', line)
         line = _CRED_KV_RE.sub(r'\1[REDACTED]', line)
         line = _CLI_FLAG_SECRET_RE.sub(r'\1[REDACTED]', line)
         line = _CURL_USER_FLAG_RE.sub(r'\1[REDACTED]', line)
@@ -506,6 +522,7 @@ def redact_text(
         line = _LICENSE_ID_RE.sub('[REDACTED_LICENSE_ID]', line)
         line = _KNOWN_SECRET_PREFIX_RE.sub('[REDACTED_SECRET]', line)
         line = _EMAIL_RE.sub('[EMAIL_REDACTED]', line)
+        line = _BASE64_PADDED_KEY_RE.sub(_replace_high_entropy, line)
         line = _HIGH_ENTROPY_RE.sub(_replace_high_entropy, line)
 
         redacted_lines.append(line)
@@ -714,12 +731,21 @@ def _collect_events_jsonl(
             continue
         if not isinstance(obj, dict):
             continue
+        raw_time = obj.get('time') or obj.get('ts')
+        clean_time = raw_time if (isinstance(raw_time, str) and _ISO_TS_RE.fullmatch(raw_time)) else ''
+        raw_action = obj.get('action')
+        clean_action = raw_action if (isinstance(raw_action, str) and _ACTION_RE.fullmatch(raw_action)) else 'unknown'
+        raw_level = str(obj.get('level') or 'info').lower()
+        clean_level = raw_level if raw_level in _ALLOWED_EVENT_LEVELS else 'info'
+        raw_msg = str(obj.get('message') or '')
+        # Redact BEFORE truncating so tokens spanning char 512 cannot leave an unredacted prefix (P2-4)
+        clean_msg = redact_text(raw_msg, home_dir=home_dir, username=username)[:512]
         clean_ev = {
-            'time': str(obj.get('time') or obj.get('ts') or '')[:40],
+            'time': clean_time,
             'vm': _anonymize_vm_name(obj.get('vm')),
-            'action': str(obj.get('action') or '')[:64],
-            'level': str(obj.get('level') or 'info')[:16],
-            'message': redact_text(str(obj.get('message') or '')[:512], home_dir=home_dir, username=username),
+            'action': clean_action,
+            'level': clean_level,
+            'message': clean_msg,
         }
         out_lines.append(json.dumps(clean_ev, ensure_ascii=False, separators=(',', ':')))
     text = '\n'.join(out_lines) + ('\n' if out_lines else '')
@@ -760,9 +786,10 @@ def _collect_download_diagnostics(
                 continue
             if ev.get('component') not in ALLOWED_COMPONENTS or ev.get('stage') not in ALLOWED_STAGES:
                 continue
+            raw_ts = ev.get('ts')
             clean_ev = {
                 'schema': SCHEMA_VERSION,
-                'ts': str(ev.get('ts') or '')[:40],
+                'ts': raw_ts if (isinstance(raw_ts, str) and _ISO_TS_RE.fullmatch(raw_ts)) else '',
                 'component': ev['component'],
                 'stage': ev['stage'],
                 'mirror_key': ev.get('mirror_key') if isinstance(ev.get('mirror_key'), str) and _MIRROR_KEY_RE.fullmatch(ev['mirror_key']) else None,
@@ -827,17 +854,19 @@ def _read_golden_build_summary(state_dir: Path) -> tuple[dict | None, str | None
     pstats = data.get('packet_stats')
     if isinstance(pstats, dict) and isinstance(pstats.get('counters'), dict):
         for k, v in pstats['counters'].items():
-            if isinstance(k, str) and len(k) <= 64 and type(v) is int:
+            if isinstance(k, str) and _COUNTER_KEY_RE.fullmatch(k) and type(v) is int:
                 counters_clean[k] = v
 
     raw_err = data.get('error')
     err_clean = _clean_code(raw_err) if raw_err is not None else None
+    raw_phase = data.get('phase')
+    phase_clean = raw_phase if (isinstance(raw_phase, str) and _ERROR_CODE_RE.fullmatch(raw_phase)) else None
     raw_mirror = data.get('apt_mirror')
     mirror_clean = raw_mirror if (isinstance(raw_mirror, str) and _MIRROR_KEY_RE.fullmatch(raw_mirror)) else None
 
     summary = {
         'job_id_prefix': job_prefix[:8] if job_prefix else None,
-        'phase': str(data.get('phase') or '')[:32] or None,
+        'phase': phase_clean,
         'error': err_clean,
         'progress': data.get('progress') if isinstance(data.get('progress'), (int, float)) else None,
         'apt_mirror': mirror_clean,
@@ -919,10 +948,22 @@ def _select_log_files(
                 chosen_job = p8
 
     if chosen_job is not None:
-        for kind in ('build', 'serial', 'gvproxy'):
-            item = tagged_by_job.get(chosen_job, {}).get(kind)
-            if item is not None:
-                selected.append((f'logs/{item[1].name}', item[1], 'build'))
+        tagged_group = tagged_by_job.get(chosen_job)
+        if tagged_group is None:
+            # P2-6: When fallback chose an 8-char stderr prefix, match corresponding full job tag by prefix
+            prefix8 = chosen_job[:8]
+            best_group_mtime = -1.0
+            for jkey, kinds in tagged_by_job.items():
+                if jkey.startswith(prefix8):
+                    gm = max(v[0] for v in kinds.values())
+                    if gm > best_group_mtime:
+                        best_group_mtime = gm
+                        tagged_group = kinds
+        if tagged_group:
+            for kind in ('build', 'serial', 'gvproxy'):
+                item = tagged_group.get(kind)
+                if item is not None:
+                    selected.append((f'logs/{item[1].name}', item[1], 'build'))
         err_item = stderr_by_prefix8.get(chosen_job[:8])
         if err_item is not None:
             selected.append((f'logs/{err_item[1].name}', err_item[1], 'build'))
@@ -949,8 +990,8 @@ def _build_readme_text(saved_location: str) -> str:
         '   - 访问令牌 (server.json)、代理与 Clash 节点配置 (vpn/*.yaml)、共享目录配置 (config.json)\n'
         '   - 许可证文件 (*.gvmlic)、虚拟机磁盘镜像、共享文件夹内容、本机主机名\n\n'
         '3. 隐私与发送提示 / Privacy notice:\n'
-        '   - 本文件由程序自动脱敏，但仍请在发送前自行打开检查。\n'
-        '   - 已知未脱敏项：日志中可能残留公开域名或节点主机名，不含密码/令牌/用户目录名。\n'
+        '   - 本文件由程序尽力自动脱敏常见密码、令牌与用户目录名，发送前仍请自行打开复查。\n'
+        '   - 已知未脱敏项：日志中可能残留公开域名或节点主机名，以及非标准格式的自定义自由文本。\n'
         '   - 导出过程执行了一次针对 deb.debian.org 的只读 DNS 解析以检测 Fake-IP 状态。\n'
         '   - 请只发送这一个 ZIP 文件，不要发送整个文件夹。\n'
         '   - 若保存于桌面且已开启 iCloud / OneDrive 桌面同步，该文件可能会同步至您的云盘；\n'
@@ -1256,9 +1297,10 @@ def export_diagnostics_bundle(
         zip_bytes = _assemble_zip('desktop')
         try:
             zip_path, st_final = _write_exclusive_zip(target_dir, zip_bytes, is_private_dir=False)
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             saved_location = 'private'
-            fallback_reason = f'desktop_write_errno_{exc.errno}' if exc.errno else 'desktop_write_failed'
+            err_no = getattr(exc, 'errno', None)
+            fallback_reason = f'desktop_write_errno_{err_no}' if err_no else 'desktop_write_failed'
 
     if zip_path is None:
         priv_dir = _ensure_private_diagnostics_dir(h_dir, private_dir_override=private_dir_override)

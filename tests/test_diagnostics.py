@@ -74,6 +74,16 @@ class TestDiagnosticsRedactionAndSecurity(unittest.TestCase):
             ('url_query', 'https://goldvmmanager.com/api/files?sig=QuerySigSecret77&exp=9999', b'QuerySigSecret77'),
             ('known_sk_key', 'key sk-ant-SecretAnthropicKey1234567890', b'SecretAnthropicKey1234567890'),
             ('high_entropy', 'rawToken AbCdEf0123456789_XyZ+/9876543210QpRsTuVw=', b'AbCdEf0123456789_XyZ+/9876543210QpRsTuVw'),
+            ('bare_long_jwt', 'eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.' + ('AbCdEf0123456789XyZ' * 10) + '.' + ('SigPayload9876543210' * 18), b'AbCdEf0123456789XyZ'),
+            ('kv_eq_in_val', 'password=abc=def_eq_secret', b'abc=def_eq_secret'),
+            ('kv_brace_val', 'password={brace_secret_99}', b'brace_secret_99'),
+            ('kv_bracket_val', 'token=[bracket_secret_88]', b'bracket_secret_88'),
+            ('kv_comma_semi', 'password=ab,cd;ef_semi_secret', b'ef_semi_secret'),
+            ('kv_yaml_spaces', 'password: my multi word yaml secret', b'multi word yaml secret'),
+            ('kv_passphrase', 'passphrase=MyPassphrase_4455', b'MyPassphrase_4455'),
+            ('kv_pwd', 'pwd=MyShortPwd_6677', b'MyShortPwd_6677'),
+            ('cli_flag_key', 'tool --key MyCliKeyVal_9900 --run', b'MyCliKeyVal_9900'),
+            ('pgp_block', '-----BEGIN PGP PRIVATE KEY BLOCK-----\nPGP_BODY_SECRET_1234567890abcdef\n-----END PGP PRIVATE KEY BLOCK-----', b'PGP_BODY_SECRET_1234567890abcdef'),
             ('win_json_escaped_path', r'C:\\Users\\Alice Secret\\Desktop\\x.txt', b'Alice Secret'),
             ('win_83_short_path', r'D:\Users\ZHANGS~1\AppData\file.log', b'ZHANGS~1'),
             ('win_unc_path', r'\\fileserver\share\Users\BobSecret\docs\a.txt', b'BobSecret'),
@@ -93,8 +103,8 @@ class TestDiagnosticsRedactionAndSecurity(unittest.TestCase):
             for d in (fake_home, desktop, state_dir, logs_dir):
                 d.mkdir(parents=True, exist_ok=True)
 
-            # Build decoy payload across all 4 carriers
-            blob = '\n'.join(f'line-{name}: {val}' for name, val, _ in secrets_matrix) + '\n'
+            # Build decoy payload across all 4 carriers using neutral row prefixes (no keyword hints, P2-9)
+            blob = '\n'.join(val if '\n' in val or val.startswith('password: ') else f'row-{idx:02d} | {val}' for idx, (_, val, _) in enumerate(secrets_matrix)) + '\n'
             (state_dir / 'controller.log').write_text(blob, encoding='utf-8')
             ev_lines = [
                 json.dumps({'time': '2026-12-08T00:00:00Z', 'vm': 'secret-client-vm', 'action': 'test', 'level': 'error', 'message': val})
@@ -169,6 +179,44 @@ class TestDiagnosticsRedactionAndSecurity(unittest.TestCase):
         # Known 64-hex SHA-256 digest is NOT falsely redacted by high-entropy fallback
         sha = '3feded0b8521c8c1f71b880731c18b53f00df64162e114b7c6936474851da10a'
         self.assertIn(sha, diag.redact_text(f'sha256={sha}'))
+
+        # P1-2: APT mirror URLs and package file paths MUST remain fully readable (not eaten by high-entropy!)
+        apt_lines = (
+            'E: Failed to fetch https://mirrors.ustc.edu.cn/debian/pool/main/c/chromium/chromium_139.0.7258.127-1_arm64.deb  Connection timed out\n'
+            'Err:5 https://downloads.claude.ai/claude-desktop/apt/dists/stable/main/binary-arm64/Packages 502 Bad Gateway\n'
+            'Unpacking /var/cache/apt/archives/claude-desktop_1.0.0_arm64.deb ...\n'
+        )
+        apt_out = diag.redact_text(apt_lines)
+        self.assertIn('https://mirrors.ustc.edu.cn/debian/pool/main/c/chromium/chromium_139.0.7258.127-1_arm64.deb', apt_out)
+        self.assertIn('https://downloads.claude.ai/claude-desktop/apt/dists/stable/main/binary-arm64/Packages', apt_out)
+        self.assertIn('/var/cache/apt/archives/claude-desktop_1.0.0_arm64.deb', apt_out)
+
+        # P2-3: Adversarial keyword-flooded 4096-char lines must stay fast (< 0.5s for 64 lines)
+        adv = '\n'.join(['tokentoken' * 400, 'auth_auth_' * 400, 'a-sig-a-sig-' * 340] * 20)
+        t_adv = time.monotonic()
+        diag.redact_text(adv)
+        self.assertLess(time.monotonic() - t_adv, 0.5)
+
+    def test_build_logs_fallback_matches_8char_stderr_prefix(self):
+        """P2-6: When golden-build.json is absent and stderr is newest, build/serial/gvproxy still get collected."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            state_dir = root / 'state'
+            logs_dir = state_dir / 'logs'
+            logs_dir.mkdir(parents=True)
+            job_full = 'deadbeef1234567890abcdef'
+            for kind in ('build', 'serial', 'gvproxy'):
+                p = logs_dir / f'debian-golden-{job_full}-{kind}.log'
+                p.write_text(f'{kind} log\n', encoding='utf-8')
+                os.utime(p, (1000, 1000))
+            err_p = logs_dir / 'debian-golden-deadbeef-123456.log'
+            err_p.write_text('stderr newest\n', encoding='utf-8')
+            os.utime(err_p, (2000, 2000))
+            selected, chosen, matches_latest = diag._select_log_files(state_dir, latest_job_prefix=None, include_runtime_logs=False)
+            self.assertFalse(matches_latest)
+            self.assertEqual(chosen, 'deadbeef')
+            arcnames = {a for a, _, _ in selected}
+            self.assertEqual(len(arcnames), 4, arcnames)
 
     def test_build_logs_quota_and_runtime_logs_opt_in(self):
         """Latest 4 build logs must be included; runtime logs excluded unless include_runtime_logs=True."""
@@ -330,8 +378,8 @@ class TestDiagnosticsRedactionAndSecurity(unittest.TestCase):
             state_dir = Path(td)
             diag.configure_sink(state_dir)
             try:
-                with mock.patch.object(diag, 'pcompat', side_effect=RuntimeError('boom')):
-                    # record_download_event itself must catch and return False
+                with mock.patch.object(diag.pcompat, 'file_lock', side_effect=RuntimeError('boom')):
+                    # record_download_event itself must catch internal RuntimeError and return False (P2-9)
                     self.assertFalse(diag.record_download_event(component='debian_image', stage='error', state_dir=state_dir))
                 # Pre-flight invalid proxy port still raises DebianArtifactError('invalid_proxy_port')
                 with self.assertRaises(dart.DebianArtifactError) as ctx:
@@ -357,7 +405,7 @@ class TestDiagnosticsRedactionAndSecurity(unittest.TestCase):
             with mock.patch.object(manager, 'STATE_DIR', state_dir), \
                  mock.patch.object(manager, 'CONFIG_PATH', state_dir / 'config.json'), \
                  mock.patch.object(manager, 'HOME', fake_home), \
-                 mock.patch.object(diag, 'verify_and_reveal_export', return_value=True) as rev_mock, \
+                 mock.patch.object(diag.pcompat, 'reveal_file_in_file_manager', return_value=True) as rev_mock, \
                  mock.patch.object(diag, '_check_dns_fake_ip_suspected', return_value=False):
                 ctrl = manager.Controller()
                 token = 'test-token-diagnostics-0123456789'
@@ -423,10 +471,30 @@ class TestDiagnosticsRedactionAndSecurity(unittest.TestCase):
                         _post('/api/diagnostics/reveal', {'export_id': '0' * 32})
                     self.assertEqual(ctx404.exception.code, 404)
 
-                    # 7. Reveal with valid export_id -> 200
+                    # 7. Reveal with valid export_id -> 200 (real verify_and_reveal_export checks dev/ino/size!)
                     st_rev, data_rev = _post('/api/diagnostics/reveal', {'export_id': data['export_id']})
                     self.assertEqual(st_rev, 200)
                     self.assertTrue(data_rev['revealed'])
+
+                    # 8. Replacing exported ZIP with a new file (same size, different inode) -> reveal 404!
+                    ctrl._diagnostics_last_reveal_at = None
+                    rec_path = Path(ctrl._diagnostics_exports[data['export_id']]['path'])
+                    orig_bytes = rec_path.read_bytes()
+                    alt_path = rec_path.with_suffix('.alt')
+                    alt_path.write_bytes(orig_bytes)
+                    os.replace(str(alt_path), str(rec_path))
+                    with self.assertRaises(urllib.error.HTTPError) as ctx_swap:
+                        _post('/api/diagnostics/reveal', {'export_id': data['export_id']})
+                    self.assertEqual(ctx_swap.exception.code, 404)
+
+                    # 9. Concurrent busy lock -> 409 busy
+                    ctrl.diagnostics_lock.acquire()
+                    try:
+                        with self.assertRaises(urllib.error.HTTPError) as ctx409:
+                            _post('/api/diagnostics/export', {})
+                        self.assertEqual(ctx409.exception.code, 409)
+                    finally:
+                        ctrl.diagnostics_lock.release()
                 finally:
                     srv.shutdown()
                     srv.server_close()

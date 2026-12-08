@@ -510,7 +510,14 @@ class DebianBuilderFixesTests(unittest.TestCase):
         with patch.object(debian_builder.socket, 'create_connection', return_value=_TimeoutSock(b'')):
             with self.assertRaises(artifacts.DebianArtifactError) as ctx:
                 debian_builder._preflight_proxy_port(7897, timeout=1.0)
-            self.assertEqual(ctx.exception.code, 'proxy_connect_timeout')
+            self.assertEqual(ctx.exception.code, 'proxy_response_timeout')
+
+        bad_web = _FakeSock(b'HTTP/1.1 405 Method Not Allowed\r\n\r\n')
+        with patch.object(debian_builder.socket, 'create_connection', return_value=bad_web):
+            with self.assertRaises(artifacts.DebianArtifactError) as ctx:
+                debian_builder._preflight_proxy_port(8080)
+            self.assertEqual(ctx.exception.code, 'proxy_http_rejected')
+            self.assertIn('普通 Web', str(ctx.exception))
 
         with patch.object(debian_builder.socket, 'create_connection', side_effect=ConnectionRefusedError()):
             with self.assertRaises(artifacts.DebianArtifactError) as ctx:

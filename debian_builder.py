@@ -200,10 +200,10 @@ def _preflight_proxy_port(
         except (TimeoutError, socket.timeout) as exc:
             diag.record_download_event(
                 component='golden_build', stage='preflight', url_host='deb.debian.org', url_route='custom',
-                proxy_configured=True, proxy_port=proxy_port, error_code='proxy_connect_timeout', exc=exc,
+                proxy_configured=True, proxy_port=proxy_port, error_code='proxy_response_timeout', exc=exc,
             )
             raise artifacts.DebianArtifactError(
-                'proxy_connect_timeout',
+                'proxy_response_timeout',
                 f'端口 127.0.0.1:{proxy_port} 已监听，但在 {int(round(timeout))} 秒内未返回 HTTP 代理响应，请确认填的是 HTTP/混合端口且代理未卡死',
             ) from None
         except OSError as exc:
@@ -217,7 +217,7 @@ def _preflight_proxy_port(
             ) from None
 
         first_line = data.split(b'\r\n', 1)[0]
-        if re.match(rb'^HTTP/1\.[01]\s+200\b', first_line):
+        if re.match(rb'^HTTP/1\.[01]\s+2[0-9]{2}\b', first_line):
             return
         m_status = re.match(rb'^HTTP/1\.[01]\s+([1-5][0-9]{2})\b', first_line)
         if m_status:
@@ -227,10 +227,13 @@ def _preflight_proxy_port(
                 proxy_configured=True, proxy_port=proxy_port, http_status=status_code,
                 error_code='proxy_http_rejected',
             )
-            raise artifacts.DebianArtifactError(
-                'proxy_http_rejected',
-                f'本机 HTTP 代理 127.0.0.1:{proxy_port} 拒绝了 CONNECT 请求（HTTP {status_code}），请检查代理节点连通性或代理认证设置',
-            )
+            if status_code == 407:
+                msg = f'本机 HTTP 代理 127.0.0.1:{proxy_port} 要求代理认证（HTTP 407），请关闭本地代理认证或改用免认证本地混合端口'
+            elif status_code in (400, 404, 405, 501):
+                msg = f'端口 127.0.0.1:{proxy_port} 返回 HTTP {status_code}，不支持 HTTP CONNECT 代理协议（疑似填成了普通 Web 服务端口），请改填代理软件的 HTTP/混合端口'
+            else:
+                msg = f'本机 HTTP 代理 127.0.0.1:{proxy_port} 转发 CONNECT 请求失败（HTTP {status_code}），请检查代理节点连通性或切换节点后重试'
+            raise artifacts.DebianArtifactError('proxy_http_rejected', msg)
         diag.record_download_event(
             component='golden_build', stage='preflight', url_host='deb.debian.org', url_route='custom',
             proxy_configured=True, proxy_port=proxy_port, error_code='proxy_not_http_protocol',
@@ -1802,11 +1805,11 @@ def build_golden_template(
                 last_progress_sig = ('', '', -1)
                 blocked_since: float | None = None
                 failure_path = gvm_out / 'failed'
+                step_file = gvm_out / 'step.txt'
                 build_log_path = gvm_out / 'build.log'
                 while child.poll() is None and time.monotonic() < t_end and not is_cancelled():
                     if backend.poll() is not None:
                         raise artifacts.DebianArtifactError('gvproxy_exited', '构建网络后端 gvproxy 异常退出')
-                    step_file = gvm_out / 'step.txt'
                     now = time.monotonic()
                     if now - last_poll >= 1:
                         if failure_path.exists():
@@ -1939,7 +1942,7 @@ def build_golden_template(
                 if failure_path.exists():
                     raise _guest_failure(failure_path)
                 if child.returncode != 0 or not (gvm_out / 'BUILD_OK').is_file():
-                    raise _format_unmarked_failure(_guest_marker(step_path))
+                    raise _format_unmarked_failure(_guest_marker(step_file))
 
                 report('importing_golden', 95, '正在发布新代际 Debian 13 母镜像并原子切换')
                 meta = artifacts.import_golden_template(

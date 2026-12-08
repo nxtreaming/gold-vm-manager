@@ -81,6 +81,11 @@ class TestWindowsDiagnostics(unittest.TestCase):
             self.assertEqual(summary['app_version'], '1.7.13')
             self.assertEqual(len(summary['recent_download_errors']), 1)
 
+            # Unmodified file MUST pass verify_and_reveal_export (st_dev/st_ino/st_size parity on Windows fstat vs lstat)
+            with mock.patch.object(pcompat, 'reveal_file_in_file_manager', return_value=True) as m_ok:
+                self.assertTrue(diag.verify_and_reveal_export(rec))
+                m_ok.assert_called_once()
+
             # Mutating file size must cause verify_and_reveal_export to fail closed
             zip_path.write_bytes(zip_path.read_bytes() + b'x')
             with mock.patch.object(pcompat, 'reveal_file_in_file_manager', return_value=True) as m_rev:

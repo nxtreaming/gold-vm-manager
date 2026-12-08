@@ -247,10 +247,12 @@ class Controller:
 
         if not self.diagnostics_lock.acquire(blocking=False):
             raise AppError('正在导出诊断日志，请稍候', 'busy', 409)
+        attempted = False
         try:
             now_mono = time.monotonic()
             if self._diagnostics_last_export_at is not None and (now_mono - self._diagnostics_last_export_at) < 2.0:
                 raise AppError('导出过于频繁，请 2 秒后重试', 'rate_limited', 429)
+            attempted = True
             readiness = {}
             try:
                 dstate = self.debian.state()
@@ -279,7 +281,6 @@ class Controller:
                 )
             except OSError:
                 raise AppError('无法写入诊断日志压缩包，请检查磁盘空间与权限', 'diagnostics_export_failed', 500) from None
-            self._diagnostics_last_export_at = time.monotonic()
             self._diagnostics_exports[record['export_id']] = record
             while len(self._diagnostics_exports) > 10:
                 oldest_key = next(iter(self._diagnostics_exports))
@@ -289,6 +290,8 @@ class Controller:
             self.event('system', 'diagnostics_export', f"已导出脱敏诊断包：{public_info['filename']}")
             return public_info
         finally:
+            if attempted:
+                self._diagnostics_last_export_at = time.monotonic()
             self.diagnostics_lock.release()
 
     def reveal_diagnostics(self, payload):
