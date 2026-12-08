@@ -15,6 +15,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -22,131 +23,13 @@ import uuid
 import debian_artifacts as artifacts
 import debian_registry as dreg
 import managed_registry as registry
+import platform_compat as pcompat
 import process_identity
-
-
-# Standard FIPS 46-3 DES tables for RFC 6143 / TigerVNC PasswordFile obfuscation.
-# Zero external runtime dependencies (never requires /usr/bin/ruby or OpenSSL CLI).
-_VNC_DES_KEY = bytes.fromhex('e84ad660c4721ae0')
-
-_DES_IP = (
-    58, 50, 42, 34, 26, 18, 10, 2, 60, 52, 44, 36, 28, 20, 12, 4,
-    62, 54, 46, 38, 30, 22, 14, 6, 64, 56, 48, 40, 32, 24, 16, 8,
-    57, 49, 41, 33, 25, 17, 9, 1, 59, 51, 43, 35, 27, 19, 11, 3,
-    61, 53, 45, 37, 29, 21, 13, 5, 63, 55, 47, 39, 31, 23, 15, 7,
-)
-_DES_FP = (
-    40, 8, 48, 16, 56, 24, 64, 32, 39, 7, 47, 15, 55, 23, 63, 31,
-    38, 6, 46, 14, 54, 22, 62, 30, 37, 5, 45, 13, 53, 21, 61, 29,
-    36, 4, 44, 12, 52, 20, 60, 28, 35, 3, 43, 11, 51, 19, 59, 27,
-    34, 2, 42, 10, 50, 18, 58, 26, 33, 1, 41, 9, 49, 17, 57, 25,
-)
-_DES_PC1 = (
-    57, 49, 41, 33, 25, 17, 9, 1, 58, 50, 42, 34, 26, 18,
-    10, 2, 59, 51, 43, 35, 27, 19, 11, 3, 60, 52, 44, 36,
-    63, 55, 47, 39, 31, 23, 15, 7, 62, 54, 46, 38, 30, 22,
-    14, 6, 61, 53, 45, 37, 29, 21, 13, 5, 28, 20, 12, 4,
-)
-_DES_PC2 = (
-    14, 17, 11, 24, 1, 5, 3, 28, 15, 6, 21, 10,
-    23, 19, 12, 4, 26, 8, 16, 7, 27, 20, 13, 2,
-    41, 52, 31, 37, 47, 55, 30, 40, 51, 45, 33, 48,
-    44, 49, 39, 56, 34, 53, 46, 42, 50, 36, 29, 32,
-)
-_DES_SHIFTS = (1, 1, 2, 2, 2, 2, 2, 2, 1, 2, 2, 2, 2, 2, 2, 1)
-_DES_E = (
-    32, 1, 2, 3, 4, 5, 4, 5, 6, 7, 8, 9,
-    8, 9, 10, 11, 12, 13, 12, 13, 14, 15, 16, 17,
-    16, 17, 18, 19, 20, 21, 20, 21, 22, 23, 24, 25,
-    24, 25, 26, 27, 28, 29, 28, 29, 30, 31, 32, 1,
-)
-_DES_P = (
-    16, 7, 20, 21, 29, 12, 28, 17, 1, 15, 23, 26, 5, 18, 31, 10,
-    2, 8, 24, 14, 32, 27, 3, 9, 19, 13, 30, 6, 22, 11, 4, 25,
-)
-_DES_S = (
-    (14, 4, 13, 1, 2, 15, 11, 8, 3, 10, 6, 12, 5, 9, 0, 7,
-     0, 15, 7, 4, 14, 2, 13, 1, 10, 6, 12, 11, 9, 5, 3, 8,
-     4, 1, 14, 8, 13, 6, 2, 11, 15, 12, 9, 7, 3, 10, 5, 0,
-     15, 12, 8, 2, 4, 9, 1, 7, 5, 11, 3, 14, 10, 0, 6, 13),
-    (15, 1, 8, 14, 6, 11, 3, 4, 9, 7, 2, 13, 12, 0, 5, 10,
-     3, 13, 4, 7, 15, 2, 8, 14, 12, 0, 1, 10, 6, 9, 11, 5,
-     0, 14, 7, 11, 10, 4, 13, 1, 5, 8, 12, 6, 9, 3, 2, 15,
-     13, 8, 10, 1, 3, 15, 4, 2, 11, 6, 7, 12, 0, 5, 14, 9),
-    (10, 0, 9, 14, 6, 3, 15, 5, 1, 13, 12, 7, 11, 4, 2, 8,
-     13, 7, 0, 9, 3, 4, 6, 10, 2, 8, 5, 14, 12, 11, 15, 1,
-     13, 6, 4, 9, 8, 15, 3, 0, 11, 1, 2, 12, 5, 10, 14, 7,
-     1, 10, 13, 0, 6, 9, 8, 7, 4, 15, 14, 3, 11, 5, 2, 12),
-    (7, 13, 14, 3, 0, 6, 9, 10, 1, 2, 8, 5, 11, 12, 4, 15,
-     13, 8, 11, 5, 6, 15, 0, 3, 4, 7, 2, 12, 1, 10, 14, 9,
-     10, 6, 9, 0, 12, 11, 7, 13, 15, 1, 3, 14, 5, 2, 8, 4,
-     3, 15, 0, 6, 10, 1, 13, 8, 9, 4, 5, 11, 12, 7, 2, 14),
-    (2, 12, 4, 1, 7, 10, 11, 6, 8, 5, 3, 15, 13, 0, 14, 9,
-     14, 11, 2, 12, 4, 7, 13, 1, 5, 0, 15, 10, 3, 9, 8, 6,
-     4, 2, 1, 11, 10, 13, 7, 8, 15, 9, 12, 5, 6, 3, 0, 14,
-     11, 8, 12, 7, 1, 14, 2, 13, 6, 15, 0, 9, 10, 4, 5, 3),
-    (12, 1, 10, 15, 9, 2, 6, 8, 0, 13, 3, 4, 14, 7, 5, 11,
-     10, 15, 4, 2, 7, 12, 9, 5, 6, 1, 13, 14, 0, 11, 3, 8,
-     9, 14, 15, 5, 2, 8, 12, 3, 7, 0, 4, 10, 1, 13, 11, 6,
-     4, 3, 2, 12, 9, 5, 15, 10, 11, 14, 1, 7, 6, 0, 8, 13),
-    (4, 11, 2, 14, 15, 0, 8, 13, 3, 12, 9, 7, 5, 10, 6, 1,
-     13, 0, 11, 7, 4, 9, 1, 10, 14, 3, 5, 12, 2, 15, 8, 6,
-     1, 4, 11, 13, 12, 3, 7, 14, 10, 15, 6, 8, 0, 5, 9, 2,
-     6, 11, 13, 8, 1, 4, 10, 7, 9, 5, 0, 15, 14, 2, 3, 12),
-    (13, 2, 8, 4, 6, 15, 11, 1, 10, 9, 3, 14, 5, 0, 12, 7,
-     1, 15, 13, 8, 10, 3, 7, 4, 12, 5, 6, 11, 0, 14, 9, 2,
-     7, 11, 4, 1, 9, 12, 14, 2, 0, 6, 10, 13, 15, 3, 5, 8,
-     2, 1, 14, 7, 4, 10, 8, 13, 15, 12, 9, 0, 3, 5, 6, 11),
-)
-
-
-def _des_permute(value: int, width: int, table: tuple[int, ...]) -> int:
-    out = 0
-    for pos in table:
-        out = (out << 1) | ((value >> (width - pos)) & 1)
-    return out
-
-
-def _des_subkeys(key8: bytes) -> tuple[int, ...]:
-    key_bits = int.from_bytes(key8, 'big')
-    cd = _des_permute(key_bits, 64, _DES_PC1)
-    c = (cd >> 28) & 0x0FFFFFFF
-    d = cd & 0x0FFFFFFF
-    subkeys = []
-    for shift in _DES_SHIFTS:
-        c = ((c << shift) | (c >> (28 - shift))) & 0x0FFFFFFF
-        d = ((d << shift) | (d >> (28 - shift))) & 0x0FFFFFFF
-        subkeys.append(_des_permute((c << 28) | d, 56, _DES_PC2))
-    return tuple(subkeys)
-
-
-_VNC_DES_SUBKEYS = _des_subkeys(_VNC_DES_KEY)
-
-
-def _des_encrypt_block(block8: bytes, subkeys: tuple[int, ...]) -> bytes:
-    if len(block8) != 8:
-        raise ValueError('DES block must be 8 bytes')
-    data = _des_permute(int.from_bytes(block8, 'big'), 64, _DES_IP)
-    left = (data >> 32) & 0xFFFFFFFF
-    right = data & 0xFFFFFFFF
-    for rk in subkeys:
-        expanded = _des_permute(right, 32, _DES_E) ^ rk
-        s_out = 0
-        for idx in range(8):
-            chunk = (expanded >> (42 - idx * 6)) & 0x3F
-            row = ((chunk & 0x20) >> 4) | (chunk & 0x01)
-            col = (chunk >> 1) & 0x0F
-            s_out = (s_out << 4) | _DES_S[idx][(row << 4) | col]
-        f_val = _des_permute(s_out, 32, _DES_P)
-        left, right = right, left ^ f_val
-    preout = (right << 32) | left
-    return _des_permute(preout, 64, _DES_FP).to_bytes(8, 'big')
+import vnc_auth
 
 
 def _vnc_des_obfuscate(password: str) -> bytes:
-    """Encode a VNC password into TigerVNC's 8-byte DES-ECB PasswordFile block."""
-    raw = password.encode('ascii')[:8].ljust(8, b'\x00')
-    return _des_encrypt_block(raw, _VNC_DES_SUBKEYS)
+    return vnc_auth.obfuscate_vnc_password(password, strict=False)
 
 
 def _reap_process(proc: object) -> None:
@@ -169,7 +52,11 @@ def _gvproxy_config_arg(argv: list[str]) -> str | None:
     return None
 
 
-def _tigervnc_viewer() -> Path | None:
+def _tigervnc_viewer(state_dir: Path | None = None, source_dir: Path | None = None) -> Path | None:
+    if pcompat.IS_WINDOWS:
+        return artifacts.locate_tigervnc_windows(
+            state_dir or registry.STATE_DIR, source_dir=source_dir
+        )
     for apps in (Path('/Applications'), Path.home() / 'Applications'):
         viewer = apps / 'TigerVNC.app/Contents/MacOS/vncviewer'
         if viewer.is_file() and os.access(viewer, os.X_OK):
@@ -181,18 +68,80 @@ def _effective_clipboard(status: dict, is_active: bool) -> bool | None:
     if not is_active:
         return None
     val = status.get('clipboard_enabled')
-    return val if type(val) is bool else None
+    if type(val) is bool:
+        return val
+    val2 = status.get('clipboard_effective')
+    return val2 if type(val2) is bool else None
 
 
-def _open_tigervnc(viewer: Path, port: int, password: str, *, clipboard_enabled: bool = True) -> None:
+def _wipe_vnc_pass_file(path: Path) -> None:
+    try:
+        if path.is_file() and not pcompat.is_reparse_or_symlink(path):
+            with path.open('r+b') as f:
+                f.write(b'\x00' * 8)
+                f.flush()
+    except OSError:
+        pass
+    try:
+        path.unlink()
+    except OSError:
+        pass
+
+
+def _open_tigervnc(
+    viewer: Path,
+    port: int,
+    password: str,
+    *,
+    clipboard_enabled: bool = True,
+    state_dir: Path | None = None,
+) -> None:
     # TigerVNC's PasswordFile format is one obfuscated eight-byte DES block.
-    # Pass it through an anonymous pipe, never a disk file, clipboard or argv.
+    # Never pass the password via argv or clipboard.
     clip_flag = '1' if clipboard_enabled else '0'
     clip_args = [f'-AcceptClipboard={clip_flag}', f'-SendClipboard={clip_flag}']
     if clipboard_enabled:
         clip_args.append('-MaxCutText=1048576')
     try:
-        block = _vnc_des_obfuscate(password)
+        block = vnc_auth.obfuscate_vnc_password(password)
+        if pcompat.IS_WINDOWS:
+            # Windows vncviewer does not support /dev/stdin; use a private user-ACL temp file
+            # inside already-hardened tmp_root, clean any stale files, overwrite and unlink.
+            tmp_base = artifacts.tmp_root(state_dir or registry.STATE_DIR)
+            for stale in tmp_base.glob('.vncpass-*'):
+                try:
+                    if time.time() - stale.stat().st_mtime > 30:
+                        _wipe_vnc_pass_file(stale)
+                except OSError:
+                    pass
+            fd, tmp_name = tempfile.mkstemp(prefix='.vncpass-', dir=str(tmp_base))
+            tmp_path = Path(tmp_name)
+            try:
+                with os.fdopen(fd, 'wb') as fout:
+                    fout.write(block)
+                    fout.flush()
+                pcompat.harden_private_path(tmp_path, is_dir=False)
+                proc = subprocess.Popen(
+                    [str(viewer), '-Shared', *clip_args, '-PasswordFile', str(tmp_path), f'127.0.0.1::{port}'],
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    **pcompat.popen_detached_kwargs(hide_window=False),
+                )
+            except Exception:
+                _wipe_vnc_pass_file(tmp_path)
+                raise
+
+            def _cleanup() -> None:
+                for delay in (2.0, 2.0, 3.0, 4.0, 4.0):
+                    time.sleep(delay)
+                    _wipe_vnc_pass_file(tmp_path)
+                    if not tmp_path.exists():
+                        break
+                proc.wait()
+                _wipe_vnc_pass_file(tmp_path)
+
+            threading.Thread(target=_cleanup, daemon=True).start()
+            return
+
         read_fd, write_fd = os.pipe()
         with os.fdopen(read_fd, 'rb') as reader:
             with os.fdopen(write_fd, 'wb') as writer:
@@ -246,16 +195,15 @@ class DebianController:
     def _pid_probe(self, pid: object, predicate) -> tuple[str, int | None]:
         """Return ('match', pid), ('dead', None), ('other', None), or ('uncertain', None).
 
-        If a PID is alive (kill(0) succeeds or EPERM) yet its argv cannot be read,
-        return ('uncertain', None) so callers fail closed to 'unknown' instead of 'stopped'.
+        If a PID is alive yet its argv cannot be read, return ('uncertain', None)
+        so callers fail closed to 'unknown' instead of 'stopped'.
         """
         if type(pid) is not int or pid <= 1:
             return 'dead', None
-        try:
-            os.kill(pid, 0)
-        except OSError as exc:
-            if exc.errno == errno.ESRCH:
-                return 'dead', None
+        liveness = pcompat.is_pid_alive(pid)
+        if liveness == 'dead':
+            return 'dead', None
+        if liveness == 'uncertain':
             return 'uncertain', None
         try:
             argv = process_identity.arguments(pid)
@@ -279,26 +227,43 @@ class DebianController:
         )
 
     def _vm_child_probe(self, vm_id: str, status: dict) -> tuple[str, int | None]:
-        expected_disk = str(dreg.vm_dir(self.state_dir, vm_id) / 'disk.raw')
-        return self._pid_probe(
-            status.get('vm_pid'),
-            lambda argv: (
-                any(Path(a).name == artifacts.HELPER_NAME for a in argv)
-                and any(argv[i:i + 2] == ['--disk', expected_disk] for i in range(len(argv) - 1))
-            ),
-        )
+        vdir = dreg.vm_dir(self.state_dir, vm_id)
+        expected_raw = str(vdir / 'disk.raw')
+        expected_qcow2 = str(vdir / 'disk.qcow2')
+
+        def _matches(argv: list[str]) -> bool:
+            if any(Path(a).name == artifacts.HELPER_NAME for a in argv):
+                return any(argv[i:i + 2] == ['--disk', expected_raw] for i in range(len(argv) - 1))
+            if any(Path(a).name.lower() in ('qemu-system-x86_64.exe', 'qemu-system-x86_64') for a in argv):
+                norm_qcow2 = os.path.normcase(expected_qcow2)
+                norm_raw = os.path.normcase(expected_raw)
+                for i in range(len(argv) - 1):
+                    if argv[i] == '-drive':
+                        for part in argv[i + 1].split(','):
+                            if part.startswith('file='):
+                                target = os.path.normcase(part[5:])
+                                if target in (norm_qcow2, norm_raw):
+                                    return True
+            return False
+
+        return self._pid_probe(status.get('vm_pid'), _matches)
 
     def _gvproxy_alive(self, vm_id: str, status: dict) -> int | None:
         expected_cfg = status.get('gvproxy_config')
         run_prefix = f'run-{vm_id[:8]}-'
 
         def _matches(argv: list[str]) -> bool:
-            if not any(Path(a).name in ('gvproxy', 'gvproxy-darwin') for a in argv):
+            if not any(
+                Path(a).name.lower() in ('gvproxy', 'gvproxy-darwin', 'gvproxy-windows.exe', 'gvproxy.exe')
+                for a in argv
+            ):
                 return False
             cfg = _gvproxy_config_arg(argv)
             if not cfg:
                 return False
             if isinstance(expected_cfg, str) and expected_cfg:
+                if pcompat.IS_WINDOWS:
+                    return os.path.normcase(cfg) == os.path.normcase(expected_cfg)
                 return cfg == expected_cfg
             return any(part.startswith(run_prefix) for part in Path(cfg).parts)
 
@@ -358,7 +323,7 @@ class DebianController:
                 read_err: str | None = None
                 try:
                     vm_state, status, _ = self._live_state(vm_id)
-                    logical_gib, allocated_mib = dreg.disk_usage_mib(self.state_dir, vm_id)
+                    logical_gib, allocated_mib = dreg.disk_usage_mib(self.state_dir, vm_id, entry)
                     shares = dreg.read_debian_shares_for_ui(self.state_dir, vm_id)
                     vpn_summary = dreg.read_vpn_summary(self.state_dir, vm_id)
                 except (dreg.DebianRegistryError, ValueError, OSError) as exc:
@@ -369,7 +334,6 @@ class DebianController:
                     shares = []
                     vpn_summary = None
                     read_err = f'虚拟机状态或配置文件异常：{str(exc)[:120]}'
-
                 is_active = vm_state in ('starting', 'running', 'stopping')
                 active_shares = status.get('active_shares', []) if is_active else []
                 pkt = status.get('packet_stats') if isinstance(status.get('packet_stats'), dict) else {}
@@ -391,8 +355,8 @@ class DebianController:
                     'id': name,
                     'vm_id': vm_id,
                     'name': name,
-                    'engine': 'debian-vz',
-                    'os': entry.get('os', 'debian-13-arm64'),
+                    'engine': entry.get('engine', artifacts.active_engine_name()),
+                    'os': entry.get('os', artifacts.active_guest_os()),
                     'state': vm_state,
                     'cpu': entry['cpus'],
                     'memory_gib': entry['memory_gib'],
@@ -481,7 +445,7 @@ class DebianController:
         }
 
     def start_golden_build(self, payload: dict) -> dict:
-        allowed = {'disk_gib', 'proxy_port', 'staged_tar', 'mirror'}
+        allowed = {'disk_gib', 'proxy_port', 'staged_tar', 'staged_image', 'mirror'}
         if type(payload) is not dict or set(payload) - allowed:
             raise DebianControllerError('构建母镜像请求格式错误')
         disk_gib = payload.get('disk_gib', 16)
@@ -494,12 +458,12 @@ class DebianController:
             mirror = artifacts.validate_debian_mirror(payload.get('mirror'))
         except artifacts.DebianArtifactError as exc:
             raise DebianControllerError(str(exc), exc.code, 400) from None
-        staged_tar = payload.get('staged_tar')
-        if staged_tar is not None:
-            if type(staged_tar) is not str:
+        staged_image = payload.get('staged_image') if 'staged_image' in payload else payload.get('staged_tar')
+        if staged_image is not None:
+            if type(staged_image) is not str:
                 raise DebianControllerError('本地 Debian 镜像路径格式无效')
             try:
-                registry.safe_path(Path(staged_tar), must_exist=True)
+                registry.safe_path(Path(staged_image), must_exist=True)
             except ValueError as exc:
                 raise DebianControllerError(str(exc), 'invalid_staged_tar', 400) from None
 
@@ -514,11 +478,17 @@ class DebianController:
         try:
             job_id = uuid.uuid4().hex
             status_path = self._golden_build_path()
-            registry.private_dir(artifacts.debian_root(self.state_dir))
+            deb_root = artifacts.debian_root(self.state_dir)
+            registry.private_dir(deb_root)
+            cancel_file = deb_root / f'cancel-{job_id}.request'
+            try:
+                cancel_file.unlink()
+            except FileNotFoundError:
+                pass
             logs_dir = self.state_dir / 'logs'
             registry.private_dir(logs_dir)
             logfile = logs_dir / f'debian-golden-{job_id[:8]}-{uuid.uuid4().hex[:6]}.log'
-            if logfile.is_symlink():
+            if pcompat.is_reparse_or_symlink(logfile):
                 raise DebianControllerError('构建日志路径异常', 'unsafe_log', 500)
 
             builder = registry.safe_path(self.source_dir / 'debian_builder.py', must_exist=True)
@@ -528,22 +498,17 @@ class DebianController:
                 '--source-dir', str(self.source_dir),
                 '--disk-gib', str(disk_gib),
                 '--status-file', str(status_path),
+                '--cancel-file', str(cancel_file),
                 '--job-id', job_id,
             ]
             if proxy_port is not None:
                 argv.extend(['--proxy-port', str(proxy_port)])
             if mirror != 'official':
                 argv.extend(['--mirror', mirror])
-            if staged_tar is not None:
-                argv.extend(['--debian-tar-xz', staged_tar])
+            if staged_image is not None:
+                argv.extend(['--debian-image' if pcompat.IS_WINDOWS else '--debian-tar-xz', staged_image])
 
-            env = {
-                'HOME': str(registry.HOME),
-                'PATH': '/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin',
-                'LANG': 'en_US.UTF-8',
-                'PYTHONNOUSERSITE': '1',
-                'PYTHONDONTWRITEBYTECODE': '1',
-            }
+            env = pcompat.clean_subprocess_env()
             timeout_override = os.environ.get('GOLD_DEBIAN_BUILD_TIMEOUT_SECONDS', '').strip()
             if timeout_override.isdigit() and 1 <= len(timeout_override) <= 5:
                 env['GOLD_DEBIAN_BUILD_TIMEOUT_SECONDS'] = timeout_override
@@ -563,7 +528,7 @@ class DebianController:
             }
             try:
                 with logfile.open('x', encoding='utf-8') as log:
-                    os.chmod(logfile, 0o600)
+                    pcompat.harden_private_path(logfile, is_dir=False)
                     # Write queued record BEFORE spawning worker so parent NEVER overwrites worker's terminal failure!
                     registry.write_private(status_path, job)
                     proc = subprocess.Popen(
@@ -573,8 +538,7 @@ class DebianController:
                         stderr=subprocess.STDOUT,
                         env=env,
                         cwd=str(self.source_dir),
-                        start_new_session=True,
-                        close_fds=True,
+                        **pcompat.popen_detached_kwargs(),
                     )
                 _reap_process(proc)
             except OSError as exc:
@@ -607,17 +571,32 @@ class DebianController:
             pid = self._builder_pid(job)
             if pid is None:
                 raise DebianControllerError('母镜像构建进程尚未就绪或已退出，无法取消', 'wrong_state', 409)
-            try:
-                pgid = os.getpgid(pid)
-                if pgid <= 1 or pgid == os.getpgrp():
-                    os.kill(pid, signal.SIGTERM)
-                else:
-                    os.killpg(pgid, signal.SIGTERM)
-            except ProcessLookupError:
-                raise DebianControllerError('母镜像构建进程已退出', 'wrong_state', 409) from None
-            except PermissionError:
-                raise DebianControllerError('无权终止母镜像构建进程', 'cancel_failed', 500) from None
-            job_id = job.get('job_id')
+            job_id = str(job.get('job_id') or '')
+            if pcompat.IS_WINDOWS:
+                if not job_id or not all(c in '0123456789abcdef' for c in job_id):
+                    raise DebianControllerError('母镜像构建任务标识无效，无法取消', 'cancel_failed', 500)
+                cancel_file = artifacts.debian_root(self.state_dir) / f'cancel-{job_id}.request'
+                registry.write_private(cancel_file, {'job_id': job_id, 'requested_at': time.time()})
+                # Give cooperative cancel loop brief time to unwind cleanly; escalate if stuck.
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline and self._builder_pid(job) == pid:
+                    time.sleep(0.15)
+                if self._builder_pid(job) == pid:
+                    try:
+                        pcompat.terminate_pid(pid)
+                    except OSError:
+                        pass
+            else:
+                try:
+                    pgid = os.getpgid(pid)
+                    if pgid <= 1 or pgid == os.getpgrp():
+                        os.kill(pid, signal.SIGTERM)
+                    else:
+                        os.killpg(pgid, signal.SIGTERM)
+                except ProcessLookupError:
+                    raise DebianControllerError('母镜像构建进程已退出', 'wrong_state', 409) from None
+                except PermissionError:
+                    raise DebianControllerError('无权终止母镜像构建进程', 'cancel_failed', 500) from None
 
         self._emit('debian-golden', 'cancel', '已请求取消 Debian 13 母镜像构建任务')
         return {'ok': True, 'job_id': job_id, 'message': '已发送取消信号，正在停止母镜像构建任务'}
@@ -657,9 +636,11 @@ class DebianController:
                         self.state_dir,
                         src_disk,
                         src_efi,
-                        label=str(payload.get('label') or 'Debian 13 ARM64 + Claude Desktop + Chromium'),
+                        label=str(payload['label']) if payload.get('label') else None,
+                        qemu_img_bin=artifacts.locate_qemu_img_binary(self.state_dir, source_dir=self.source_dir) if pcompat.IS_WINDOWS else None,
                     )
-                    artifacts.ensure_helper_binary(self.source_dir, artifacts.debian_root(self.state_dir) / 'bin')
+                    if not pcompat.IS_WINDOWS:
+                        artifacts.ensure_helper_binary(self.source_dir, artifacts.debian_root(self.state_dir) / 'bin')
                 except (artifacts.DebianArtifactError, ValueError, OSError) as exc:
                     code = getattr(exc, 'code', 'golden_import_failed')
                     raise DebianControllerError(str(exc), code, 400) from None
@@ -667,7 +648,7 @@ class DebianController:
                 with self.lock:
                     self.operations.pop('__golden__', None)
 
-            self._emit('debian-golden', 'prepare', '已通过 APFS 写时复制发布新代际 Debian 13 母镜像')
+            self._emit('debian-golden', 'prepare', '已通过写时复制发布新代际 Debian 13 母镜像')
             return {'ok': True, 'template': meta, 'engine': artifacts.golden_status(self.state_dir, source_dir=self.source_dir)}
 
         if mode == 'ensure-tools':
@@ -690,12 +671,29 @@ class DebianController:
 
             try:
                 try:
-                    artifacts.ensure_helper_binary(self.source_dir, artifacts.debian_root(self.state_dir) / 'bin')
-                    artifacts.ensure_debian_gvproxy(
-                        self.state_dir,
-                        allow_download=allow_dl_gvproxy,
-                        proxy_port=proxy_port,
-                    )
+                    if pcompat.IS_WINDOWS:
+                        if not pcompat.windows_tcg_dev_enabled() and not pcompat.check_whpx_available():
+                            raise artifacts.DebianArtifactError(
+                                'whpx_unavailable',
+                                'Windows 虚拟机监控程序平台（WHPX）未启用；请在 Windows 功能中开启后重启电脑',
+                            )
+                        if (artifacts.locate_qemu_binary(self.state_dir, source_dir=self.source_dir) is None
+                                or artifacts.locate_qemu_img_binary(self.state_dir, source_dir=self.source_dir) is None
+                                or artifacts.locate_ovmf_firmware(self.state_dir, source_dir=self.source_dir) is None):
+                            raise artifacts.DebianArtifactError('qemu_missing', '缺少 QEMU、qemu-img 或 OVMF UEFI 固件组件')
+                        artifacts.ensure_debian_gvproxy(
+                            self.state_dir,
+                            allow_download=allow_dl_gvproxy,
+                            source_dir=self.source_dir,
+                            proxy_port=proxy_port,
+                        )
+                    else:
+                        artifacts.ensure_helper_binary(self.source_dir, artifacts.debian_root(self.state_dir) / 'bin')
+                        artifacts.ensure_debian_gvproxy(
+                            self.state_dir,
+                            allow_download=allow_dl_gvproxy,
+                            proxy_port=proxy_port,
+                        )
                     if allow_dl_mihomo or staged is not None:
                         artifacts.ensure_mihomo_linux(
                             self.state_dir,
@@ -710,7 +708,12 @@ class DebianController:
                 with self.lock:
                     self.operations.pop('__golden__', None)
 
-            self._emit('debian-golden', 'prepare', '已编译签名 GoldDebianVM、验签 Red Hat gvproxy 并校验 Mihomo')
+            done_msg = (
+                '已校验 QEMU/OVMF/WHPX、官方 Windows gvproxy 与 Mihomo AMD64'
+                if pcompat.IS_WINDOWS
+                else '已编译签名 GoldDebianVM、验签 Red Hat gvproxy 并校验 Mihomo'
+            )
+            self._emit('debian-golden', 'prepare', done_msg)
             return {'ok': True, 'engine': artifacts.golden_status(self.state_dir, source_dir=self.source_dir)}
 
         raise DebianControllerError('不支持的母镜像准备模式（仅支持 import 或 ensure-tools）')
@@ -748,6 +751,7 @@ class DebianController:
                     vpn_configuration_id=vpn_id,
                     acknowledge_normalization=ack_norm,
                     existing_other_names=existing_other_names,
+                    source_dir=self.source_dir,
                 )
             except dreg.DebianRegistryError as exc:
                 raise DebianControllerError(str(exc), exc.code, exc.status) from None
@@ -756,7 +760,6 @@ class DebianController:
         finally:
             with self.lock:
                 self.operations.pop(name, None)
-
         self._emit(name, 'create', f'已秒级克隆新建 Debian 13 虚拟机（{cpus} vCPU / {memory_gib} GiB）')
         return {'ok': True, 'vm': created}
 
@@ -818,7 +821,8 @@ class DebianController:
             with self.lock:
                 self.operations.pop(name, None)
 
-        msg = '共享配置已保存；关机后下次启动生效' if vm_state != 'stopped' else '共享配置已保存，下次启动时通过 VirtioFS 挂载'
+        share_via = '隔离共享通道' if pcompat.IS_WINDOWS else 'VirtioFS'
+        msg = '共享配置已保存；关机后下次启动生效' if vm_state != 'stopped' else f'共享配置已保存，下次启动时通过 {share_via} 挂载'
         self._emit(name, 'shares', '已更新 Debian VM 共享目录配置')
         return {'ok': True, 'shares': shares, 'message': msg}
 
@@ -911,38 +915,35 @@ class DebianController:
             raise DebianControllerError('当前 VM 的 gvproxy 网络进程未就绪，已拒绝连接本地端口', 'vnc_unverified', 409)
         # Connecting just to check a port opens an incomplete VNC handshake.
         # Check the listener's owner without sending traffic to the guest.
-        try:
-            listener = subprocess.run(
-                ['/usr/sbin/lsof', '-nP', '-a', '-p', str(gv_pid),
-                 f'-iTCP@127.0.0.1:{vnc_port}', '-sTCP:LISTEN', '-Fn'],
-                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=3,
-            )
-        except (OSError, subprocess.TimeoutExpired):
-            listener = None
-        if (listener is None or listener.returncode != 0
-                or f'n127.0.0.1:{vnc_port}' not in listener.stdout.splitlines()):
+        if not pcompat.verify_loopback_listener_pid(gv_pid, vnc_port):
             raise DebianControllerError('桌面端口尚未就绪，请稍后再打开桌面', 'vnc_not_ready', 409)
 
     def _cleanup_vm_run_dirs(self, vm_id: str) -> None:
         tmp_dir = artifacts.debian_root(self.state_dir) / 'tmp'
-        if not tmp_dir.is_dir() or tmp_dir.is_symlink():
+        if not tmp_dir.is_dir() or pcompat.is_reparse_or_symlink(tmp_dir):
             return
         tmp_resolved = tmp_dir.resolve(strict=True)
         for entry in tmp_dir.glob(f'run-{vm_id[:8]}-*'):
             try:
-                if entry.is_symlink() or not entry.is_dir():
+                if pcompat.is_reparse_or_symlink(entry) or not entry.is_dir():
                     continue
-                info = entry.lstat()
-                if info.st_uid != os.getuid():
-                    continue
-                if entry.resolve(strict=True).parent != tmp_resolved:
-                    continue
+                if pcompat.IS_WINDOWS:
+                    if not pcompat.verify_windows_owner(entry, is_dir=True):
+                        continue
+                    if os.path.normcase(str(entry.resolve(strict=True).parent)) != os.path.normcase(str(tmp_resolved)):
+                        continue
+                else:
+                    info = entry.lstat()
+                    if info.st_uid != os.getuid():
+                        continue
+                    if entry.resolve(strict=True).parent != tmp_resolved:
+                        continue
                 shutil.rmtree(entry, ignore_errors=True)
             except OSError:
                 continue
 
     def _recover_orphaned(self, vm_id: str, status: dict) -> dict:
-        """Safely terminate verified orphaned GoldDebianVM + gvproxy processes and clean run dirs."""
+        """Safely terminate verified orphaned VM engine + gvproxy processes and clean run dirs."""
         l_kind, _ = self._launcher_probe(vm_id, status)
         if l_kind not in ('dead', 'other'):
             raise DebianControllerError('启动器进程仍在运行或状态不确定，已取消孤儿回收', 'wrong_state', 409)
@@ -951,54 +952,66 @@ class DebianController:
         if v_kind != 'match' or vm_pid is None:
             raise DebianControllerError('未核实到属于此虚拟机的孤儿引擎进程，已取消回收', 'wrong_state', 409)
 
-        launcher_pid = status.get('launcher_pid')
-        if type(launcher_pid) is int and launcher_pid > 1:
+        if pcompat.IS_WINDOWS:
             try:
-                helper_pgid = os.getpgid(vm_pid)
-            except ProcessLookupError:
-                helper_pgid = None
+                pcompat.terminate_pid(vm_pid)
             except OSError:
-                raise DebianControllerError('无法核验孤儿引擎进程组，已拒绝发送信号', 'wrong_state', 409) from None
-            if helper_pgid is not None and helper_pgid != launcher_pid:
-                raise DebianControllerError('孤儿引擎进程组与启动器记录不一致，已拒绝发送信号', 'wrong_state', 409)
+                raise DebianControllerError('无权终止孤儿引擎进程', 'recover_failed', 500) from None
+            gv_pid = self._gvproxy_alive(vm_id, status)
+            if gv_pid is not None:
+                try:
+                    pcompat.terminate_pid(gv_pid)
+                except OSError:
+                    pass
+        else:
+            launcher_pid = status.get('launcher_pid')
+            if type(launcher_pid) is int and launcher_pid > 1:
+                try:
+                    helper_pgid = os.getpgid(vm_pid)
+                except ProcessLookupError:
+                    helper_pgid = None
+                except OSError:
+                    raise DebianControllerError('无法核验孤儿引擎进程组，已拒绝发送信号', 'wrong_state', 409) from None
+                if helper_pgid is not None and helper_pgid != launcher_pid:
+                    raise DebianControllerError('孤儿引擎进程组与启动器记录不一致，已拒绝发送信号', 'wrong_state', 409)
 
-        # Send graceful SIGUSR2 first, wait briefly, then escalate to SIGTERM if still alive.
-        try:
-            os.kill(vm_pid, signal.SIGUSR2)
-        except ProcessLookupError:
-            pass
-        except PermissionError:
-            raise DebianControllerError('无权终止孤儿引擎进程', 'recover_failed', 500) from None
-
-        deadline = time.monotonic() + 1.5
-        while time.monotonic() < deadline:
-            kind, _ = self._vm_child_probe(vm_id, status)
-            if kind in ('dead', 'other'):
-                break
-            time.sleep(0.1)
-
-        kind, still_pid = self._vm_child_probe(vm_id, status)
-        if kind == 'match' and still_pid == vm_pid:
+            # Send graceful SIGUSR2 first, wait briefly, then escalate to SIGTERM if still alive.
             try:
-                os.kill(vm_pid, signal.SIGTERM)
+                os.kill(vm_pid, signal.SIGUSR2)
             except ProcessLookupError:
                 pass
             except PermissionError:
                 raise DebianControllerError('无权终止孤儿引擎进程', 'recover_failed', 500) from None
-            term_deadline = time.monotonic() + 1.5
-            while time.monotonic() < term_deadline:
-                kind2, _ = self._vm_child_probe(vm_id, status)
-                if kind2 in ('dead', 'other'):
+
+            deadline = time.monotonic() + 1.5
+            while time.monotonic() < deadline:
+                kind, _ = self._vm_child_probe(vm_id, status)
+                if kind in ('dead', 'other'):
                     break
                 time.sleep(0.1)
 
-        # Terminate gvproxy ONLY if positively verified via --config matching this VM.
-        gv_pid = self._gvproxy_alive(vm_id, status)
-        if gv_pid is not None:
-            try:
-                os.kill(gv_pid, signal.SIGTERM)
-            except (ProcessLookupError, PermissionError):
-                pass
+            kind, still_pid = self._vm_child_probe(vm_id, status)
+            if kind == 'match' and still_pid == vm_pid:
+                try:
+                    os.kill(vm_pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+                except PermissionError:
+                    raise DebianControllerError('无权终止孤儿引擎进程', 'recover_failed', 500) from None
+                term_deadline = time.monotonic() + 1.5
+                while time.monotonic() < term_deadline:
+                    kind2, _ = self._vm_child_probe(vm_id, status)
+                    if kind2 in ('dead', 'other'):
+                        break
+                    time.sleep(0.1)
+
+            # Terminate gvproxy ONLY if positively verified via --config matching this VM.
+            gv_pid = self._gvproxy_alive(vm_id, status)
+            if gv_pid is not None:
+                try:
+                    os.kill(gv_pid, signal.SIGTERM)
+                except (ProcessLookupError, PermissionError):
+                    pass
 
         self._cleanup_vm_run_dirs(vm_id)
 
@@ -1061,21 +1074,34 @@ class DebianController:
             elif act == 'shutdown':
                 if vm_state not in ('running', 'stopping') or pid is None:
                     raise DebianControllerError('此 VM 未在运行中', 'wrong_state', 409)
-                try:
-                    os.kill(pid, signal.SIGUSR2)
-                except ProcessLookupError:
-                    raise DebianControllerError('此 VM 进程已退出', 'wrong_state', 409) from None
+                if pcompat.IS_WINDOWS:
+                    registry.write_private(dreg.vm_dir(self.state_dir, vm_id) / 'shutdown.request', {'requested_at': time.time()})
+                else:
+                    try:
+                        os.kill(pid, signal.SIGUSR2)
+                    except ProcessLookupError:
+                        raise DebianControllerError('此 VM 进程已退出', 'wrong_state', 409) from None
                 emit_args = (name, 'shutdown', '已发送 ACPI 正常关机请求（不会自动强停）')
                 result = {'ok': True, 'message': '已请求 Debian 正常关机；如长时间未响应请手动选择强制停止'}
             elif act == 'force-stop':
-                if vm_state not in ('starting', 'running', 'stopping') or pid is None:
-                    raise DebianControllerError('此 VM 未在运行中', 'wrong_state', 409)
-                try:
-                    os.kill(pid, signal.SIGTERM)
-                except ProcessLookupError:
-                    raise DebianControllerError('此 VM 进程已退出', 'wrong_state', 409) from None
-                emit_args = (name, 'force-stop', '已发送强制停止信号（用户明确确认）')
-                result = {'ok': True, 'message': '正在强制停止 Debian 虚拟机'}
+                if pcompat.IS_WINDOWS and vm_state == 'unknown':
+                    v_kind, orphan_vm_pid = self._vm_child_probe(vm_id, status)
+                    if v_kind == 'match' and orphan_vm_pid is not None:
+                        pcompat.terminate_pid(orphan_vm_pid)
+                        emit_args = (name, 'force-stop', '已强制终止孤儿 QEMU 虚拟机进程（用户明确确认）')
+                        result = {'ok': True, 'message': '已强制终止残留的 Debian 虚拟机进程'}
+                if result is None:
+                    if vm_state not in ('starting', 'running', 'stopping') or pid is None:
+                        raise DebianControllerError('此 VM 未在运行中', 'wrong_state', 409)
+                    if pcompat.IS_WINDOWS:
+                        registry.write_private(dreg.vm_dir(self.state_dir, vm_id) / 'forcestop.request', {'requested_at': time.time(), 'launcher_pid': pid})
+                    else:
+                        try:
+                            os.kill(pid, signal.SIGTERM)
+                        except ProcessLookupError:
+                            raise DebianControllerError('此 VM 进程已退出', 'wrong_state', 409) from None
+                    emit_args = (name, 'force-stop', '已发送强制停止信号（用户明确确认）')
+                    result = {'ok': True, 'message': '正在强制停止 Debian 虚拟机'}
             elif act == 'open-vnc':
                 if vm_state != 'running':
                     raise DebianControllerError('请先启动虚拟机再打开桌面窗口', 'wrong_state', 409)
@@ -1122,19 +1148,23 @@ class DebianController:
                 self._verify_gvproxy_listening(vm_id, status, vnc_port)
                 if not status.get('vnc_ready'):
                     raise DebianControllerError('桌面服务仍在启动，请稍后再试', 'vnc_not_ready', 409)
-                viewer = _tigervnc_viewer()
+                viewer = _tigervnc_viewer(self.state_dir, self.source_dir)
                 if viewer is None:
-                    raise DebianControllerError(
-                        '打开桌面需要 TigerVNC。请安装 TigerVNC.app 到“应用程序”，然后再点「打开桌面」。',
-                        'viewer_missing', 409,
+                    hint = (
+                        '打开桌面需要 TigerVNC（vncviewer.exe）。请检查安装包是否完整或安装 TigerVNC 后再点「打开桌面」。'
+                        if pcompat.IS_WINDOWS
+                        else '打开桌面需要 TigerVNC。请安装 TigerVNC.app 到“应用程序”，然后再点「打开桌面」。'
                     )
+                    raise DebianControllerError(hint, 'viewer_missing', 409)
                 try:
                     password = dreg.read_vnc_password(self.state_dir, vm_id)
                 except dreg.DebianRegistryError as exc:
                     raise DebianControllerError(str(exc), exc.code, exc.status) from None
                 clip_eff = _effective_clipboard(status, True)
                 eff_clip = clip_eff if clip_eff is not None else (entry.get('clipboard_enabled', True) is not False)
-                if eff_clip:
+                if pcompat.IS_WINDOWS:
+                    _open_tigervnc(viewer, vnc_port, password, clipboard_enabled=eff_clip, state_dir=self.state_dir)
+                elif eff_clip:
                     _open_tigervnc(viewer, vnc_port, password)
                 else:
                     _open_tigervnc(viewer, vnc_port, password, clipboard_enabled=False)
@@ -1145,15 +1175,12 @@ class DebianController:
                     password = dreg.read_vnc_password(self.state_dir, vm_id)
                 except dreg.DebianRegistryError as exc:
                     raise DebianControllerError(str(exc), exc.code, exc.status) from None
-                # Deliver directly to macOS clipboard via pbcopy stdin: never in argv, never in HTTP JSON!
-                res = subprocess.run(
-                    ['/usr/bin/pbcopy'],
-                    input=password.encode('utf-8'),
-                    capture_output=True, timeout=5, check=False,
-                )
-                if res.returncode != 0:
-                    raise DebianControllerError('无法写入系统剪贴板', 'clipboard_failed', 500)
-                result = {'ok': True, 'message': '已将此虚拟机的 VNC 密码复制到剪贴板，在屏幕共享窗口按 ⌘V 粘贴即可'}
+                try:
+                    pcompat.copy_to_clipboard(password)
+                except OSError:
+                    raise DebianControllerError('无法写入系统剪贴板', 'clipboard_failed', 500) from None
+                shortcut = 'Ctrl+V' if pcompat.IS_WINDOWS else '⌘V'
+                result = {'ok': True, 'message': f'已将此虚拟机的 VNC 密码复制到剪贴板，在桌面连接窗口按 {shortcut} 粘贴即可'}
         finally:
             with self.lock:
                 self.operations.pop(name, None)
@@ -1173,13 +1200,7 @@ class DebianController:
         logfile = logs_dir / f'debian-{vm_id[:8]}-{datetime.now().strftime("%Y%m%d-%H%M%S")}-{uuid.uuid4().hex[:6]}.log'
         if logfile.is_symlink():
             raise DebianControllerError('启动日志路径异常', 'unsafe_log', 500)
-        env = {
-            'HOME': str(registry.HOME),
-            'PATH': '/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin',
-            'LANG': 'en_US.UTF-8',
-            'PYTHONNOUSERSITE': '1',
-            'PYTHONDONTWRITEBYTECODE': '1',
-        }
+        env = pcompat.clean_subprocess_env()
         launcher_supports_no_clip = False
         if not clipboard_enabled:
             try:
@@ -1214,7 +1235,7 @@ class DebianController:
             argv.append('--no-clipboard')
         try:
             with logfile.open('x', encoding='utf-8') as log:
-                os.chmod(logfile, 0o600)
+                pcompat.harden_private_path(logfile, is_dir=False)
                 # Write starting reservation right before Popen so _live_state never reports stopped during startup window!
                 registry.write_private(vdir / 'status.json', status_reservation)
                 proc = subprocess.Popen(
@@ -1224,8 +1245,7 @@ class DebianController:
                     stderr=subprocess.STDOUT,
                     env=env,
                     cwd=str(self.source_dir),
-                    start_new_session=True,
-                    close_fds=True,
+                    **pcompat.popen_detached_kwargs(),
                 )
             _reap_process(proc)
         except OSError as exc:

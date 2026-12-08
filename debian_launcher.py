@@ -11,11 +11,11 @@ from __future__ import annotations
 import argparse
 import base64
 import errno
-import fcntl
 import json
 import os
 from pathlib import Path
 import re
+import secrets
 import selectors
 import shlex
 import shutil
@@ -32,7 +32,11 @@ from typing import Iterable
 import debian_artifacts as artifacts
 import debian_policy
 import debian_registry as dreg
+import iso9660_builder
 import managed_registry as registry
+import platform_compat as pcompat
+import qemu_net_relay
+import win_share_server
 
 GUEST_IP = '192.168.127.2'
 GATEWAY_IP = '192.168.127.1'
@@ -96,12 +100,17 @@ def _acquire_run_lock(
     retry_delay: float = RUN_LOCK_RETRY_DELAY,
 ) -> int | None:
     """Acquire exclusive run.lock with bounded short backoff to avoid status-poll races."""
-    if lock_path.is_symlink():
+    if pcompat.is_reparse_or_symlink(lock_path):
         raise RuntimeError('Refusing symlinked run.lock')
-    lock_fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    lock_fd = pcompat.open_nofollow(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    if pcompat.IS_WINDOWS:
+        pcompat.harden_private_path(lock_path, is_dir=False)
+        if not pcompat.verify_windows_owner(lock_path, is_dir=False):
+            os.close(lock_fd)
+            raise RuntimeError('Unsafe run.lock owner/ACL')
     for attempt in range(max(1, int(max_attempts))):
         try:
-            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            pcompat.lock_fd_exclusive(lock_fd, blocking=False)
             return lock_fd
         except BlockingIOError:
             if attempt + 1 < max_attempts:
@@ -110,33 +119,39 @@ def _acquire_run_lock(
     return None
 
 
-def _secure_unlink(path: Path | None) -> bool:
-    """Best-effort overwrite + unlink of a staged secret file."""
+def _secure_unlink(path: Path | None, *, retries: int | None = None, retry_delay: float = 0.12) -> bool:
+    """Best-effort overwrite + unlink of a staged secret file (with Windows handle-release retry)."""
     if path is None:
         return False
-    try:
-        info = path.lstat()
-    except FileNotFoundError:
-        return False
-    except OSError:
-        return False
-    if stat.S_ISREG(info.st_mode) and not path.is_symlink():
+    attempts = retries if retries is not None else (5 if pcompat.IS_WINDOWS else 1)
+    for attempt in range(max(1, int(attempts))):
         try:
-            fd = os.open(str(path), os.O_WRONLY | os.O_NOFOLLOW)
-            try:
-                size = min(info.st_size, 1024 * 1024)
-                if size > 0:
-                    os.write(fd, b'\x00' * size)
-                    os.fsync(fd)
-            finally:
-                os.close(fd)
+            info = path.lstat()
+        except FileNotFoundError:
+            return attempt > 0
         except OSError:
-            pass
-    try:
-        path.unlink()
-        return True
-    except OSError:
-        return False
+            return False
+        if stat.S_ISREG(info.st_mode) and not pcompat.is_reparse_or_symlink(path):
+            try:
+                fd = pcompat.open_nofollow(path, os.O_WRONLY)
+                try:
+                    size = min(info.st_size, 1024 * 1024)
+                    if size > 0:
+                        os.write(fd, b'\x00' * size)
+                        os.fsync(fd)
+                finally:
+                    os.close(fd)
+            except OSError:
+                pass
+        try:
+            path.unlink()
+            return True
+        except FileNotFoundError:
+            return True
+        except OSError:
+            if attempt + 1 < attempts:
+                time.sleep(retry_delay)
+    return False
 
 
 def _cleanup_stage_secrets(paths: Iterable[Path | None]) -> int:
@@ -150,31 +165,38 @@ def _cleanup_stage_secrets(paths: Iterable[Path | None]) -> int:
 def _cleanup_stale_run_dirs(work_base: Path, vm_id: str, *, exclude: Path | None = None) -> int:
     """Remove unlocked stale run-<vm_id[:8]>-* directories for the same VM."""
     removed = 0
-    if not work_base.is_dir() or work_base.is_symlink():
+    if not work_base.is_dir() or pcompat.is_reparse_or_symlink(work_base):
         return 0
-    uid = os.getuid()
+    uid = None if pcompat.IS_WINDOWS else os.getuid()
     prefix = f'run-{vm_id[:8]}-'
     for entry in sorted(work_base.glob(prefix + '*')):
         if exclude is not None and entry == exclude:
+            continue
+        if pcompat.is_reparse_or_symlink(entry):
             continue
         try:
             info = entry.lstat()
         except OSError:
             continue
-        if not stat.S_ISDIR(info.st_mode) or info.st_uid != uid:
+        if not stat.S_ISDIR(info.st_mode):
+            continue
+        if pcompat.IS_WINDOWS:
+            if not pcompat.verify_windows_owner(entry, is_dir=True):
+                continue
+        elif info.st_uid != uid:
             continue
         dir_lock = entry / '.run.lock'
-        if dir_lock.exists() and not dir_lock.is_symlink():
+        if dir_lock.exists() and not pcompat.is_reparse_or_symlink(dir_lock):
             try:
-                lfd = os.open(str(dir_lock), os.O_RDWR | os.O_NOFOLLOW)
+                lfd = pcompat.open_nofollow(dir_lock, os.O_RDWR)
             except OSError:
                 continue
             try:
                 try:
-                    fcntl.flock(lfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    pcompat.lock_fd_exclusive(lfd, blocking=False)
                 except BlockingIOError:
                     continue
-                fcntl.flock(lfd, fcntl.LOCK_UN)
+                pcompat.unlock_fd(lfd)
             finally:
                 os.close(lfd)
         shutil.rmtree(entry, ignore_errors=True)
@@ -183,7 +205,12 @@ def _cleanup_stale_run_dirs(work_base: Path, vm_id: str, *, exclude: Path | None
 
 
 def _detect_host_timezone(localtime_path: Path = Path('/etc/localtime')) -> str | None:
-    """Resolve host /etc/localtime symlink to a validated IANA timezone string."""
+    """Resolve host timezone to a validated IANA timezone string."""
+    if pcompat.IS_WINDOWS:
+        tz = pcompat.windows_iana_timezone()
+        if tz and '..' not in tz.split('/') and _TZ_RE.fullmatch(tz):
+            return tz
+        return None
     try:
         resolved = os.path.realpath(str(localtime_path))
     except OSError:
@@ -199,10 +226,24 @@ def _detect_host_timezone(localtime_path: Path = Path('/etc/localtime')) -> str 
 
 
 def _check_gvproxy_vnc_listener(gvproxy_pid: int, vnc_port: int) -> str:
-    """Verify 127.0.0.1:<vnc_port> LISTEN ownership via lsof.
+    """Verify 127.0.0.1:<vnc_port> LISTEN ownership strictly on loopback.
 
     Returns 'owned', 'in_use_by_other', 'not_listening', or 'unverified'.
     """
+    if pcompat.IS_WINDOWS:
+        MIB_TCP_STATE_LISTEN = 2
+        rows = pcompat._iter_windows_tcp_rows()
+        if not rows:
+            return 'unverified'
+        owned_loopback = False
+        for state, local_ip, local_port, _rip, _rport, owner_pid in rows:
+            if state != MIB_TCP_STATE_LISTEN or local_port != vnc_port:
+                continue
+            if local_ip != '127.0.0.1' or owner_pid != gvproxy_pid:
+                return 'in_use_by_other'
+            owned_loopback = True
+        return 'owned' if owned_loopback else 'not_listening'
+
     lsof_bin = '/usr/sbin/lsof' if Path('/usr/sbin/lsof').exists() else shutil.which('lsof')
     if not lsof_bin:
         return 'unverified'
@@ -231,10 +272,15 @@ def _check_gvproxy_vnc_listener(gvproxy_pid: int, vnc_port: int) -> str:
     return 'not_listening'
 
 
+def _open_serial_ro(serial_log: Path) -> int:
+    flags = os.O_RDONLY | (0 if pcompat.IS_WINDOWS else os.O_NONBLOCK)
+    return pcompat.open_nofollow(serial_log, flags)
+
+
 def _scan_serial_for_mihomo_failure(serial_log: Path, offset: int) -> tuple[int, str | None]:
     """Incrementally scan serial.log for GOLD_MIHOMO_FAILED lines."""
     try:
-        fd = os.open(str(serial_log), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        fd = _open_serial_ro(serial_log)
     except OSError:
         return offset, None
     try:
@@ -257,7 +303,7 @@ def _scan_serial_for_mihomo_failure(serial_log: Path, offset: int) -> tuple[int,
 def _scan_serial_for_clipboard_unenforced(serial_log: Path, offset: int) -> tuple[int, bool]:
     """Incrementally scan serial.log for GOLD_CLIPBOARD_UNENFORCED markers (with 32-byte overlap)."""
     try:
-        fd = os.open(str(serial_log), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        fd = _open_serial_ro(serial_log)
     except OSError:
         return offset, False
     try:
@@ -277,7 +323,7 @@ def _scan_serial_for_clipboard_unenforced(serial_log: Path, offset: int) -> tupl
 def _scan_serial_for_clipboard_enforced(serial_log: Path, offset: int) -> tuple[int, bool]:
     """Incrementally scan serial.log for positive GOLD_CLIPBOARD_ENFORCED markers (with 32-byte overlap)."""
     try:
-        fd = os.open(str(serial_log), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        fd = _open_serial_ro(serial_log)
     except OSError:
         return offset, False
     try:
@@ -313,28 +359,34 @@ def _build_guest_boot_script(
     host_timezone: str | None = None,
     host_utc_epoch: int | None = None,
     clipboard_enabled: bool = True,
+    share_transport: str = 'virtiofs',
+    share_port: int | None = None,
+    secrets_nonce: str = '',
 ) -> str:
     """Return a secret-free bash boot script injected via cloud-init seed ISO.
 
     VNC credentials are NEVER embedded here and golduser's login password is NEVER set.
-    The VNC secret is injected via a dedicated 0700/0600 read-only VirtioFS share
-    (gvm-vnc), consumed by vncpasswd -f, and immediately unmounted.
+    - On macOS VZ (`virtiofs`): VNC/VPN secrets arrive via private 0700/0600 read-only
+      VirtioFS shares (`gvm-vnc`, `gvm-vpn`) and are unmounted immediately.
+    - On Windows QEMU (`qemu-iso-davfs`): VNC/VPN/share secrets arrive via a separate
+      private read-only ISO (`LABEL=GVMSECRETS`), consumed, unmounted immediately,
+      and ejected via QMP once VNC is ready.
     """
-    mount_lines = ['mkdir -p /mnt/shared']
-    for tag, name, read_only in share_mounts:
-        safe_dest = '/mnt/shared/' + name.replace('/', '_')
-        opts = 'ro' if read_only else 'rw'
-        q_dest = shlex.quote(safe_dest)
-        q_tag = shlex.quote(tag)
-        mount_lines.append(
-            f'mkdir -p {q_dest} && mount -t virtiofs -o {opts} {q_tag} {q_dest} 2>/dev/null || true'
-        )
-    mount_block = '\n'.join(mount_lines)
     clip_flag = '1' if clipboard_enabled else '0'
-
-    if network_mode == 'protected':
-        vpn_block = f"""
-# Start per-VM Mihomo core from read-only VirtioFS share gvm-vpn
+    serial_dev = '/dev/ttyS0' if share_transport == 'qemu-iso-davfs' else '/dev/hvc0'
+    if share_transport == 'virtiofs':
+        mount_lines = ['mkdir -p /mnt/shared']
+        for tag, name, read_only in share_mounts:
+            safe_dest = '/mnt/shared/' + name.replace('/', '_')
+            opts = 'ro' if read_only else 'rw'
+            q_dest = shlex.quote(safe_dest)
+            q_tag = shlex.quote(tag)
+            mount_lines.append(
+                f'mkdir -p {q_dest} && mount -t virtiofs -o {opts} {q_tag} {q_dest} 2>/dev/null || true'
+            )
+        mount_block = '\n'.join(mount_lines)
+        secret_preamble = ''
+        vpn_source_block = """# Start per-VM Mihomo core from read-only VirtioFS share gvm-vpn
 mkdir -p /run/gold-vpn /etc/mihomo
 chmod 0700 /run/gold-vpn /etc/mihomo
 mount -t virtiofs -o ro gvm-vpn /run/gold-vpn 2>/dev/null || true
@@ -353,7 +405,88 @@ if [ -x /run/gold-vpn/mihomo ] && [ -f /run/gold-vpn/config.yaml ]; then
 else
   umount /run/gold-vpn 2>/dev/null || true
   echo "GOLD_MIHOMO_FAILED: missing mihomo binary or config.yaml" > /dev/hvc0 2>/dev/null || true
+fi"""
+        vnc_secret_block = """# Provision VNC-only secret from private 0700 VirtioFS share gvm-vnc and unmount immediately.
+mkdir -p /run/gold-vnc /home/golduser/.vnc /home/golduser/.config/openbox
+chmod 0700 /run/gold-vnc /home/golduser/.vnc
+mount -t virtiofs -o ro gvm-vnc /run/gold-vnc 2>/dev/null || true
+if [ -f /run/gold-vnc/vnc-pass ]; then
+  vncpasswd -f < /run/gold-vnc/vnc-pass > /home/golduser/.vnc/passwd
+  chown -R golduser:golduser /home/golduser/.vnc /home/golduser/.config
+  chmod 0600 /home/golduser/.vnc/passwd
 fi
+umount /run/gold-vnc 2>/dev/null || true
+rmdir /run/gold-vnc 2>/dev/null || true"""
+        secret_cleanup = ''
+    elif share_transport == 'qemu-iso-davfs':
+        secret_preamble = """# Ensure golduser can write structured markers to QEMU serial console.
+[ -e /dev/ttyS0 ] && chmod 0666 /dev/ttyS0 2>/dev/null || true
+# Mount private read-only GVMSECRETS ISO once, consume secrets, then unmount.
+mkdir -p /run/gold-secrets /etc/mihomo /home/golduser/.vnc /home/golduser/.config/openbox
+chmod 0700 /run/gold-secrets /etc/mihomo /home/golduser/.vnc
+mount -t iso9660 -o ro LABEL=GVMSECRETS /run/gold-secrets 2>/dev/null || true"""
+        mount_lines = ['mkdir -p /mnt/shared']
+        if share_mounts and share_port is not None:
+            mount_lines.append(
+                'if [ -f /run/gold-secrets/dav-secret ] && command -v mount.davfs >/dev/null; then\n'
+                '  mkdir -p /etc/davfs2\n'
+                '  chmod 0700 /etc/davfs2\n'
+                '  touch /etc/davfs2/davfs2.conf\n'
+                '  grep -qxF "use_locks 0" /etc/davfs2/davfs2.conf || echo "use_locks 0" >> /etc/davfs2/davfs2.conf\n'
+                '  DAV_PASS="$(tr -d "\\r\\n" < /run/gold-secrets/dav-secret)"\n'
+                '  : > /etc/davfs2/secrets\n'
+                '  chmod 0600 /etc/davfs2/secrets'
+            )
+            for _tag, name, read_only in share_mounts:
+                safe_name = name.replace('/', '_')
+                safe_dest = '/mnt/shared/' + safe_name
+                opts = 'ro' if read_only else 'rw'
+                q_dest = shlex.quote(safe_dest)
+                q_url = shlex.quote(f'http://{HOST_IP}:{share_port}/{safe_name}/')
+                mount_lines.append(
+                    f'  printf "%s goldshare %s\\n" {q_dest} "$DAV_PASS" >> /etc/davfs2/secrets\n'
+                    f'  mkdir -p {q_dest} && (mount -t davfs -o {opts},uid=golduser,gid=golduser,file_mode=0644,dir_mode=0755 {q_url} {q_dest} '
+                    f'&& ([ -w /dev/ttyS0 ] && echo "gold-share-mounted: {safe_name}" > /dev/ttyS0 || true) '
+                    f'|| ([ -w /dev/ttyS0 ] && echo "gold-share-mount-failed: {safe_name}" > /dev/ttyS0 || true))'
+                )
+            mount_lines.append('  unset DAV_PASS\nfi')
+        mount_block = '\n'.join(mount_lines)
+        vpn_source_block = """# Start per-VM Mihomo core from private GVMSECRETS ISO
+if [ -f /run/gold-secrets/mihomo ] && [ -f /run/gold-secrets/config.yaml ]; then
+  install -m 0755 /run/gold-secrets/mihomo /usr/local/bin/mihomo
+  install -m 0600 /run/gold-secrets/config.yaml /etc/mihomo/config.yaml
+  modprobe tun 2>/dev/null || true
+  pkill -x mihomo 2>/dev/null || true
+  nohup /usr/local/bin/mihomo -d /etc/mihomo -f /etc/mihomo/config.yaml >/var/log/mihomo-gold.log 2>&1 &
+  mihomo_pid=$!
+  sleep 1
+  if ! kill -0 "$mihomo_pid" 2>/dev/null; then
+    echo "GOLD_MIHOMO_FAILED: mihomo exited immediately" > /dev/ttyS0 2>/dev/null || true
+  fi
+else
+  echo "GOLD_MIHOMO_FAILED: missing mihomo binary or config.yaml" > /dev/ttyS0 2>/dev/null || true
+fi"""
+        vnc_secret_block = """# Provision VNC-only secret from private GVMSECRETS ISO
+if [ -f /run/gold-secrets/vnc-pass ]; then
+  vncpasswd -f < /run/gold-secrets/vnc-pass > /home/golduser/.vnc/passwd
+  chown -R golduser:golduser /home/golduser/.vnc /home/golduser/.config
+  chmod 0600 /home/golduser/.vnc/passwd
+fi"""
+        nonce_line = (
+            f'([ -w /dev/ttyS0 ] && echo "GVM_SECRETS_CONSUMED={secrets_nonce}" > /dev/ttyS0) || true\n'
+            if secrets_nonce else ''
+        )
+        secret_cleanup = (
+            'umount /run/gold-secrets 2>/dev/null || true\n'
+            'rmdir /run/gold-secrets 2>/dev/null || true\n'
+            + nonce_line
+        )
+    else:
+        raise ValueError(f'Unsupported share_transport: {share_transport}')
+
+    if network_mode == 'protected':
+        vpn_block = f"""
+{vpn_source_block}
 export http_proxy="http://127.0.0.1:{GUEST_MIHOMO_PORT}"
 export https_proxy="http://127.0.0.1:{GUEST_MIHOMO_PORT}"
 export HTTP_PROXY="$http_proxy"
@@ -374,6 +507,11 @@ fi
 # Detect the public exit through the same explicit proxy the desktop uses.
 # Start independently so a slow geolocation service cannot delay VNC.
 (
+  log_console() {{
+    if [ -w /dev/hvc0 ]; then echo "$1" > /dev/hvc0
+    elif [ -w /dev/ttyS0 ]; then echo "$1" > /dev/ttyS0
+    fi
+  }}
   lookup() {{
     curl --disable --fail --silent --show-error --noproxy '' --proxy "$https_proxy" \\
       --connect-timeout 5 --max-time 12 --max-filesize 4096 "$1"
@@ -390,11 +528,11 @@ fi
     timedatectl set-timezone "$zone" || continue
     actual=$(timedatectl show --property=Timezone --value)
     if [[ "$actual" == "$zone" ]]; then
-      echo "gold-vpn-timezone: applied $actual" > /dev/hvc0
+      log_console "gold-vpn-timezone: applied $actual"
       exit 0
     fi
   done
-  echo "gold-vpn-timezone: could not synchronize via proxy" > /dev/hvc0
+  log_console "gold-vpn-timezone: could not synchronize via proxy"
 ) </dev/null >/var/log/gold-vpn-timezone.log 2>&1 &
 cat <<'WRAP' > /usr/local/bin/gold-browser
 #!/usr/bin/env bash
@@ -440,20 +578,12 @@ chmod 0755 /usr/local/bin/gold-browser
 
     return f"""#!/usr/bin/env bash
 set -u
+{secret_preamble}
 {mount_block}
 {vpn_block}
 
-# Provision VNC-only secret from private 0700 VirtioFS share gvm-vnc and unmount immediately.
-mkdir -p /run/gold-vnc /home/golduser/.vnc /home/golduser/.config/openbox
-chmod 0700 /run/gold-vnc /home/golduser/.vnc
-mount -t virtiofs -o ro gvm-vnc /run/gold-vnc 2>/dev/null || true
-if [ -f /run/gold-vnc/vnc-pass ]; then
-  vncpasswd -f < /run/gold-vnc/vnc-pass > /home/golduser/.vnc/passwd
-  chown -R golduser:golduser /home/golduser/.vnc /home/golduser/.config
-  chmod 0600 /home/golduser/.vnc/passwd
-fi
-umount /run/gold-vnc 2>/dev/null || true
-rmdir /run/gold-vnc 2>/dev/null || true
+{vnc_secret_block}
+{secret_cleanup}
 
 pkill -f Xtigervnc 2>/dev/null || true
 su - golduser -c '
@@ -563,7 +693,7 @@ CONFIG
     XVNC_DEGRADED=1
     if [ "$CLIP_ENABLED" = "0" ]; then
       clip_state disabled_unenforced clipboard_args_rejected none
-      echo "GOLD_CLIPBOARD_UNENFORCED" > /dev/hvc0 2>/dev/null || true
+      echo "GOLD_CLIPBOARD_UNENFORCED" > {serial_dev} 2>/dev/null || true
     else
       clip_state degraded clipboard_args_rejected "$CLIP_DAEMON"
     fi
@@ -615,10 +745,10 @@ CONFIG
   elif [ "$XVNC_DEGRADED" != "1" ]; then
     if [ -z "$XVNC_CLIP_ARGS" ]; then
       clip_state disabled_unenforced clipboard_args_unprobed none
-      echo "GOLD_CLIPBOARD_UNENFORCED" > /dev/hvc0 2>/dev/null || true
+      echo "GOLD_CLIPBOARD_UNENFORCED" > {serial_dev} 2>/dev/null || true
     else
       clip_state disabled "" none
-      echo "GOLD_CLIPBOARD_ENFORCED" > /dev/hvc0 2>/dev/null || true
+      echo "GOLD_CLIPBOARD_ENFORCED" > {serial_dev} 2>/dev/null || true
     fi
   fi
   tint2 >/tmp/tint2.log 2>&1 &
@@ -628,7 +758,7 @@ CONFIG
     ime_wait=$((ime_wait + 1))
   done
   if [ -e /run/gold-ime-preparing ]; then
-    echo "gold-ime: timed out waiting for IME install after {IME_WAIT_MAX_SECONDS}s" > /dev/hvc0 2>/dev/null || true
+    echo "gold-ime: timed out waiting for IME install after {IME_WAIT_MAX_SECONDS}s" > {serial_dev} 2>/dev/null || true
   fi
   if command -v fcitx5 >/dev/null; then
     fcitx5 -d >/tmp/gold-ime-session.log 2>&1
@@ -647,33 +777,42 @@ def build_seed_iso(
     boot_script: str,
     timezone: str | None = None,
 ) -> None:
+    meta_data = f'instance-id: {instance_id}\nlocal-hostname: {hostname}\n'
+    b64 = base64.b64encode(boot_script.encode('utf-8')).decode('ascii')
+    tz_line = ''
+    if (
+        isinstance(timezone, str)
+        and timezone
+        and '..' not in timezone.split('/')
+        and _TZ_RE.fullmatch(timezone)
+    ):
+        tz_line = f'timezone: {timezone}\n'
+    user_data = (
+        '#cloud-config\n'
+        f'{tz_line}'
+        'write_files:\n'
+        '  - path: /usr/local/bin/gold-start-gui.sh\n'
+        "    permissions: '0755'\n"
+        '    encoding: b64\n'
+        f'    content: {b64}\n'
+        'runcmd:\n'
+        '  - [bash, /usr/local/bin/gold-start-gui.sh]\n'
+    )
+    if pcompat.IS_WINDOWS or not Path('/usr/bin/hdiutil').is_file():
+        iso9660_builder.write_iso_file(
+            seed_iso,
+            'cidata',
+            {
+                'meta-data': meta_data.encode('utf-8'),
+                'user-data': user_data.encode('utf-8'),
+            },
+        )
+        return
+
     tmp = Path(tempfile.mkdtemp(prefix='seed-', dir=str(work_root)))
     os.chmod(tmp, 0o700)
     try:
-        (tmp / 'meta-data').write_text(
-            f'instance-id: {instance_id}\nlocal-hostname: {hostname}\n',
-            encoding='utf-8',
-        )
-        b64 = base64.b64encode(boot_script.encode('utf-8')).decode('ascii')
-        tz_line = ''
-        if (
-            isinstance(timezone, str)
-            and timezone
-            and '..' not in timezone.split('/')
-            and _TZ_RE.fullmatch(timezone)
-        ):
-            tz_line = f'timezone: {timezone}\n'
-        user_data = (
-            '#cloud-config\n'
-            f'{tz_line}'
-            'write_files:\n'
-            '  - path: /usr/local/bin/gold-start-gui.sh\n'
-            "    permissions: '0755'\n"
-            '    encoding: b64\n'
-            f'    content: {b64}\n'
-            'runcmd:\n'
-            '  - [bash, /usr/local/bin/gold-start-gui.sh]\n'
-        )
+        (tmp / 'meta-data').write_text(meta_data, encoding='utf-8')
         (tmp / 'user-data').write_text(user_data, encoding='utf-8')
         res = subprocess.run(
             ['/usr/bin/hdiutil', 'makehybrid', '-iso', '-joliet',
@@ -687,7 +826,72 @@ def build_seed_iso(
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-def _offline_policy(guest_mac: str) -> debian_policy.DebianPacketPolicy:
+def build_qemu_vm_command(
+    *,
+    qemu_bin: Path,
+    ovmf_code: Path,
+    efi_vars: Path,
+    disk_path: Path,
+    disk_format: str,
+    seed_iso: Path,
+    secrets_iso: Path,
+    mac: str,
+    cpus: int,
+    memory_mib: int,
+    relay_port: int,
+    qmp_socket: Path | None = None,
+    qmp_port: int | None = None,
+    serial_log: Path,
+    accel: str | None = None,
+    cpu: str | None = None,
+    start_paused: bool = True,
+) -> list[str]:
+    """Construct the hardened QEMU command line for a Windows Debian 13 AMD64 VM.
+
+    Uses either a reverse-connect loopback QMP client (`qmp_port`, accepted exclusively from
+    the spawned QEMU PID via `QmpReverseServer` — never an unauthenticated QEMU server port)
+    or a private AF_UNIX QMP socket (`qmp_socket`), disables HMP monitor (`-monitor none`),
+    disables user config (`-no-user-config`), and starts paused (`-S`) until QMP connects and
+    issues `cont`.
+    """
+    if qmp_port is not None:
+        qmp_chardev = f'socket,id=qmp0,host=127.0.0.1,port={int(qmp_port)}'
+    elif qmp_socket is not None:
+        qmp_chardev = f'socket,id=qmp0,path={qmp_socket},server=on,wait=off'
+    else:
+        raise ValueError('Either qmp_port or qmp_socket is required')
+    eff_accel = pcompat.windows_qemu_accel() if accel is None else accel
+    eff_cpu = pcompat.windows_qemu_cpu() if cpu is None else cpu
+    cmd = [
+        str(qemu_bin),
+        '-no-user-config',
+        '-machine', f'q35,accel={eff_accel}',
+        '-cpu', eff_cpu,
+        '-smp', str(cpus),
+        '-m', str(memory_mib),
+        '-nodefaults',
+        '-display', 'none',
+        '-monitor', 'none',
+        '-drive', f'if=pflash,format=raw,readonly=on,file={ovmf_code}',
+        '-drive', f'if=pflash,format=raw,file={efi_vars}',
+        '-drive', f'if=virtio,format={disk_format},file={disk_path}',
+        '-drive', f'id=cd-seed,if=none,media=cdrom,readonly=on,format=raw,file={seed_iso}',
+        '-device', 'ide-cd,bus=ide.0,id=dev-seed,drive=cd-seed',
+        '-drive', f'id=cd-secrets,if=none,media=cdrom,readonly=on,format=raw,file={secrets_iso}',
+        '-device', 'ide-cd,bus=ide.1,id=dev-secrets,drive=cd-secrets',
+        '-netdev', f'socket,id=net0,connect=127.0.0.1:{relay_port}',
+        '-device', f'virtio-net-pci,netdev=net0,mac={mac}',
+        '-device', 'virtio-rng-pci',
+        '-chardev', qmp_chardev,
+        '-mon', 'chardev=qmp0,mode=control',
+        '-serial', f'file:{serial_log}',
+    ]
+    if start_paused:
+        cmd.append('-S')
+    return cmd
+
+
+def _offline_policy(guest_mac: str, *, host_share_port: int | None = None) -> debian_policy.DebianPacketPolicy:
     """First-class zero-egress Debian policy constructed with no external endpoints."""
     return debian_policy.DebianPacketPolicy(
         guest_mac,
@@ -697,6 +901,8 @@ def _offline_policy(guest_mac: str) -> debian_policy.DebianPacketPolicy:
         guest_ip=GUEST_IP,
         gateway_ip=GATEWAY_IP,
         gateway_mac=GATEWAY_MAC,
+        host_ip=HOST_IP,
+        host_share_port=host_share_port,
     )
 
 
@@ -708,14 +914,440 @@ def _stop_proc(proc: subprocess.Popen | None, signum: int = signal.SIGTERM, time
     if proc is None or proc.poll() is not None:
         return
     try:
-        proc.send_signal(signum)
+        if pcompat.IS_WINDOWS:
+            proc.terminate()
+        else:
+            proc.send_signal(signum)
         try:
             proc.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait(timeout=5)
-    except ProcessLookupError:
+    except (ProcessLookupError, OSError):
         pass
+
+
+def _run_vm_windows_qemu(
+    *,
+    state_dir: Path,
+    source_dir: Path,
+    vm_id: str,
+    network_mode: str,
+    self_test: bool = False,
+    clipboard_enabled: bool | None = None,
+) -> int:
+    vdir = dreg.vm_dir(state_dir, vm_id)
+    registry.safe_path(vdir, must_exist=True)
+
+    lock_fd = _acquire_run_lock(vdir / 'run.lock')
+    if lock_fd is None:
+        print('Debian VM is already running', file=sys.stderr, flush=True)
+        return 3
+
+    shutdown_req = vdir / 'shutdown.request'
+    forcestop_req = vdir / 'forcestop.request'
+    for ctrl in (shutdown_req, forcestop_req):
+        try:
+            ctrl.unlink()
+        except FileNotFoundError:
+            pass
+
+    status: dict = {
+        'version': 1,
+        'vm_id': vm_id,
+        'state': 'starting',
+        'network_mode': network_mode,
+        'network_protected': True,
+        'launcher_pid': os.getpid(),
+        'vm_pid': None,
+        'gvproxy_pid': None,
+        'vnc_port': None,
+        'vnc_ready': False,
+        'started_unix': time.time(),
+        'active_shares': [],
+        'packet_stats': {},
+        'exit_code': None,
+    }
+    _write_status(vdir, status)
+
+    policy: debian_policy.DebianPacketPolicy | None = None
+    backend: subprocess.Popen | None = None
+    child: subprocess.Popen | None = None
+    job_obj = pcompat.WindowsJobObject()
+    relay: qemu_net_relay.QemuPacketRelay | None = None
+    qmp_srv: qemu_net_relay.QmpReverseServer | None = None
+    qmp: qemu_net_relay.QmpClient | None = None
+    share_server: win_share_server.LoopbackShareServer | None = None
+    backend_log = None
+    run_dir: Path | None = None
+    secrets_iso: Path | None = None
+    probe_stop = threading.Event()
+    force_stop = False
+    graceful_requested = False
+
+    try:
+        config = registry.read_private(vdir / 'config.json')
+        if not isinstance(config, dict) or config.get('vm_id') != vm_id:
+            raise RuntimeError('Invalid Debian VM config.json')
+
+        tcg_dev = pcompat.windows_tcg_dev_enabled()
+        if pcompat.IS_WINDOWS and not tcg_dev and not pcompat.check_whpx_available():
+            raise RuntimeError('Windows Hypervisor Platform (WHPX) is not enabled')
+
+        qemu_bin = artifacts.locate_qemu_binary(state_dir, source_dir=source_dir)
+        ovmf = artifacts.locate_ovmf_firmware(state_dir, source_dir=source_dir)
+        if qemu_bin is None or ovmf is None:
+            raise RuntimeError('QEMU or OVMF UEFI firmware missing')
+        ovmf_code, _ovmf_vars_tpl = ovmf
+        gvproxy_bin = artifacts.ensure_debian_gvproxy(state_dir, allow_download=False, source_dir=source_dir)
+
+        mac = str(config['mac'])
+        vnc_port = int(config['vnc_port'])
+        cpus = int(config['cpus'])
+        memory_mib = int(config['memory_gib']) * 1024
+        disk_path = dreg.vm_disk_path(state_dir, vm_id, config)
+        disk_format = 'qcow2' if disk_path.suffix.lower() == '.qcow2' else 'raw'
+        status['vnc_port'] = vnc_port
+        vnc_password = dreg.read_vnc_password(state_dir, vm_id)
+
+        configured_shares = dreg.read_debian_shares(state_dir, vm_id)
+        enabled_shares = [s for s in configured_shares if s.get('enabled', True)]
+        share_port: int | None = None
+        if enabled_shares:
+            share_server = win_share_server.LoopbackShareServer(enabled_shares)
+            share_server.start()
+            share_port = share_server.port
+
+        if network_mode == 'protected':
+            bundle = dreg.read_vpn_bundle(state_dir, vm_id)
+            if bundle is None:
+                raise RuntimeError('Protected mode requires validated atomic vpn-bundle.json')
+            endpoints = [tuple(ep) for ep in bundle['endpoints']]
+            mihomo_cfg = bundle['mihomo_config']
+            policy = debian_policy.DebianPacketPolicy(
+                mac,
+                endpoints,
+                vnc_port=GUEST_VNC_PORT,
+                offline=False,
+                guest_ip=GUEST_IP,
+                gateway_ip=GATEWAY_IP,
+                gateway_mac=GATEWAY_MAC,
+                host_ip=HOST_IP,
+                host_share_port=share_port,
+            )
+            mihomo_bin = artifacts.ensure_mihomo_linux(state_dir, allow_download=False, arch='amd64')
+        elif network_mode == 'offline':
+            mihomo_cfg = None
+            mihomo_bin = None
+            policy = _offline_policy(mac, host_share_port=share_port)
+        else:
+            raise RuntimeError('Unsupported network mode: ' + network_mode)
+
+        work_base = artifacts.tmp_root(state_dir)
+        _cleanup_stale_run_dirs(work_base, vm_id)
+        run_dir = Path(tempfile.mkdtemp(prefix=f'run-{vm_id[:8]}-', dir=str(work_base))).resolve(strict=True)
+        pcompat.harden_private_path(run_dir, is_dir=True)
+
+        effective_clipboard = (
+            bool(clipboard_enabled)
+            if clipboard_enabled is not None
+            else bool(config.get('clipboard_enabled', True))
+        )
+        status['clipboard_effective'] = effective_clipboard
+        status['clipboard_guest_enforced'] = True if effective_clipboard else None
+        status['active_shares'] = enabled_shares
+        status['packet_stats'] = policy.snapshot()
+        _write_status(vdir, status)
+
+        guest_mounts = [(f'gvm-s{idx}', sh['name'], bool(sh['read_only'])) for idx, sh in enumerate(enabled_shares)]
+        secret_files: dict[str, bytes] = {
+            'vnc-pass': (vnc_password + '\n').encode('utf-8'),
+        }
+        if network_mode == 'protected':
+            assert mihomo_bin is not None and mihomo_cfg is not None
+            secret_files['mihomo'] = mihomo_bin.read_bytes()
+            secret_files['config.yaml'] = (
+                json.dumps(mihomo_cfg, sort_keys=True, separators=(',', ':'), ensure_ascii=True) + '\n'
+            ).encode('utf-8')
+        if share_server is not None:
+            secret_files['dav-secret'] = (share_server.password + '\n').encode('utf-8')
+
+        secrets_nonce = secrets.token_hex(16)
+        secrets_iso = run_dir / 'secrets.iso'
+        iso9660_builder.write_iso_file(secrets_iso, 'GVMSECRETS', secret_files)
+
+        host_tz = _detect_host_timezone()
+        seed_iso = run_dir / 'seed.iso'
+        boot_script = _build_guest_boot_script(
+            network_mode=network_mode,
+            share_mounts=guest_mounts,
+            host_timezone=host_tz,
+            host_utc_epoch=int(time.time()),
+            clipboard_enabled=effective_clipboard,
+            share_transport='qemu-iso-davfs',
+            share_port=share_port,
+            secrets_nonce=secrets_nonce,
+        )
+        build_seed_iso(
+            seed_iso,
+            work_root=run_dir,
+            instance_id=f'gold-deb-{vm_id[:8]}-{int(time.time())}',
+            hostname=f'gold-{vm_id[:8]}',
+            boot_script=boot_script,
+            timezone=host_tz,
+        )
+
+        gv_port = qemu_net_relay.reserve_loopback_port()
+        qmp_srv = qemu_net_relay.QmpReverseServer(
+            timeout=5.0,
+            peer_pid_lookup_fn=pcompat.lookup_loopback_peer_pid if pcompat.IS_WINDOWS else None,
+        )
+        serial_log = vdir / 'serial.log'
+
+        gv_cfg = run_dir / 'gv.yaml'
+        gv_cfg.write_text(
+            'stack:\n'
+            '  subnet: "192.168.127.0/24"\n'
+            f'  gatewayIP: "{GATEWAY_IP}"\n'
+            f'  deviceIP: "{GUEST_IP}"\n'
+            f'  hostIP: "{HOST_IP}"\n'
+            f'  gatewayMacAddress: "{GATEWAY_MAC}"\n'
+            '  dhcpStaticLeases:\n'
+            f'    "{GUEST_IP}": "{mac}"\n'
+            '  forwards:\n'
+            f'    "127.0.0.1:{vnc_port}": "{GUEST_IP}:{GUEST_VNC_PORT}"\n',
+            encoding='utf-8',
+        )
+
+        # Note: Do NOT expose gvproxy services API on loopback TCP (prevents dynamic port-forward abuse).
+        backend_log = (run_dir / 'gvproxy.log').open('wb')
+        backend = pcompat.popen_in_job(
+            [str(gvproxy_bin), '--config', str(gv_cfg),
+             '--listen-qemu', f'tcp://127.0.0.1:{gv_port}',
+             '--mtu', '1500'],
+            job_obj,
+            stdin=subprocess.DEVNULL, stdout=backend_log, stderr=subprocess.STDOUT,
+            env=pcompat.clean_subprocess_env(), **pcompat.popen_hidden_kwargs(),
+        )
+
+        relay = qemu_net_relay.QemuPacketRelay(
+            gvproxy_port=gv_port,
+            policy=policy,
+            expected_peer_pid_fn=lambda: child.pid if child is not None else None,
+            peer_pid_lookup_fn=pcompat.lookup_loopback_peer_pid if pcompat.IS_WINDOWS else None,
+        )
+        relay.connect_backend(timeout=15.0, expected_backend_pid=backend.pid)
+
+        cmd = build_qemu_vm_command(
+            qemu_bin=qemu_bin,
+            ovmf_code=ovmf_code,
+            efi_vars=vdir / 'efi-vars.bin',
+            disk_path=disk_path,
+            disk_format=disk_format,
+            seed_iso=seed_iso,
+            secrets_iso=secrets_iso,
+            mac=mac,
+            cpus=cpus,
+            memory_mib=memory_mib,
+            relay_port=relay.listen_port,
+            qmp_port=qmp_srv.listen_port,
+            serial_log=serial_log,
+            accel=pcompat.windows_qemu_accel(),
+            cpu=pcompat.windows_qemu_cpu(),
+            start_paused=True,
+        )
+        child = pcompat.popen_in_job(
+            cmd,
+            job_obj,
+            stdin=subprocess.DEVNULL, cwd=str(qemu_bin.parent),
+            env=pcompat.clean_subprocess_env(), **pcompat.popen_hidden_kwargs(),
+        )
+        status.update(state='starting', vm_pid=child.pid, gvproxy_pid=backend.pid)
+        _write_status(vdir, status)
+
+        qmp = qmp_srv.accept_client(expected_pid=child.pid, deadline_seconds=15.0)
+        qmp.cont()
+        status['state'] = 'running'
+        _write_status(vdir, status)
+
+        vnc_banner: list[str] = []
+
+        def _probe_loop() -> None:
+            while not probe_stop.is_set() and not vnc_banner:
+                banner = _probe_rfb(vnc_port, timeout=0.8)
+                if banner:
+                    vnc_banner.append(banner)
+                    return
+                probe_stop.wait(0.8)
+
+        threading.Thread(target=_probe_loop, daemon=True).start()
+
+        last_status_flush = time.monotonic()
+        t_start = last_status_flush
+        sent_acpi = False
+        ejected_secrets = False
+        secrets_marker = f'GVM_SECRETS_CONSUMED={secrets_nonce}'
+        mihomo_scan_offset = 0
+        clip_unenforced_offset = 0
+        clip_enforced_offset = 0
+
+        def _eject_and_wipe_secrets() -> None:
+            nonlocal ejected_secrets
+            if ejected_secrets:
+                return
+            ejected_secrets = True
+            try:
+                assert qmp is not None
+                qmp.eject_device('dev-secrets', force=True)
+            except Exception as exc:
+                status['secrets_wipe_warning'] = f'eject_failed:{type(exc).__name__}'
+            if secrets_iso is not None and secrets_iso.exists():
+                if not _secure_unlink(secrets_iso, retries=6, retry_delay=0.15):
+                    status['secrets_wipe_warning'] = 'secrets_iso_pending_cleanup'
+                else:
+                    status.pop('secrets_wipe_warning', None)
+
+        while child.poll() is None and not force_stop:
+            now = time.monotonic()
+
+            if forcestop_req.exists():
+                force_stop = True
+                break
+
+            if not graceful_requested and shutdown_req.exists():
+                graceful_requested = True
+
+            if graceful_requested and not sent_acpi:
+                sent_acpi = True
+                try:
+                    qmp.system_powerdown()
+                except Exception:
+                    pass
+                status['state'] = 'stopping'
+                status['packet_stats'] = policy.snapshot()
+                _write_status(vdir, status)
+                last_status_flush = now
+
+            if serial_log.is_file():
+                if network_mode == 'protected' and not status.get('mihomo_error'):
+                    mihomo_scan_offset, mihomo_err = _scan_serial_for_mihomo_failure(serial_log, mihomo_scan_offset)
+                    if mihomo_err:
+                        status['mihomo_error'] = mihomo_err
+                        _write_status(vdir, status)
+                if not effective_clipboard and status.get('clipboard_guest_enforced') is None:
+                    clip_unenforced_offset, saw_un = _scan_serial_for_clipboard_unenforced(serial_log, clip_unenforced_offset)
+                    if saw_un:
+                        status['clipboard_guest_enforced'] = False
+                        _write_status(vdir, status)
+                    else:
+                        clip_enforced_offset, saw_en = _scan_serial_for_clipboard_enforced(serial_log, clip_enforced_offset)
+                        if saw_en:
+                            status['clipboard_guest_enforced'] = True
+                            _write_status(vdir, status)
+                if not ejected_secrets:
+                    try:
+                        if secrets_marker in serial_log.read_text(encoding='utf-8', errors='replace'):
+                            _eject_and_wipe_secrets()
+                            _write_status(vdir, status)
+                    except OSError:
+                        pass
+
+            if not status['vnc_ready'] and vnc_banner:
+                listener_state = _check_gvproxy_vnc_listener(backend.pid, vnc_port)
+                if listener_state == 'in_use_by_other':
+                    raise LauncherError('vnc_port_hijacked', f'本地 VNC 端口 127.0.0.1:{vnc_port} 被非本机 gvproxy 进程占用或绑定到非回环地址')
+                if listener_state == 'owned':
+                    status['vnc_ready'] = True
+                    status['packet_stats'] = policy.snapshot()
+                    _eject_and_wipe_secrets()
+                    _write_status(vdir, status)
+                    last_status_flush = now
+                    if self_test and not sent_acpi:
+                        graceful_requested = True
+
+            if self_test and not status['vnc_ready'] and now - t_start > 90.0:
+                raise RuntimeError('Self-test timeout waiting for VNC RFB banner')
+            if self_test and sent_acpi and now - t_start > 130.0:
+                raise RuntimeError('Self-test timeout waiting for graceful ACPI poweroff')
+
+            if now - last_status_flush >= 3.0:
+                status['packet_stats'] = policy.snapshot()
+                _write_status(vdir, status)
+                last_status_flush = now
+
+            relay.step(timeout=0.05)
+
+            if (
+                relay.vm_closed
+                and not graceful_requested
+                and relay.vm_closed_at is not None
+                and (time.monotonic() - relay.vm_closed_at) > 15.0
+                and child.poll() is None
+            ):
+                raise RuntimeError('VM network peer closed unexpectedly while VM is still running')
+
+        if force_stop and child.poll() is None:
+            try:
+                if qmp is not None:
+                    qmp.quit()
+            except Exception:
+                pass
+            _stop_proc(child, timeout=8.0)
+
+        rc = child.poll()
+        status['exit_code'] = rc
+        if not force_stop and rc not in (0, None):
+            status['state'] = 'failed'
+            status['error_type'] = f'vm_exit_{rc}'
+            return 1
+        status['state'] = 'stopped'
+        return 0
+    except Exception as exc:
+        status['state'] = 'failed-closed'
+        status['error_type'] = type(exc).__name__
+        print(f'[debian_launcher] Failed closed ({type(exc).__name__}): {exc}', file=sys.stderr, flush=True)
+        return 1
+    finally:
+        probe_stop.set()
+        if qmp is not None:
+            qmp.close()
+        if qmp_srv is not None:
+            qmp_srv.close()
+        if relay is not None:
+            relay.close()
+        if child is not None and child.poll() is None:
+            _stop_proc(child, timeout=10.0)
+        _stop_proc(backend, timeout=5.0)
+        job_obj.terminate_all()
+        job_obj.close()
+        if share_server is not None:
+            try:
+                share_server.stop()
+            except Exception:
+                pass
+        if backend_log is not None:
+            backend_log.close()
+        for ctrl in (shutdown_req, forcestop_req):
+            try:
+                ctrl.unlink()
+            except FileNotFoundError:
+                pass
+        if secrets_iso is not None and secrets_iso.exists():
+            if _secure_unlink(secrets_iso, retries=6, retry_delay=0.15):
+                status.pop('secrets_wipe_warning', None)
+        if run_dir is not None:
+            shutil.rmtree(run_dir, ignore_errors=True)
+        status['ended_unix'] = time.time()
+        if policy is not None:
+            status['packet_stats'] = policy.snapshot()
+        try:
+            _write_status(vdir, status)
+        finally:
+            try:
+                pcompat.unlock_fd(lock_fd)
+            except OSError:
+                pass
+            os.close(lock_fd)
 
 
 def run_vm(
@@ -727,6 +1359,15 @@ def run_vm(
     self_test: bool = False,
     clipboard_enabled: bool | None = None,
 ) -> int:
+    if pcompat.IS_WINDOWS:
+        return _run_vm_windows_qemu(
+            state_dir=state_dir,
+            source_dir=source_dir,
+            vm_id=vm_id,
+            network_mode=network_mode,
+            self_test=self_test,
+            clipboard_enabled=clipboard_enabled,
+        )
     os.umask(0o077)
     vdir = dreg.vm_dir(state_dir, vm_id)
     registry.safe_path(vdir, must_exist=True)
@@ -866,7 +1507,7 @@ def run_vm(
         run_dir = Path(tempfile.mkdtemp(prefix=f'run-{vm_id[:8]}-', dir=str(work_base))).resolve(strict=True)
         os.chmod(run_dir, 0o700)
         run_dir_lock_fd = os.open(str(run_dir / '.run.lock'), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-        fcntl.flock(run_dir_lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        pcompat.lock_fd_exclusive(run_dir_lock_fd, blocking=False)
 
         status['active_shares'] = enabled_shares
         status['packet_stats'] = policy.snapshot()

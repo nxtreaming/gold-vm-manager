@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import ipaddress
 import math
+import struct
 import threading
 import time
 from collections import Counter
@@ -22,7 +23,7 @@ import packet_policy
 
 
 class DebianPacketPolicy(packet_policy.PacketPolicy):
-    """Stateful L2/L3/L4 filter for a single Debian 13 ARM64 VZ guest."""
+    """Stateful L2/L3/L4 filter for a single Debian 13 (macOS VZ or Windows QEMU) guest."""
 
     def __init__(
         self,
@@ -34,6 +35,8 @@ class DebianPacketPolicy(packet_policy.PacketPolicy):
         guest_ip: str = '192.168.127.2',
         gateway_ip: str = '192.168.127.1',
         gateway_mac: str = '5a:94:ef:e4:0c:dd',
+        host_ip: str = '192.168.127.254',
+        host_share_port: int | None = None,
         max_flows: int = 512,
         max_dhcp_transactions: int = 16,
         tcp_timeout: float = 300.0,
@@ -45,6 +48,11 @@ class DebianPacketPolicy(packet_policy.PacketPolicy):
             raise ValueError('vnc_port must be a valid non-DNS TCP port')
         if type(offline) is not bool:
             raise ValueError('offline must be bool')
+        if host_share_port is not None:
+            if (type(host_share_port) is not int
+                    or not 1024 <= host_share_port <= 65535
+                    or host_share_port in (vnc_port, 53, 18765)):
+                raise ValueError('host_share_port must be a valid ephemeral non-control TCP port distinct from vnc_port')
         parsed_endpoints = frozenset(self._endpoint(item) for item in endpoints)
         if offline:
             if parsed_endpoints:
@@ -56,15 +64,19 @@ class DebianPacketPolicy(packet_policy.PacketPolicy):
         self.gateway_mac = packet_policy._mac(gateway_mac)
         self.guest_ip = ipaddress.IPv4Address(guest_ip).packed
         self.gateway_ip = ipaddress.IPv4Address(gateway_ip).packed
+        self.host_ip = ipaddress.IPv4Address(host_ip).packed
         if self.guest_mac == self.gateway_mac or self.guest_ip == self.gateway_ip:
             raise ValueError('guest and gateway identities must differ')
+        if self.host_ip in (self.guest_ip, self.gateway_ip):
+            raise ValueError('host_ip must differ from guest_ip and gateway_ip')
         subnet = ipaddress.IPv4Network('192.168.127.0/24')
         if any(ipaddress.IPv4Address(a) not in subnet or a[-1] in (0, 255)
-               for a in (self.guest_ip, self.gateway_ip)):
-            raise ValueError('guest and gateway must be usable 192.168.127.0/24 addresses')
+               for a in (self.guest_ip, self.gateway_ip, self.host_ip)):
+            raise ValueError('guest, gateway and host must be usable 192.168.127.0/24 addresses')
 
         self._allow_management = True
         self._vnc_port = vnc_port
+        self._host_share_port = host_share_port
         self._offline = offline
         self.max_flows = packet_policy._positive_int(max_flows, 'max_flows')
         self.max_dhcp_transactions = packet_policy._positive_int(max_dhcp_transactions, 'max_dhcp_transactions')
@@ -83,17 +95,94 @@ class DebianPacketPolicy(packet_policy.PacketPolicy):
         self._last_now = -math.inf
         self._next_gc = -math.inf
 
+    def _arp(self, frame: bytes, outbound: bool, eth_dst: bytes) -> None:
+        if self._host_share_port is None:
+            super()._arp(frame, outbound, eth_dst)
+            return
+        packet_policy._require(len(frame) >= 42, 'arp_length')
+        self._padding(frame, 42)
+        htype, ptype, hlen, plen, op = struct.unpack_from('!HHBBH', frame, 14)
+        packet_policy._require((htype, ptype, hlen, plen) == (1, 0x0800, 6, 4) and op in (1, 2), 'arp_header')
+        sha, spa, tha, tpa = frame[22:28], frame[28:32], frame[32:38], frame[38:42]
+        packet_policy._require(sha == (self.guest_mac if outbound else self.gateway_mac), 'arp_sender_mac')
+        allowed_peers = (self.gateway_ip, self.host_ip)
+        if outbound:
+            if op == 1:
+                known_peer = (
+                    spa == self.guest_ip
+                    and tpa in allowed_peers
+                    and tha == self.gateway_mac
+                    and eth_dst == self.gateway_mac
+                )
+                packet_policy._require(
+                    (tha == packet_policy.ZERO_MAC and eth_dst in (packet_policy.BROADCAST_MAC, self.gateway_mac))
+                    or known_peer,
+                    'arp_request_target',
+                )
+                packet_policy._require(
+                    (spa == packet_policy.ZERO_IP and tpa == self.guest_ip and eth_dst == packet_policy.BROADCAST_MAC)
+                    or (
+                        spa == self.guest_ip
+                        and tpa in (self.guest_ip, *allowed_peers)
+                        and (tpa != self.guest_ip or eth_dst == packet_policy.BROADCAST_MAC)
+                    ),
+                    'arp_addresses',
+                )
+            else:
+                normal = (
+                    spa == self.guest_ip
+                    and tpa in allowed_peers
+                    and tha == self.gateway_mac
+                    and eth_dst == self.gateway_mac
+                )
+                gratuitous = (
+                    spa == tpa == self.guest_ip
+                    and eth_dst == packet_policy.BROADCAST_MAC
+                    and tha in (self.guest_mac, packet_policy.BROADCAST_MAC)
+                )
+                packet_policy._require(normal or gratuitous, 'arp_addresses')
+        else:
+            packet_policy._require(spa in allowed_peers, 'arp_gateway_ip')
+            if op == 1:
+                known_guest = (
+                    tpa == self.guest_ip
+                    and tha == self.guest_mac
+                    and eth_dst == self.guest_mac
+                )
+                packet_policy._require(
+                    (tha == packet_policy.ZERO_MAC and tpa in (self.guest_ip, spa))
+                    or known_guest,
+                    'arp_addresses',
+                )
+                packet_policy._require(tpa != spa or eth_dst == packet_policy.BROADCAST_MAC, 'arp_addresses')
+            else:
+                normal = tpa == self.guest_ip and tha == self.guest_mac and eth_dst == self.guest_mac
+                gratuitous = (
+                    tpa == spa
+                    and eth_dst == packet_policy.BROADCAST_MAC
+                    and tha in (self.gateway_mac, packet_policy.BROADCAST_MAC)
+                )
+                packet_policy._require(normal or gratuitous, 'arp_addresses')
+
     def _data(self, p: packet_policy._Packet, outbound: bool, now: float) -> None:
         packet_policy._require(p.sport != 53 and p.dport != 53, 'dns')
         peer, peer_port, local_port = (
             (p.dst, p.dport, p.sport) if outbound else (p.src, p.sport, p.dport)
         )
         management = p.protocol == 6 and peer == self.gateway_ip and local_port == self._vnc_port
+        local_share = (
+            self._host_share_port is not None
+            and p.protocol == 6
+            and peer == self.host_ip
+            and peer_port == self._host_share_port
+        )
         if management:
             packet_policy._require(
                 self._allow_management and 1024 <= peer_port <= 65535,
                 'management_disabled_or_port',
             )
+        elif local_share:
+            packet_policy._require(1024 <= local_port <= 65535, 'share_source_port')
         else:
             packet_policy._require((p.protocol, peer, peer_port) in self._endpoints, 'endpoint')
 

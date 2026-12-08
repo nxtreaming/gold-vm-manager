@@ -1,6 +1,5 @@
-"""Private registry for user-named, protected macOS VMs; no import side effects."""
+"""Private registry for user-named, protected VMs; no import side effects."""
 import json
-import fcntl
 from contextlib import contextmanager
 import os
 from pathlib import Path
@@ -9,8 +8,10 @@ import stat
 import tempfile
 import unicodedata
 
+import platform_compat as pcompat
+
 HOME = Path.home()
-STATE_DIR = HOME / 'Library/Application Support/GoldVMManager'
+STATE_DIR = pcompat.default_state_dir(HOME)
 REGISTRY_PATH = STATE_DIR / 'registry.json'
 LEGACY_NAMES = ('gold', 'gold-backup', 'gold-fresh')
 
@@ -26,17 +27,25 @@ def validate_name(value):
 
 def safe_path(path, must_exist=True):
     path = Path(path)
-    if not path.is_absolute() or '..' in path.parts or str(path).startswith('//'):
+    raw = str(path)
+    if not path.is_absolute() or '..' in path.parts or raw.startswith('//') or raw.startswith('\\\\'):
         raise ValueError('路径必须是规范绝对路径')
+    if pcompat.IS_WINDOWS and pcompat.has_windows_short_name(path):
+        raise ValueError('不接受 Windows 8.3 短文件名路径')
     for parent in reversed((path,) + tuple(path.parents)):
-        if parent.is_symlink():
+        if pcompat.is_reparse_or_symlink(parent):
             raise ValueError('不接受符号链接路径')
-    if path.resolve(strict=must_exist) != path:
+    resolved = path.resolve(strict=must_exist)
+    if pcompat.IS_WINDOWS:
+        if os.path.normcase(str(resolved)) != os.path.normcase(str(path)):
+            raise ValueError('路径身份不匹配')
+    elif resolved != path:
         raise ValueError('路径身份不匹配')
     return path
 
 
 def private_dir(path):
+    path = Path(path)
     safe_path(path, False)
     missing = []
     cursor = path
@@ -45,21 +54,24 @@ def private_dir(path):
         cursor = cursor.parent
     path.mkdir(mode=0o700, parents=True, exist_ok=True)
     for created in reversed(missing):
+        if pcompat.IS_WINDOWS:
+            pcompat.harden_private_path(created, is_dir=True)
         sync_directory(created)
         sync_directory(created.parent)
     s = path.stat()
-    if not stat.S_ISDIR(s.st_mode) or s.st_uid != os.getuid() or s.st_mode & 0o077:
+    if not pcompat.is_owned_private_stat(s, is_dir=True, path=path):
         raise ValueError('状态目录必须为当前用户的私有目录')
 
 
 def read_private(path, default=None):
+    path = Path(path)
     safe_path(path, False)
     if not path.exists():
         return default
-    fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW)
+    fd = pcompat.open_nofollow(path, os.O_RDONLY)
     try:
         s = os.fstat(fd)
-        if not stat.S_ISREG(s.st_mode) or s.st_uid != os.getuid() or s.st_mode & 0o077 or s.st_nlink != 1 or s.st_size > 1048576:
+        if not pcompat.is_owned_private_stat(s, is_dir=False, path=path) or s.st_size > 1048576:
             raise ValueError('私有配置权限或大小不正确')
         with os.fdopen(fd, 'r', encoding='utf-8', closefd=False) as f:
             def pairs(items):
@@ -75,38 +87,47 @@ def read_private(path, default=None):
 
 def sync_directory(path):
     safe_path(path)
-    fd = os.open(str(path), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
+    pcompat.sync_directory(Path(path))
 
 
 def write_private(path, data):
+    path = Path(path)
     private_dir(path.parent)
     safe_path(path, False)
     fd, filename = tempfile.mkstemp(prefix='.' + path.name + '-', dir=str(path.parent))
     tmp = Path(filename)
-    with os.fdopen(fd, 'w', encoding='utf-8') as f:
-        json.dump(data, f, ensure_ascii=False, allow_nan=False, indent=2)
-        f.write('\n'); f.flush(); os.fsync(f.fileno())
-    if tmp.resolve(strict=True) != path.parent.resolve() / tmp.name or path.is_symlink():
-        raise ValueError('配置写入路径发生变化')
-    os.replace(str(tmp), str(path))
-    sync_directory(path.parent)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            json.dump(data, f, ensure_ascii=False, allow_nan=False, indent=2)
+            f.write('\n'); f.flush(); os.fsync(f.fileno())
+        pcompat.harden_private_path(tmp, is_dir=False)
+        expected = path.parent.resolve() / tmp.name
+        resolved_tmp = tmp.resolve(strict=True)
+        mismatch = (
+            os.path.normcase(str(resolved_tmp)) != os.path.normcase(str(expected))
+            if pcompat.IS_WINDOWS else resolved_tmp != expected
+        )
+        if mismatch or pcompat.is_reparse_or_symlink(path):
+            raise ValueError('配置写入路径发生变化')
+        pcompat.safe_replace(tmp, path)
+        if pcompat.IS_WINDOWS:
+            pcompat.harden_private_path(path, is_dir=False)
+        sync_directory(path.parent)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
 
 
 @contextmanager
 def state_lock(directory=None):
-    directory = directory or STATE_DIR
+    directory = Path(directory) if directory is not None else STATE_DIR
     private_dir(directory)
     path = safe_path(directory / 'configuration.lock', False)
-    fd = os.open(str(path), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+    with pcompat.file_lock(path, blocking=True):
         yield
-    finally:
-        os.close(fd)
 
 
 def load_registry(path=None):

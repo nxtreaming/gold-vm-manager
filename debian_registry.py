@@ -10,7 +10,6 @@ from __future__ import annotations
 from contextlib import contextmanager
 import copy
 from datetime import datetime, timezone
-import fcntl
 import os
 from pathlib import Path
 import re
@@ -23,6 +22,7 @@ import uuid
 
 import debian_artifacts as artifacts
 import managed_registry as registry
+import platform_compat as pcompat
 import runtime_shares as shares_lib
 import vpn_store
 
@@ -81,7 +81,7 @@ def _validate_registry(data: dict) -> dict:
                 or not MAC_RE.fullmatch(str(entry.get('mac', '')))
                 or type(entry.get('vnc_port')) is not int
                 or not VNC_PORT_MIN <= entry['vnc_port'] <= VNC_PORT_MAX
-                or entry.get('engine') != 'debian-vz'
+                or entry.get('engine') not in ('debian-vz', 'debian-qemu')
                 or ('clipboard_enabled' in entry and type(entry.get('clipboard_enabled')) is not bool)):
             raise DebianRegistryError('invalid_debian_entry', 'Debian 虚拟机注册项无效', 500)
     return data
@@ -100,36 +100,30 @@ def try_vm_run_lock(vdir: Path):
     """Acquire non-blocking exclusive run.lock on vdir, or raise 409 if active/locked."""
     registry.safe_path(vdir, must_exist=True)
     lock_path = vdir / 'run.lock'
-    if lock_path.is_symlink():
+    if pcompat.is_reparse_or_symlink(lock_path):
         raise DebianRegistryError('unsafe_lock', '虚拟机运行锁路径异常', 500)
-    fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    fd = pcompat.open_nofollow(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
     try:
+        if pcompat.IS_WINDOWS:
+            pcompat.harden_private_path(lock_path, is_dir=False)
+            if not pcompat.verify_windows_owner(lock_path, is_dir=False):
+                raise DebianRegistryError('unsafe_lock', '虚拟机运行锁权限异常', 500)
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            pcompat.lock_fd_exclusive(fd, blocking=False)
         except BlockingIOError:
             raise DebianRegistryError('vm_running_or_locked', '虚拟机正在运行或启动/关机中，已拒绝操作', 409) from None
         yield fd
     finally:
+        try:
+            pcompat.unlock_fd(fd)
+        except OSError:
+            pass
         os.close(fd)
 
 
 def is_vm_run_locked(vdir: Path) -> bool:
     """Return True if another process currently holds vdir/run.lock."""
-    lock_path = vdir / 'run.lock'
-    if not lock_path.exists():
-        return False
-    if lock_path.is_symlink():
-        return True  # Fail closed!
-    fd = os.open(str(lock_path), os.O_RDWR | os.O_NOFOLLOW)
-    try:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return True
-        fcntl.flock(fd, fcntl.LOCK_UN)
-        return False
-    finally:
-        os.close(fd)
+    return pcompat.is_file_locked(vdir / 'run.lock')
 
 
 def _allocate_mac(existing: dict) -> str:
@@ -145,7 +139,10 @@ def _allocate_mac(existing: dict) -> str:
 def _port_available(port: int) -> bool:
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 0)
+        if pcompat.IS_WINDOWS:
+            pcompat.exclusive_socket_options(sock)
+        else:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 0)
         sock.bind(('127.0.0.1', port))
         return True
     except OSError:
@@ -156,10 +153,12 @@ def _port_available(port: int) -> bool:
 
 def _allocate_vnc_port(existing: dict) -> int:
     used = {entry['vnc_port'] for entry in existing.values()}
+    excluded = pcompat.windows_excluded_tcp_ports() if pcompat.IS_WINDOWS else ()
     for port in range(VNC_PORT_MIN, VNC_PORT_MAX + 1):
-        if port not in used and _port_available(port):
+        if port not in used and not pcompat.is_port_in_excluded_ranges(port, excluded) and _port_available(port):
             return port
-    raise DebianRegistryError('port_exhausted', '本地 VNC 端口池已满或均被占用', 409)
+    hint = '（部分端口可能被 Windows Hyper-V 保留，请查看 netsh int ipv4 show excludedportrange）' if pcompat.IS_WINDOWS else ''
+    raise DebianRegistryError('port_exhausted', f'本地 VNC 端口池已满或均被占用{hint}', 409)
 
 
 def _debian_mihomo_config(private_config: dict) -> dict:
@@ -249,8 +248,9 @@ def create_debian_vm(
     vpn_configuration_id: str | None = None,
     acknowledge_normalization: bool = False,
     existing_other_names: set[str] | None = None,
+    source_dir: Path | None = None,
 ) -> dict:
-    """Create a new Debian 13 VM by APFS CoW cloning outside state_lock, then atomic publish."""
+    """Create a new Debian 13 VM by CoW cloning outside state_lock, then atomic publish."""
     try:
         registry.validate_name(name)
     except ValueError as exc:
@@ -267,7 +267,11 @@ def create_debian_vm(
         active_golden = artifacts.resolve_active_golden(state_dir)
         if active_golden is None:
             raise DebianRegistryError('golden_not_ready', 'Debian 13 母镜像尚未准备就绪，请先准备或导入母镜像', 409)
-        golden_disk, golden_efi, _ = active_golden
+        golden_disk, golden_efi, golden_meta = active_golden
+        disk_format = str(golden_meta.get('disk_format') or ('qcow2' if golden_disk.suffix.lower() == '.qcow2' else 'raw'))
+        disk_name = artifacts.active_disk_filename(disk_format)
+        engine_name = artifacts.active_engine_name()
+        guest_os = str(golden_meta.get('os') or artifacts.active_guest_os())
 
         data = load_debian_registry(state_dir)
         # Pre-write 64-VM limit check BEFORE claiming VPN ticket or cloning disk!
@@ -285,16 +289,29 @@ def create_debian_vm(
         registry.private_dir(artifacts.debian_root(state_dir))
         registry.private_dir(vms_root(state_dir))
         stage_dir = Path(tempfile.mkdtemp(prefix='.creating-', dir=str(vms_root(state_dir)))).resolve(strict=True)
-        os.chmod(stage_dir, 0o700)
+        pcompat.harden_private_path(stage_dir, is_dir=True)
+        backing_gen = str(golden_meta.get('generation') or '') or None
 
     vdir = vm_dir(state_dir, vm_id)
     published = False
     try:
         # Phase 2: perform potentially slow disk/EFI cloning OUTSIDE global state_lock!
-        artifacts.apfs_clone_file(golden_disk, stage_dir / 'disk.raw')
+        dst_disk = stage_dir / disk_name
+        if disk_format == 'qcow2':
+            qemu_img = artifacts.locate_qemu_img_binary(state_dir, source_dir=source_dir)
+            if qemu_img is None:
+                raise DebianRegistryError('qemu_missing', '缺少 qemu-img，无法创建 qcow2 写时复制磁盘', 409)
+            artifacts.qcow2_create_overlay(golden_disk, dst_disk, qemu_img_bin=qemu_img)
+        else:
+            artifacts.apfs_clone_file(golden_disk, dst_disk)
         shutil.copyfile(golden_efi, stage_dir / 'efi-vars.bin')
-        os.chmod(stage_dir / 'efi-vars.bin', 0o600)
-        disk_bytes = (stage_dir / 'disk.raw').stat().st_size
+        pcompat.harden_private_path(stage_dir / 'efi-vars.bin', is_dir=False)
+        disk_bytes = dst_disk.stat().st_size
+        logical_gib = (
+            round(float(golden_meta['logical_gib']), 1)
+            if disk_format == 'qcow2' and isinstance(golden_meta.get('logical_gib'), (int, float))
+            else round(disk_bytes / (1024 ** 3), 1)
+        )
 
         # Phase 3: re-acquire state_lock, re-verify limits/names, claim VPN ticket, and atomically publish!
         with registry.state_lock(state_dir):
@@ -327,11 +344,13 @@ def create_debian_vm(
             entry = {
                 'vm_id': vm_id,
                 'name': name,
-                'engine': 'debian-vz',
-                'os': 'debian-13-arm64',
+                'engine': engine_name,
+                'os': guest_os,
+                'disk_format': disk_format,
+                'backing_generation': backing_gen if disk_format == 'qcow2' else None,
                 'cpus': cpus,
                 'memory_gib': memory_gib,
-                'disk_gib': round(disk_bytes / (1024 ** 3), 1),
+                'disk_gib': logical_gib,
                 'mac': mac,
                 'vnc_port': vnc_port,
                 'vpn_configured': claimed_vpn is not None,
@@ -549,15 +568,43 @@ def delete_debian_vm(state_dir: Path, name: str, *, confirm_name: str, acknowled
         if vdir.exists():
             registry.safe_path(vdir, must_exist=True)
             info = vdir.lstat()
-            if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid()
-                    or vdir.resolve(strict=True).parent != root_resolved):
+            parent_match = (
+                os.path.normcase(str(vdir.resolve(strict=True).parent)) == os.path.normcase(str(root_resolved))
+                if pcompat.IS_WINDOWS else vdir.resolve(strict=True).parent == root_resolved
+            )
+            owner_ok = (
+                pcompat.verify_windows_owner(vdir, is_dir=True)
+                if pcompat.IS_WINDOWS else info.st_uid == os.getuid()
+            )
+            if not stat.S_ISDIR(info.st_mode) or not owner_ok or not parent_match:
                 raise DebianRegistryError('unsafe_delete_target', '虚拟机目录身份未通过安全核对，已取消删除', 500)
             # Hold exclusive run.lock while atomically renaming vdir into sibling .trash-<uuid>.
             with try_vm_run_lock(vdir):
-                candidate = root_resolved / f'.trash-{uuid.uuid4().hex}'
-                os.rename(str(vdir), str(candidate))
-                registry.sync_directory(root_resolved)
-                trash_dir = candidate
+                if pcompat.IS_WINDOWS:
+                    # Commit registry removal while holding both state_lock and run.lock so
+                    # a subsequent rmtree failure never leaves a half-deleted ghost VM in UI!
+                    del data['vms'][name]
+                    registry.write_private(registry_path(state_dir), data)
+                    for child in list(vdir.iterdir()):
+                        if child.name == 'run.lock':
+                            continue
+                        if child.is_dir() and not pcompat.is_reparse_or_symlink(child):
+                            shutil.rmtree(child, ignore_errors=True)
+                        else:
+                            try:
+                                child.unlink()
+                            except OSError:
+                                pass
+                else:
+                    candidate = root_resolved / f'.trash-{uuid.uuid4().hex}'
+                    os.rename(str(vdir), str(candidate))
+                    registry.sync_directory(root_resolved)
+                    trash_dir = candidate
+            if pcompat.IS_WINDOWS:
+                shutil.rmtree(vdir, ignore_errors=True)
+                if vm_id is not None:
+                    _purge_vpn_tickets(state_dir, vm_id)
+                return {'ok': True, 'deleted': name}
         try:
             del data['vms'][name]
             registry.write_private(registry_path(state_dir), data)
@@ -576,9 +623,20 @@ def delete_debian_vm(state_dir: Path, name: str, *, confirm_name: str, acknowled
     return {'ok': True, 'deleted': name}
 
 
-def disk_usage_mib(state_dir: Path, vm_id: str) -> tuple[float, float]:
-    disk = vm_dir(state_dir, vm_id) / 'disk.raw'
+def vm_disk_path(state_dir: Path, vm_id: str, entry: dict | None = None) -> Path:
+    vdir = vm_dir(state_dir, vm_id)
+    fmt = str(entry.get('disk_format')) if isinstance(entry, dict) and entry.get('disk_format') else None
+    if fmt == 'qcow2' or (fmt is None and (vdir / 'disk.qcow2').is_file()):
+        return vdir / 'disk.qcow2'
+    return vdir / 'disk.raw'
+
+
+def disk_usage_mib(state_dir: Path, vm_id: str, entry: dict | None = None) -> tuple[float, float]:
+    disk = vm_disk_path(state_dir, vm_id, entry)
     if not disk.is_file():
         return 0.0, 0.0
     st = disk.stat()
-    return round(st.st_size / (1024 ** 3), 1), round((st.st_blocks * 512) / (1024 * 1024), 1)
+    allocated = pcompat.allocated_disk_mib(disk)
+    if disk.suffix.lower() == '.qcow2' and isinstance(entry, dict) and isinstance(entry.get('disk_gib'), (int, float)):
+        return round(float(entry['disk_gib']), 1), allocated
+    return round(st.st_size / (1024 ** 3), 1), allocated

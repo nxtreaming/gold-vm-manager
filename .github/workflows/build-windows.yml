@@ -1,0 +1,97 @@
+name: Windows Build & Tests
+
+on:
+  push:
+    branches:
+      - main
+      - 'feat/windows-debian*'
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  windows-verify-and-build:
+    runs-on: windows-2022
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.12'
+
+      - name: Set up .NET 8 SDK
+        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Verify Windows source files are not gitignored
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $ignored = git check-ignore windows/GoldVMManager/Program.cs windows/GoldVMManager/GoldVMManager.csproj 2>&1
+          if ($LASTEXITCODE -eq 0) {
+            throw "Windows source files are unexpectedly ignored by .gitignore: $ignored"
+          }
+          if ($LASTEXITCODE -ne 1) {
+            throw "git check-ignore failed unexpectedly with exit code ${LASTEXITCODE}: $ignored"
+          }
+
+      - name: Verify Windows bundle closure, version parity & packet_policy SHA-256
+        run: |
+          python -B windows/build_windows_bundle.py --verify-only
+          python -B -c "import sys; from pathlib import Path; sys.path.insert(0, 'windows'); import build_windows_bundle as b; print(b.verify_version_and_policy_invariants(Path('.')))"
+
+      - name: Run Windows & cross-platform unit tests
+        run: |
+          python -B -m unittest discover -s tests -p "test_windows_*.py" -v
+          python -B -m unittest tests.test_vpn_config.FieldContractTests -v
+          python -B -m unittest tests.test_update_download_stats -v
+          python -E -s -B -c "import sys, manager, bootstrap; assert all(m not in sys.modules for m in ('lifecycle','oneclick','vm_deletion','vm_disk_growth','host_tools','host_artifacts','quarantine_policy')); print('WINDOWS IMPORT ISOLATION OK')"
+
+      - name: Restore & build native WebView2 desktop shell
+        run: |
+          dotnet restore windows/GoldVMManager/GoldVMManager.csproj -r win-x64
+          dotnet publish windows/GoldVMManager/GoldVMManager.csproj --no-restore -c Release -r win-x64 --self-contained true -o build/win-shell
+
+      - name: Assemble portable Windows bundle & Inno Setup installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ver = python -B -c "import bootstrap; print(bootstrap.CONTROLLER_VERSION)"
+          python -B windows/build_windows_bundle.py --output dist/GoldVMManager --shell-exe build/win-shell/GoldVMManager.exe
+          New-Item -ItemType Directory -Force -Path dist/release | Out-Null
+          $zipPath = "dist/release/Gold-VM-Manager-$ver-win64-portable.zip"
+          Compress-Archive -Path dist/GoldVMManager/* -DestinationPath $zipPath -Force
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue
+          if (-not $iscc) {
+            $fallback = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+            if (Test-Path $fallback) { $iscc = Get-Command $fallback }
+          }
+          if (-not $iscc) { throw "Inno Setup 6 (iscc.exe) not found on windows-2022 runner" }
+          & $iscc.Source "/DMyAppVersion=$ver" "/Odist\release" windows/installer.iss
+          $exePath = "dist/release/Gold-VM-Manager-$ver-win64-setup.exe"
+          if (-not (Test-Path $exePath)) { throw "Expected installer not produced: $exePath" }
+          $sums = @()
+          foreach ($f in @($zipPath, $exePath)) {
+            $h = (Get-FileHash -Algorithm SHA256 $f).Hash.ToLowerInvariant()
+            $sums += "$h  $(Split-Path -Leaf $f)"
+          }
+          $sums -join "`n" | Set-Content -Encoding utf8NoBOM -NoNewline dist/release/SHA256SUMS-win64.txt
+          Add-Content -Encoding utf8NoBOM dist/release/SHA256SUMS-win64.txt ""
+          Get-Content dist/release/SHA256SUMS-win64.txt
+
+      - name: Upload Windows release artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: gold-vm-manager-windows-x64
+          path: dist/release

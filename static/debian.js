@@ -115,6 +115,42 @@
 
   // ---------- small helpers ----------
 
+  let cachedHostPlatform = '';
+
+  function isWindowsHost() {
+    if (cachedHostPlatform === 'windows') return true;
+    if (lastData?.engine?.platform === 'windows') {
+      cachedHostPlatform = 'windows';
+      return true;
+    }
+    return false;
+  }
+
+  async function detectHostPlatform() {
+    if (cachedHostPlatform || !currentToken()) return;
+    try {
+      const st = await req('/api/state', 'GET');
+      if (st?.capabilities?.host_platform) {
+        cachedHostPlatform = String(st.capabilities.host_platform);
+        syncTartGroup();
+      }
+    } catch (_) {
+      // Ignore; refresh() will keep retrying.
+    }
+  }
+
+  function hostName() {
+    return isWindowsHost() ? 'Windows 电脑' : 'Mac';
+  }
+
+  function syncPlatformCopy() {
+    if (!isWindowsHost()) return;
+    const noteTitle = document.querySelector('.sidebar-note strong');
+    if (noteTitle) noteTitle.textContent = '你的 Windows，你的边界。';
+    const headingSub = document.querySelector('.page-heading p');
+    if (headingSub) headingSub.textContent = '每台都是独立的小电脑，彼此隔开，也和你的 Windows 电脑隔开。';
+  }
+
   function el(tag, className, text) {
     const node = document.createElement(tag);
     if (className) node.className = className;
@@ -455,7 +491,7 @@
           options: DEBIAN_MIRROR_OPTIONS,
           hint: '国内网络推荐选「中科大」或「南京大学」加速；仅影响 Debian 系统与软件包下载（所有文件均严格核验官方 GPG 签名或 SHA-256；所选镜像站——选清华/阿里云时系统镜像还包括中科大——会看到本次构建的下载请求，失败自动回退官方源；Claude 始终从官方源下载）。',
         },
-        { name: 'proxy_port', label: '下载时用的本机代理端口（可选，国内或开了 Clash/Surge 时推荐填写）', type: 'number', value: savedBuildProxyPort(), min: 1024, max: 65535, required: false, placeholder: '例如 7897 或 7890', hint: '填写你 Mac 上代理软件的 HTTP/混合端口（不要填 SOCKS 端口）。只在准备时用，不影响电脑运行时的网络。' },
+        { name: 'proxy_port', label: '下载时用的本机代理端口（可选，国内或开了 Clash/Surge 时推荐填写）', type: 'number', value: savedBuildProxyPort(), min: 1024, max: 65535, required: false, placeholder: '例如 7897 或 7890', hint: `填写你 ${hostLabel()} 上代理软件的 HTTP/混合端口（不要填 SOCKS 端口）。只在准备时用，不影响电脑运行时的网络。` },
       ],
       advanced: [
         { name: 'disk_gib', label: '系统模板磁盘容量（GiB）', type: 'number', value: 16, min: 12, max: 64, hint: '默认 16。实际只占用写进去的部分（通常 3–4 GiB）。' },
@@ -554,9 +590,11 @@
     radioLinux.type = 'radio';
     radioLinux.name = 'debian-type';
     radioLinux.value = 'linux';
-    radioLinux.checked = !stateError;
+    radioLinux.checked = isWindowsHost() || !stateError;
     radioLinux.disabled = Boolean(stateError);
-    let linuxNote = '几秒建好，比 macOS 虚拟机省内存和磁盘';
+    let linuxNote = isWindowsHost()
+      ? '基于 QEMU + WHPX 隔离运行，几秒克隆建好，独立代理防泄漏'
+      : '几秒建好，比 macOS 虚拟机省内存和磁盘';
     if (stateError) linuxNote = `读取轻量电脑的状态失败，暂时不能新建：${stateError}`;
     else if (!f.goldenReady) linuxNote = f.building ? `运行环境还在准备（${f.build?.progress ?? 0}%），好了才能新建` : '第一次要先准备运行环境，通常几分钟';
     const linuxText = el('span', 'debian-type-text');
@@ -567,11 +605,15 @@
     radioMac.type = 'radio';
     radioMac.name = 'debian-type';
     radioMac.value = 'macos';
-    radioMac.checked = Boolean(stateError);
+    radioMac.checked = !isWindowsHost() && Boolean(stateError);
     const macText = el('span', 'debian-type-text');
     macText.append(el('strong', '', 'macOS 虚拟机（兼容）'));
     optMac.append(radioMac, macText, el('small', '', '完整 macOS，要下载约 20 GB，新建要很久'));
-    typeBox.append(optLinux, optMac);
+    if (isWindowsHost()) {
+      if (!stateError) typeBox.append(optLinux);
+    } else {
+      typeBox.append(optLinux, optMac);
+    }
     form.append(typeBox);
 
     const linuxFields = el('div', 'debian-linux-fields');
@@ -600,9 +642,15 @@
     form.append(footer);
 
     function sync() {
-      const linux = radioLinux.checked;
-      linuxFields.hidden = !linux || !f.goldenReady;
-      errorEl.hidden = true;
+      const linux = isWindowsHost() ? true : radioLinux.checked;
+      linuxFields.hidden = !linux || !f.goldenReady || Boolean(stateError);
+      errorEl.hidden = !stateError || !isWindowsHost();
+      if (isWindowsHost() && stateError) {
+        errorEl.textContent = `读取轻量电脑状态失败：${stateError}`;
+        submitBtn.textContent = '暂时不可用';
+        submitBtn.disabled = true;
+        return;
+      }
       if (!linux) submitBtn.textContent = '继续';
       else if (f.goldenReady) submitBtn.textContent = '新建';
       else submitBtn.textContent = f.building ? '运行环境准备中…' : '先准备运行环境';
@@ -811,7 +859,7 @@
   function handleDelete(vm) {
     openModal({
       title: `删除「${vm.name}」？`,
-      description: '会永久删除这台电脑里的所有内容，不能恢复。共享进去的 Mac 文件夹不会被删除。',
+      description: `会永久删除这台电脑里的所有内容，不能恢复。共享进去的 ${hostLabel()} 文件夹不会被删除。`,
       submitLabel: '永久删除',
       danger: true,
       onSubmit: async () => {
@@ -835,16 +883,199 @@
   function openBindVPNModal(vm) {
     const { dialog, form, close } = buildDialogShell(
       `为「${vm.name}」设置代理节点`,
-      '选择 Clash 配置文件（.yaml）。经代理启动时，虚拟机会通过代理查询出口时区（ipapi.co 或 ipwho.is），并自动设置 Debian 系统时区。节点断开时，虚拟机也会断网。',
+      '可选择本地 Clash 配置文件、直接粘贴 YAML 内容，或手动填写节点参数。经代理启动时，虚拟机会自动通过代理同步系统时区；节点断开时虚拟机自动断网。',
     );
 
+    const makeSelect = (name, labelText, options, hint = '') => {
+      const wrap = el('div', 'field');
+      const label = el('label', '', labelText);
+      const select = el('select', '');
+      const id = `debian-vpn-${name}-${Math.random().toString(36).slice(2, 8)}`;
+      select.id = id;
+      label.htmlFor = id;
+      for (const [value, text] of options) {
+        const opt = el('option', '', text);
+        opt.value = value;
+        select.append(opt);
+      }
+      wrap.append(label, select);
+      if (hint) wrap.append(el('small', '', hint));
+      return { wrap, select };
+    };
+
+    let activeMode = 'yaml_path';
+    const tabBar = el('div', 'debian-vpn-tabs');
+    tabBar.setAttribute('role', 'tablist');
+    const tabSpecs = [
+      ['yaml_path', '选择 YAML 文件'],
+      ['yaml', '手动粘贴 YAML'],
+      ['fields', '手动填写节点'],
+    ];
+    const tabButtons = {};
+
+    // Panel 1: local YAML file path
+    const panelFile = el('div', 'debian-vpn-panel');
     const path = fieldNode({
       name: 'path',
       label: '配置文件路径',
-      placeholder: '/Users/你的用户名/Downloads/clash.yaml',
-      hint: '在 Finder 里选中文件，按 ⌥⌘C 复制路径，再粘贴到这里。文件只在本机检查，不会上传。',
+      required: false,
+      placeholder: isWindowsHost() ? 'C:\\Users\\你的用户名\\Downloads\\clash.yaml' : '/Users/你的用户名/Downloads/clash.yaml',
+      hint: isWindowsHost()
+        ? '可点下方“选择 YAML 文件…”，或在资源管理器按 Shift+右键复制路径。文件只在本机检查，不会上传。'
+        : '可点下方“选择 YAML 文件…”，或在 Finder 选中后按 ⌥⌘C 复制路径。文件只在本机检查，不会上传。',
     });
     const pathInput = path.input;
+    const pickYamlBtn = btn('选择 YAML 文件…', 'button button-secondary', async () => {
+      pickYamlBtn.disabled = true;
+      errorEl.hidden = true;
+      try {
+        const picked = await req('/api/debian/pick-file', 'POST', { kind: 'yaml' });
+        if (!picked.cancelled && picked.path) {
+          pathInput.value = picked.path;
+          pathInput.dispatchEvent(new Event('input'));
+          pathInput.dispatchEvent(new Event('change'));
+        }
+      } catch (err) {
+        errorEl.textContent = err.message;
+        errorEl.hidden = false;
+      } finally {
+        pickYamlBtn.disabled = false;
+      }
+    });
+    path.wrap.append(pickYamlBtn);
+    panelFile.append(path.wrap);
+
+    // Panel 2: manual paste / type YAML text
+    const panelYaml = el('div', 'debian-vpn-panel');
+    panelYaml.hidden = true;
+    const yamlWrap = el('div', 'field');
+    const yamlLabel = el('label', '', 'Clash YAML 内容');
+    const yamlTextarea = el('textarea', 'debian-vpn-textarea');
+    const yamlId = `debian-vpn-yaml-${Math.random().toString(36).slice(2, 8)}`;
+    yamlTextarea.id = yamlId;
+    yamlLabel.htmlFor = yamlId;
+    yamlTextarea.rows = 8;
+    yamlTextarea.spellcheck = false;
+    yamlTextarea.autocomplete = 'off';
+    yamlTextarea.placeholder = 'proxies:\n  - name: node-1\n    type: vless\n    server: 1.2.3.4\n    port: 443\n    uuid: 00000000-0000-0000-0000-000000000001\n    tls: true\n    servername: example.com';
+    yamlWrap.append(
+      yamlLabel,
+      yamlTextarea,
+      el('small', '', '直接粘贴含 proxies 列表的 Clash YAML（支持 vless / trojan / ss / tuic / hysteria2）。内容只在本机校验并加密保存，不会上传。'),
+    );
+    panelYaml.append(yamlWrap);
+
+    // Panel 3: manual structured node fields
+    const panelFields = el('div', 'debian-vpn-panel');
+    panelFields.hidden = true;
+    const protoSel = makeSelect('protocol', '节点协议', [
+      ['vless', 'VLESS'],
+      ['trojan', 'Trojan'],
+      ['ss', 'Shadowsocks (ss)'],
+      ['tuic', 'TUIC'],
+      ['hysteria2', 'Hysteria2'],
+    ]);
+    const rowEndpoint = el('div', 'debian-vpn-grid');
+    const serverField = fieldNode({ name: 'vpn-server', label: '服务器地址（公网 IPv4 或域名）', required: false, placeholder: '例如 1.2.3.4' });
+    const portField = fieldNode({ name: 'vpn-port', label: '端口', type: 'number', required: false, min: 1, max: 65535, placeholder: '例如 443' });
+    rowEndpoint.append(serverField.wrap, portField.wrap);
+
+    const uuidField = fieldNode({ name: 'vpn-uuid', label: 'UUID', required: false, placeholder: '例如 11111111-2222-3333-4444-555555555555' });
+    const passField = fieldNode({ name: 'vpn-password', label: '密码', type: 'password', required: false, placeholder: '节点密码' });
+    const cipherSel = makeSelect('cipher', '加密方式', [
+      ['aes-256-gcm', 'aes-256-gcm'],
+      ['aes-128-gcm', 'aes-128-gcm'],
+      ['chacha20-ietf-poly1305', 'chacha20-ietf-poly1305'],
+    ]);
+    const sniField = fieldNode({ name: 'vpn-sni', label: 'SNI / Server Name（可选）', required: false, placeholder: '例如 www.example.com' });
+
+    const rowVless = el('div', 'debian-vpn-grid');
+    const vlessSecSel = makeSelect('vless-sec', '传输安全', [
+      ['tls', 'TLS'],
+      ['reality', 'Reality'],
+    ]);
+    const vlessFlowSel = makeSelect('vless-flow', 'Flow（可选）', [
+      ['', '无'],
+      ['xtls-rprx-vision', 'xtls-rprx-vision'],
+    ]);
+    rowVless.append(vlessSecSel.wrap, vlessFlowSel.wrap);
+
+    const rowReality = el('div', 'debian-vpn-grid');
+    const realityKeyField = fieldNode({ name: 'vpn-reality-key', label: 'Reality 公钥 (public-key)', required: false, placeholder: '43 位 URL-safe Base64' });
+    const realityShortField = fieldNode({ name: 'vpn-reality-sid', label: 'Reality Short ID（可选）', required: false, placeholder: '偶数位十六进制，如 a1b2' });
+    rowReality.append(realityKeyField.wrap, realityShortField.wrap);
+
+    const fpSel = makeSelect('fp', 'TLS 指纹（可选）', [
+      ['', '默认'],
+      ['chrome', 'chrome'],
+      ['firefox', 'firefox'],
+      ['safari', 'safari'],
+      ['edge', 'edge'],
+      ['ios', 'ios'],
+      ['android', 'android'],
+    ]);
+
+    const rowTuic = el('div', 'debian-vpn-grid');
+    const tuicCcSel = makeSelect('tuic-cc', '拥塞控制（可选）', [
+      ['', '默认'],
+      ['bbr', 'bbr'],
+      ['cubic', 'cubic'],
+      ['new_reno', 'new_reno'],
+    ]);
+    const tuicRelaySel = makeSelect('tuic-relay', 'UDP 中继模式（可选）', [
+      ['', '默认'],
+      ['native', 'native'],
+      ['quic', 'quic'],
+    ]);
+    rowTuic.append(tuicCcSel.wrap, tuicRelaySel.wrap);
+
+    const rowHy2 = el('div', 'debian-vpn-grid');
+    const hy2ObfsSel = makeSelect('hy2-obfs', '混淆（可选）', [
+      ['', '无'],
+      ['salamander', 'salamander'],
+    ]);
+    const hy2ObfsPassField = fieldNode({ name: 'vpn-obfs-pass', label: '混淆密码', type: 'password', required: false, placeholder: 'salamander 密码' });
+    rowHy2.append(hy2ObfsSel.wrap, hy2ObfsPassField.wrap);
+
+    const udpLabel = el('label', 'checkbox-label');
+    const udpInput = el('input', '');
+    udpInput.type = 'checkbox';
+    udpInput.checked = true;
+    udpLabel.append(udpInput, el('span', '', '启用 UDP 转发'));
+
+    panelFields.append(
+      protoSel.wrap,
+      rowEndpoint,
+      uuidField.wrap,
+      passField.wrap,
+      cipherSel.wrap,
+      sniField.wrap,
+      rowVless,
+      rowReality,
+      fpSel.wrap,
+      rowTuic,
+      rowHy2,
+      udpLabel,
+    );
+
+    function syncProtocolFields() {
+      const kind = protoSel.select.value;
+      const isVless = kind === 'vless';
+      const isTrojan = kind === 'trojan';
+      const isSs = kind === 'ss';
+      const isTuic = kind === 'tuic';
+      const isHy2 = kind === 'hysteria2';
+      uuidField.wrap.hidden = !(isVless || isTuic);
+      passField.wrap.hidden = isVless;
+      cipherSel.wrap.hidden = !isSs;
+      sniField.wrap.hidden = isSs;
+      rowVless.hidden = !isVless;
+      rowReality.hidden = !(isVless && vlessSecSel.select.value === 'reality');
+      fpSel.wrap.hidden = !(isVless || isTrojan);
+      rowTuic.hidden = !isTuic;
+      rowHy2.hidden = !isHy2;
+      hy2ObfsPassField.wrap.hidden = !(isHy2 && hy2ObfsSel.select.value === 'salamander');
+    }
 
     const resolveLabel = el('label', 'checkbox-label');
     const resolveInput = el('input', '');
@@ -872,8 +1103,6 @@
     submitBtn.type = 'submit';
     footer.append(cancelBtn, submitBtn);
 
-    form.append(path.wrap, resolveLabel, warnBox, errorEl, footer);
-
     let pendingTicket = null;
     let pendingNormalization = false;
     function resetTicket() {
@@ -883,15 +1112,126 @@
       normInput.checked = false;
       submitBtn.textContent = '检查并保存';
     }
-    pathInput.addEventListener('input', resetTicket);
-    resolveInput.addEventListener('change', resetTicket);
+
+    function setMode(mode) {
+      activeMode = mode;
+      panelFile.hidden = mode !== 'yaml_path';
+      panelYaml.hidden = mode !== 'yaml';
+      panelFields.hidden = mode !== 'fields';
+      for (const [m, b] of Object.entries(tabButtons)) {
+        const active = m === mode;
+        b.classList.toggle('is-active', active);
+        b.setAttribute('aria-selected', active ? 'true' : 'false');
+      }
+      errorEl.hidden = true;
+      resetTicket();
+      if (mode === 'yaml_path') pathInput.focus();
+      else if (mode === 'yaml') yamlTextarea.focus();
+      else serverField.input.focus();
+    }
+
+    for (const [m, labelText] of tabSpecs) {
+      const tabBtn = el('button', `debian-vpn-tab${m === activeMode ? ' is-active' : ''}`, labelText);
+      tabBtn.type = 'button';
+      tabBtn.setAttribute('role', 'tab');
+      tabBtn.setAttribute('aria-selected', m === activeMode ? 'true' : 'false');
+      tabBtn.addEventListener('click', () => setMode(m));
+      tabButtons[m] = tabBtn;
+      tabBar.append(tabBtn);
+    }
+
+    form.append(tabBar, panelFile, panelYaml, panelFields, resolveLabel, warnBox, errorEl, footer);
+
+    for (const inp of [
+      pathInput, yamlTextarea, serverField.input, portField.input, uuidField.input,
+      passField.input, sniField.input, realityKeyField.input, realityShortField.input, hy2ObfsPassField.input,
+    ]) {
+      inp.addEventListener('input', resetTicket);
+    }
+    for (const ctl of [
+      resolveInput, udpInput, protoSel.select, cipherSel.select, vlessSecSel.select,
+      vlessFlowSel.select, fpSel.select, tuicCcSel.select, tuicRelaySel.select, hy2ObfsSel.select,
+    ]) {
+      ctl.addEventListener('change', () => {
+        syncProtocolFields();
+        resetTicket();
+      });
+    }
+    syncProtocolFields();
+
+    function buildSubmission() {
+      if (activeMode === 'yaml_path') {
+        const p = pathInput.value.trim();
+        if (!p) throw new Error('请填写配置文件路径');
+        return { input_mode: 'yaml_path', path: p };
+      }
+      if (activeMode === 'yaml') {
+        const txt = yamlTextarea.value;
+        if (!txt.trim()) throw new Error('请粘贴或输入 Clash YAML 内容');
+        return { input_mode: 'yaml', yaml_text: txt };
+      }
+      const kind = protoSel.select.value;
+      const server = serverField.input.value.trim();
+      const portRaw = portField.input.value.trim();
+      const port = Number(portRaw);
+      if (!server) throw new Error('请填写服务器地址');
+      if (!/^\d+$/.test(portRaw) || !Number.isInteger(port) || port < 1 || port > 65535 || port === 53) {
+        throw new Error('请填写有效端口（1–65535，不能为 53）');
+      }
+      const node = { type: kind, server, port, udp: Boolean(udpInput.checked) };
+      if (kind === 'vless' || kind === 'tuic') {
+        const u = uuidField.input.value.trim();
+        if (!u) throw new Error('请填写 UUID');
+        node.uuid = u;
+      }
+      if (kind !== 'vless') {
+        const pw = passField.input.value;
+        if (!pw) throw new Error('请填写节点密码');
+        node.password = pw;
+      }
+      if (kind === 'ss') {
+        node.cipher = cipherSel.select.value;
+      } else {
+        node['skip-cert-verify'] = false;
+        const sni = sniField.input.value.trim();
+        if (sni) node[kind === 'vless' ? 'servername' : 'sni'] = sni;
+      }
+      if (kind === 'vless' || kind === 'trojan') {
+        node.tls = true;
+        node.network = 'tcp';
+        if (fpSel.select.value) node['client-fingerprint'] = fpSel.select.value;
+      }
+      if (kind === 'vless') {
+        if (vlessFlowSel.select.value) node.flow = vlessFlowSel.select.value;
+        if (vlessSecSel.select.value === 'reality') {
+          const pubKey = realityKeyField.input.value.trim();
+          const shortId = realityShortField.input.value.trim();
+          if (!pubKey) throw new Error('Reality 模式需要填写 public-key');
+          node['reality-opts'] = { 'public-key': pubKey, 'short-id': shortId };
+        }
+      }
+      if (kind === 'tuic') {
+        node['disable-sni'] = false;
+        if (tuicCcSel.select.value) node['congestion-controller'] = tuicCcSel.select.value;
+        if (tuicRelaySel.select.value) node['udp-relay-mode'] = tuicRelaySel.select.value;
+      }
+      if (kind === 'hysteria2' && hy2ObfsSel.select.value === 'salamander') {
+        const opw = hy2ObfsPassField.input.value;
+        if (!opw) throw new Error('salamander 混淆需要填写混淆密码');
+        node.obfs = 'salamander';
+        node['obfs-password'] = opw;
+      }
+      return { input_mode: 'fields', nodes: [node] };
+    }
 
     form.addEventListener('submit', async (ev) => {
       ev.preventDefault();
       errorEl.hidden = true;
-      const p = pathInput.value.trim();
-      if (!p) {
-        errorEl.textContent = '请填写配置文件路径';
+      let submission;
+      try {
+        submission = buildSubmission();
+      } catch (err) {
+        errorEl.textContent = err.message;
         errorEl.hidden = false;
         return;
       }
@@ -899,7 +1239,7 @@
       try {
         if (!pendingTicket) {
           const validated = await req('/api/preinstall/vpn/validate', 'POST', {
-            submission: { input_mode: 'yaml_path', path: p },
+            submission,
             allow_resolve: Boolean(resolveInput.checked),
           });
           const warnings = validated.summary?.warnings || [];
@@ -946,9 +1286,10 @@
   }
 
   function openSharesModal(vm) {
+    const host = hostName();
     const { dialog, form, close } = buildDialogShell(
       `「${vm.name}」的共享文件夹`,
-      '把 Mac 上的文件夹共享给这台电脑，在电脑里的位置是 /mnt/shared/<名称>。不会在 Mac 上新建或删除文件夹；改动下次启动时生效。',
+      `把 ${host} 上的文件夹共享给这台电脑，在电脑里的位置是 /mnt/shared/<名称>。不会在 ${host} 上新建或删除文件夹；改动下次启动时生效。`,
     );
 
     const draft = (Array.isArray(vm.shares) ? vm.shares : []).map((s) => ({
@@ -971,7 +1312,7 @@
     ackInput.type = 'checkbox';
     ackLabel.append(ackInput, el('span', '', '我明白风险，允许这台电脑写入新加的读写文件夹'));
     writeWarn.append(
-      el('strong', '', '读写权限下，这台电脑可以修改和删除这个 Mac 文件夹里的文件'),
+      el('strong', '', `读写权限下，这台电脑可以修改和删除这个 ${host} 文件夹里的文件`),
       el('p', '', '不要共享放密钥、系统文件或虚拟机镜像的文件夹。'),
       ackLabel,
     );
@@ -1001,7 +1342,7 @@
       draft.forEach((item, idx) => {
         const row = el('div', `debian-share-row${item.invalid ? ' invalid' : ''}`);
         const info = el('div', 'debian-share-info');
-        const suffix = item.invalid ? ' · Mac 上的文件夹不见了，请移除' : (item.enabled ? '' : ' · 已停用');
+        const suffix = item.invalid ? ` · ${host} 上的文件夹不见了，请移除` : (item.enabled ? '' : ' · 已停用');
         info.append(
           el('strong', '', `${item.name} · ${item.read_only ? '只读' : '读写'}${suffix}`),
           el('span', 'debian-share-path', `${item.path} → /mnt/shared/${item.name}`),
@@ -1028,7 +1369,29 @@
 
     const addSection = el('div', 'debian-share-add');
     addSection.append(el('h3', '', '加一个文件夹'));
-    const pathF = fieldNode({ name: 'share-path', label: 'Mac 上的文件夹路径', placeholder: '/Users/你的用户名/Projects/app', required: false, hint: '在 Finder 里选中文件夹，按 ⌥⌘C 复制路径。' });
+    const pathF = fieldNode({
+      name: 'share-path',
+      label: `${host} 上的文件夹路径`,
+      placeholder: isWindowsHost() ? 'C:\\Users\\你的用户名\\Projects\\app' : '/Users/你的用户名/Projects/app',
+      required: false,
+      hint: isWindowsHost() ? '可点下方“选择文件夹…”，或手动填写绝对路径。' : '可点下方“选择文件夹…”，或在 Finder 选中按 ⌥⌘C 复制路径。',
+    });
+    const pickDirBtn = btn('选择文件夹…', 'button button-secondary', async () => {
+      pickDirBtn.disabled = true;
+      addError.hidden = true;
+      try {
+        const picked = await req('/api/debian/pick-directory', 'POST', {});
+        if (!picked.cancelled && picked.path) {
+          pathF.input.value = picked.path;
+        }
+      } catch (err) {
+        addError.textContent = err.message;
+        addError.hidden = false;
+      } finally {
+        pickDirBtn.disabled = false;
+      }
+    });
+    pathF.wrap.append(pickDirBtn);
     const nameF = fieldNode({ name: 'share-name', label: '名称（留空就用文件夹名）', placeholder: '例如 project', required: false });
     const modeField = el('div', 'field');
     const modeLabel = el('label', '', '权限');
@@ -1037,7 +1400,7 @@
     modeLabel.htmlFor = modeSelect.id;
     const optRo = el('option', '', '只读：电脑里只能看');
     optRo.value = 'ro';
-    const optRw = el('option', '', '读写：电脑里能修改和删除 Mac 上的文件');
+    const optRw = el('option', '', `读写：电脑里能修改和删除 ${host} 上的文件`);
     optRw.value = 'rw';
     modeSelect.append(optRo, optRw);
     modeField.append(modeLabel, modeSelect);
@@ -1052,8 +1415,13 @@
         addError.hidden = false;
         return;
       }
+      if (isWindowsHost() && /^[A-Za-z]:[\\/]*$/.test(p)) {
+        addError.textContent = '不能共享整个磁盘根目录，请选择具体项目子文件夹';
+        addError.hidden = false;
+        return;
+      }
       if (!n) {
-        n = (p.replace(/\/+$/, '').split('/').pop() || '')
+        n = (p.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || '')
           .replace(/[^A-Za-z0-9_-]+/g, '-')
           .replace(/^[^A-Za-z0-9]+|-+$/g, '')
           .slice(0, 40);
@@ -1396,9 +1764,11 @@
     ol.append(stepItem(3, '打开桌面，登录 Claude', '桌面里已经装好 Chromium 浏览器和 Claude。', '').li);
     box.append(ol);
 
-    const alt = el('p', 'debian-setup-alt');
-    alt.append(el('span', '', '需要完整的 macOS？'), btn('新建 macOS 虚拟机（兼容，较慢）', 'text-button', () => openMacOSFlow(null), { key: 'setup:mac' }));
-    box.append(alt);
+    if (!isWindowsHost()) {
+      const alt = el('p', 'debian-setup-alt');
+      alt.append(el('span', '', '需要完整的 macOS？'), btn('新建 macOS 虚拟机（兼容，较慢）', 'text-button', () => openMacOSFlow(null), { key: 'setup:mac' }));
+      box.append(alt);
+    }
     bar.append(box);
   }
 
@@ -1656,10 +2026,17 @@
   let tartUserChose = false;
   let lastJobVisible = false;
   function syncTartGroup() {
+    syncPlatformCopy();
     const group = document.getElementById('tart-group');
     if (!group) return;
     const navLabel = document.querySelector('.nav-label-secondary');
     const nav = document.getElementById('vm-navigation');
+    if (isWindowsHost()) {
+      group.hidden = true;
+      if (navLabel) navLabel.hidden = true;
+      if (nav) nav.hidden = true;
+      return;
+    }
     if (!currentToken()) {
       group.hidden = false;
       if (navLabel) navLabel.hidden = false;
@@ -1744,6 +2121,7 @@
     });
 
     render(true);
+    detectHostPlatform();
     refresh(true);
     setInterval(() => {
       if (!document.hidden) refresh();

@@ -605,8 +605,9 @@ class DebianBuilderFixesTests(unittest.TestCase):
                 self.assertEqual(cand.sha256, artifacts.DEBIAN_13_IMAGE.sha256)
                 self.assertEqual(cand.filename, artifacts.DEBIAN_13_IMAGE.filename)
                 if src_key != 'official':
-                    host = artifacts.DEBIAN_MIRRORS[src_key].cloud_host
-                    self.assertEqual(cand.allowed_hosts, (host,))
+                    spec = artifacts.DEBIAN_MIRRORS[src_key]
+                    host = spec.cloud_host
+                    self.assertEqual(cand.allowed_hosts, (host, *spec.cloud_redirect_hosts))
                     self.assertTrue(cand.url.startswith(f'https://{host}/debian-cdimage/cloud/'))
         self.assertEqual(len(artifacts.debian_cloud_image_candidates('official')), 1)
         self.assertEqual([k for k, _ in artifacts.debian_cloud_image_candidates('ustc')], ['ustc', 'official'])

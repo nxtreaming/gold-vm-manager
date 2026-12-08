@@ -637,6 +637,69 @@
   font-weight: 600;
 }
 
+.debian-vpn-tabs {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+  margin-bottom: 14px;
+  padding: 4px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--canvas);
+}
+
+.debian-vpn-tab {
+  min-height: 36px;
+  padding: 6px 10px;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.debian-vpn-tab:hover {
+  color: var(--ink);
+}
+
+.debian-vpn-tab.is-active {
+  border-color: var(--control-line);
+  background: var(--paper);
+  color: var(--ink);
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.05);
+}
+
+.debian-vpn-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.debian-vpn-panel[hidden] {
+  display: none !important;
+}
+
+.debian-vpn-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.debian-vpn-grid .field {
+  margin: 0;
+}
+
+.debian-vpn-textarea {
+  min-height: 168px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12.5px;
+  line-height: 1.45;
+  resize: vertical;
+}
+
 .debian-share-list {
   display: flex;
   flex-direction: column;

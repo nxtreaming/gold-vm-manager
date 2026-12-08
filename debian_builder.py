@@ -16,12 +16,12 @@ import base64
 from collections import deque
 from datetime import datetime, timezone
 import errno
-import fcntl
 import hashlib
 import http.client
 import os
 from pathlib import Path
 import re
+import secrets
 import selectors
 import shutil
 import signal
@@ -34,11 +34,17 @@ import tarfile
 import tempfile
 import threading
 import time
+import traceback
+import urllib.error
 import urllib.parse
 
 import debian_artifacts as artifacts
 import debian_policy
+import debian_registry
+import iso9660_builder
 import managed_registry as registry
+import platform_compat as pcompat
+import qemu_net_relay
 
 GUEST_MAC = '52:54:00:12:34:5e'
 DEFAULT_BUILD_TIMEOUT_SECONDS = 1800
@@ -101,6 +107,8 @@ def _preflight_proxy_port(proxy_port: int, *, timeout: float = _PROXY_PREFLIGHT_
     """Verify the host loopback proxy accepts HTTP CONNECT before booting the builder VM."""
     if type(proxy_port) is not int or not 1024 <= proxy_port <= 65535:
         raise artifacts.DebianArtifactError('invalid_proxy_port', '下载代理端口必须是 1024 到 65535 之间的整数')
+    if proxy_port == 18765 or debian_registry.VNC_PORT_MIN <= proxy_port <= debian_registry.VNC_PORT_MAX:
+        raise artifacts.DebianArtifactError('invalid_proxy_port', '下载代理端口不能与管理器控制面或虚拟机 VNC 端口冲突')
     sock = None
     try:
         sock = socket.create_connection(('127.0.0.1', proxy_port), timeout=timeout)
@@ -247,11 +255,16 @@ def _acquire_build_lock(state_dir: Path) -> int:
     root = artifacts.debian_root(state_dir)
     registry.private_dir(root)
     lock_path = root / 'build.lock'
-    if lock_path.is_symlink():
+    if pcompat.is_reparse_or_symlink(lock_path):
         raise artifacts.DebianArtifactError('unsafe_build_lock', '构建锁路径异常')
-    fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    fd = pcompat.open_nofollow(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if pcompat.IS_WINDOWS:
+            pcompat.harden_private_path(lock_path, is_dir=False)
+            if not pcompat.verify_windows_owner(lock_path, is_dir=False):
+                os.close(fd)
+                raise artifacts.DebianArtifactError('unsafe_build_lock', '构建锁权限异常')
+        pcompat.lock_fd_exclusive(fd, blocking=False)
     except BlockingIOError:
         os.close(fd)
         raise artifacts.DebianArtifactError('build_in_progress', '已有 Debian 13 母镜像构建任务正在执行') from None
@@ -261,30 +274,37 @@ def _acquire_build_lock(state_dir: Path) -> int:
 def _cleanup_stale_builder_dirs(work_base: Path, *, exclude: Path | None = None) -> int:
     """Remove unlocked leftover gold-deb-builder-* workdirs under debian/tmp."""
     removed = 0
-    if not work_base.is_dir() or work_base.is_symlink():
+    if not work_base.is_dir() or pcompat.is_reparse_or_symlink(work_base):
         return 0
-    uid = os.getuid()
+    uid = None if pcompat.IS_WINDOWS else os.getuid()
     for entry in sorted(work_base.glob('gold-deb-builder-*')):
         if exclude is not None and entry == exclude:
+            continue
+        if pcompat.is_reparse_or_symlink(entry):
             continue
         try:
             info = entry.lstat()
         except OSError:
             continue
-        if not stat.S_ISDIR(info.st_mode) or info.st_uid != uid:
+        if not stat.S_ISDIR(info.st_mode):
+            continue
+        if pcompat.IS_WINDOWS:
+            if not pcompat.verify_windows_owner(entry, is_dir=True):
+                continue
+        elif info.st_uid != uid:
             continue
         dir_lock = entry / 'build.lock'
-        if dir_lock.exists() and not dir_lock.is_symlink():
+        if dir_lock.exists() and not pcompat.is_reparse_or_symlink(dir_lock):
             try:
-                lfd = os.open(str(dir_lock), os.O_RDWR | os.O_NOFOLLOW)
+                lfd = pcompat.open_nofollow(dir_lock, os.O_RDWR)
             except OSError:
                 continue
             try:
                 try:
-                    fcntl.flock(lfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    pcompat.lock_fd_exclusive(lfd, blocking=False)
                 except BlockingIOError:
                     continue
-                fcntl.flock(lfd, fcntl.LOCK_UN)
+                pcompat.unlock_fd(lfd)
             finally:
                 os.close(lfd)
         shutil.rmtree(entry, ignore_errors=True)
@@ -292,22 +312,25 @@ def _cleanup_stale_builder_dirs(work_base: Path, *, exclude: Path | None = None)
     return removed
 
 
-def _preserve_failure_logs(state_dir: Path, work: Path, gvm_out: Path, job_id: str) -> list[Path]:
-    """Copy up to 1 MiB (tail) of build/serial/gvproxy logs to STATE_DIR/logs with 0600 perms."""
+def _preserve_failure_logs(state_dir: Path, work: Path, gvm_out: Path | None, job_id: str) -> list[Path]:
+    """Copy up to 1 MiB (tail) of build/serial/gvproxy logs to STATE_DIR/logs with private perms."""
     logs_dir = Path(state_dir) / 'logs'
     registry.private_dir(logs_dir)
     safe_job = ''.join(c for c in str(job_id)[:24] if c.isalnum() or c in '-_') or 'build'
-    sources = [
-        ('build.log', gvm_out / 'build.log'),
+    sources: list[tuple[str, Path]] = []
+    if gvm_out is not None:
+        sources.append(('build.log', gvm_out / 'build.log'))
+    sources.extend([
         ('serial.log', work / 'serial.log'),
         ('gvproxy.log', work / 'gvproxy.log'),
-    ]
+    ])
     saved: list[Path] = []
     for label, src in sources:
-        if not src.exists():
+        if not src.exists() or pcompat.is_reparse_or_symlink(src):
             continue
         try:
-            sfd = os.open(str(src), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            open_flags = os.O_RDONLY | (0 if pcompat.IS_WINDOWS else os.O_NONBLOCK)
+            sfd = pcompat.open_nofollow(src, open_flags)
         except OSError:
             continue
         try:
@@ -330,11 +353,12 @@ def _preserve_failure_logs(state_dir: Path, work: Path, gvm_out: Path, job_id: s
             os.close(sfd)
 
         dst = logs_dir / f'debian-golden-{safe_job}-{label}'
-        if dst.is_symlink():
+        if pcompat.is_reparse_or_symlink(dst):
             continue
-        dfd = os.open(str(dst), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+        dfd = pcompat.open_nofollow(dst, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         try:
-            os.fchmod(dfd, 0o600)
+            if not pcompat.IS_WINDOWS:
+                os.fchmod(dfd, 0o600)
             view = memoryview(data)
             written = 0
             while written < len(view):
@@ -344,6 +368,8 @@ def _preserve_failure_logs(state_dir: Path, work: Path, gvm_out: Path, job_id: s
                 written += n
         finally:
             os.close(dfd)
+        if pcompat.IS_WINDOWS:
+            pcompat.harden_private_path(dst, is_dir=False)
         saved.append(dst)
     return saved
 
@@ -437,49 +463,56 @@ def _short_download_error(exc: Exception) -> str:
     return type(exc).__name__
 
 
-def ensure_debian_base_tar(
+def ensure_debian_base_image(
     state_dir: Path,
     *,
-    staged_tar: Path | None = None,
+    arch: str | None = None,
+    staged_file: Path | None = None,
     proxy_port: int | None = None,
     mirror: str = 'official',
     progress_cb=None,
     cancel_check=None,
     return_source: bool = False,
 ) -> Path | tuple[Path, str]:
+    target_arch = arch or artifacts.active_guest_arch()
+    artifact = artifacts.select_debian_image(target_arch)
     mirror_key = artifacts.validate_debian_mirror(mirror)
     cdir = artifacts.cache_dir(state_dir)
     registry.private_dir(artifacts.debian_root(state_dir))
     registry.private_dir(cdir)
-    target = cdir / artifacts.DEBIAN_13_IMAGE.filename
+    target = cdir / artifact.filename
     if callable(cancel_check) and cancel_check():
         raise artifacts.DebianArtifactError('golden_build_cancelled', 'Debian 13 母镜像构建已取消')
-    if staged_tar is not None:
+    if staged_file is not None:
         try:
-            copied = artifacts.copy_staged_verified(staged_tar, cdir, artifacts.DEBIAN_13_IMAGE)
+            copied = artifacts.copy_staged_verified(staged_file, cdir, artifact)
             return (copied, 'staged') if return_source else copied
         except artifacts.DebianArtifactError as exc:
             raise artifacts.DebianArtifactError('debian_digest_mismatch', str(exc)) from None
 
-    if target.is_file() and not target.is_symlink():
-        if target.stat().st_size == artifacts.DEBIAN_13_IMAGE.size_bytes and artifacts.sha256_file(target) == artifacts.DEBIAN_13_IMAGE.sha256:
+    if target.is_file() and not pcompat.is_reparse_or_symlink(target):
+        if artifacts.verify_digest(artifact, target):
             if callable(progress_cb):
-                progress_cb('downloading_debian', 37, '已命中本地缓存且 SHA-256 校验通过的 Debian 13 官方镜像')
+                algo_label = artifact.hash_algo.upper()
+                progress_cb('downloading_debian', 37, f'已命中本地缓存且 {algo_label} 校验通过的 Debian 13 ({target_arch.upper()}) 官方镜像')
             return (target, 'cache') if return_source else target
 
-    candidates = artifacts.debian_cloud_image_candidates(mirror_key)
+    candidates = artifacts.debian_cloud_image_candidates(mirror_key, arch=target_arch)
     failures: list[str] = []
+    arch_label = target_arch.upper()
+    algo_label = artifact.hash_algo.upper()
+    suffix = '.qcow2.part' if target_arch == 'amd64' else '.tar.xz.part'
     for idx, (source_key, candidate) in enumerate(candidates):
         has_fallback = idx + 1 < len(candidates)
         if callable(cancel_check) and cancel_check():
             raise artifacts.DebianArtifactError('golden_build_cancelled', 'Debian 13 母镜像构建已取消')
         source_label = '官方源' if source_key == 'official' else artifacts.DEBIAN_MIRRORS[source_key].label
         req_timeout = _OFFICIAL_CONNECT_TIMEOUT_SECONDS if source_key == 'official' else _MIRROR_CONNECT_TIMEOUT_SECONDS
-        fd, tmp_name = tempfile.mkstemp(prefix='.debian13-', suffix='.tar.xz.part', dir=str(cdir))
+        fd, tmp_name = tempfile.mkstemp(prefix='.debian13-', suffix=suffix, dir=str(cdir))
         os.close(fd)
         tmp_path = Path(tmp_name)
         try:
-            with artifacts.pinned_urlopen(candidate, timeout=req_timeout, proxy_port=proxy_port) as resp, tmp_path.open('wb') as out:
+            with artifacts.pinned_urlopen(candidate, timeout=req_timeout, proxy_port=proxy_port, cancel_check=cancel_check) as resp, tmp_path.open('wb') as out:
                 if callable(cancel_check) and cancel_check():
                     raise artifacts.DebianArtifactError('golden_build_cancelled', 'Debian 13 母镜像构建已取消')
                 status = getattr(resp, 'status', 200)
@@ -499,7 +532,7 @@ def ensure_debian_base_tar(
                         raise artifacts.DebianArtifactError('debian_bad_response', '镜像返回的 Content-Length 无效') from None
                     if cl_val != candidate.size_bytes:
                         raise artifacts.DebianArtifactError('debian_bad_response', '镜像返回的体积与预期不一致')
-                h = hashlib.sha256()
+                h = hashlib.new(candidate.hash_algo)
                 total = 0
                 now_init = time.monotonic()
                 last_report = now_init
@@ -539,7 +572,7 @@ def ensure_debian_base_tar(
                         pct = 26 + int(11 * fraction)
                         speed = (total - last_total) / max(now - last_report, 0.001) / 1048576
                         mib = total / (1024 * 1024)
-                        prefix = '正在下载官方 Debian 13 ARM64 镜像' if source_key == 'official' else f'正在经 {source_label} 下载 Debian 13 官方镜像（完成后校验 SHA-256）'
+                        prefix = f'正在下载官方 Debian 13 {arch_label} 镜像' if source_key == 'official' else f'正在经 {source_label} 下载 Debian 13 {arch_label} 官方镜像（完成后校验 {algo_label}）'
                         progress_cb('downloading_debian', pct, f'{prefix}（{fraction:.1%}，{mib:.1f} / {candidate.size_bytes / 1048576:.1f} MiB，{speed:.2f} MiB/s）')
                         last_report = now
                         last_total = total
@@ -550,11 +583,13 @@ def ensure_debian_base_tar(
                     raise artifacts.DebianArtifactError('debian_disk_write_failed', f'刷盘保存本地缓存失败（{exc.errno or type(exc).__name__}）') from None
             if total < candidate.size_bytes:
                 raise artifacts.DebianArtifactError('debian_short_read', 'Debian 13 镜像下载不完整（连接提前中断）')
-            if total != candidate.size_bytes or h.hexdigest() != candidate.sha256:
+            if total != candidate.size_bytes or h.hexdigest() != candidate.digest:
                 raise artifacts.DebianArtifactError('debian_digest_mismatch', 'Debian 13 官方镜像校验和不匹配')
             try:
-                os.chmod(tmp_path, 0o600)
+                pcompat.harden_private_path(tmp_path, is_dir=False)
                 os.replace(str(tmp_path), str(target))
+                if pcompat.IS_WINDOWS:
+                    pcompat.harden_private_path(target, is_dir=False)
             except OSError as exc:
                 raise artifacts.DebianArtifactError('debian_disk_write_failed', f'保存 Debian 13 镜像缓存失败（{exc.errno or type(exc).__name__}）') from None
             return (target, source_key) if return_source else target
@@ -585,12 +620,44 @@ def ensure_debian_base_tar(
     raise artifacts.DebianArtifactError('debian_download_failed', f'Debian 13 镜像下载失败（{", ".join(failures)}）')
 
 
+def ensure_debian_base_tar(
+    state_dir: Path,
+    *,
+    staged_tar: Path | None = None,
+    proxy_port: int | None = None,
+    mirror: str = 'official',
+    progress_cb=None,
+    cancel_check=None,
+    return_source: bool = False,
+) -> Path | tuple[Path, str]:
+    return ensure_debian_base_image(
+        state_dir,
+        arch='arm64',
+        staged_file=staged_tar,
+        proxy_port=proxy_port,
+        mirror=mirror,
+        progress_cb=progress_cb,
+        cancel_check=cancel_check,
+        return_source=return_source,
+    )
+
+
+def _build_ok_token(build_nonce: str) -> str:
+    """Compute the expected runtime BUILD_OK token so raw script echoes cannot forge success."""
+    return hashlib.sha256(f'{build_nonce}:BUILD_OK'.encode('ascii')).hexdigest()
+
+
 def _build_builder_script(
     *,
     proxy_port: int | None,
     mirror: str = 'official',
     mirror_direct: bool = False,
+    guest_arch: str = 'arm64',
+    use_serial_markers: bool = False,
+    build_nonce: str = '',
 ) -> str:
+    if guest_arch not in ('arm64', 'amd64'):
+        raise artifacts.DebianArtifactError('invalid_arch', f'不支持的构建架构：{guest_arch}')
     mirror_key = artifacts.validate_debian_mirror(mirror)
     proxy_lines = ''
     if proxy_port:
@@ -602,17 +669,57 @@ def _build_builder_script(
             'export no_proxy="127.0.0.1,localhost"\n'
             'export NO_PROXY="$no_proxy"\n'
         )
+    extra_pkgs = ' davfs2' if use_serial_markers else ''
     gui_pkgs = (
         "  ca-certificates curl gnupg dbus-x11 xauth x11-xserver-utils \\\n"
         "  openbox tint2 lxterminal tigervnc-standalone-server tigervnc-tools \\\n"
-        f"  {' '.join(artifacts.PINYIN_PACKAGES)} chromium xdg-utils fonts-liberation fonts-dejavu-core fonts-noto-cjk \\\n"
+        f"  {' '.join(artifacts.PINYIN_PACKAGES)}{extra_pkgs} chromium xdg-utils fonts-liberation fonts-dejavu-core fonts-noto-cjk \\\n"
         "  libnss3 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 libgbm1 libasound2t64 libgtk-3-0"
     )
+    if use_serial_markers:
+        if not build_nonce or not re.fullmatch(r'[0-9a-f]{16,64}', build_nonce):
+            raise ValueError('build_nonce must be a 16..64 char lowercase hex token for serial markers')
+        setup_io = (
+            f'BUILD_NONCE="{build_nonce}"\n'
+            'exec > >(tee /dev/ttyS0) 2>&1\n'
+            'stage=setup\n'
+            'trap \'rc=$?; set +e; if ((rc)); then echo "GVM_FAILED=${BUILD_NONCE} $stage $rc" > /dev/ttyS0; sync; poweroff -ff 2>/dev/null || { echo 1 > /proc/sys/kernel/sysrq 2>/dev/null; echo o > /proc/sysrq-trigger 2>/dev/null; }; fi\' EXIT\n'
+            'emit_step() { echo "GVM_STEP=$1" > /dev/ttyS0; }\n'
+            'emit_apt() { echo "GVM_APT=$1 $2 $3" > /dev/ttyS0; }\n'
+        )
+        emit_ok_final = (
+            'sync\n'
+            '_ok_tok="$(printf \'%s:BUILD_OK\' "$BUILD_NONCE" | sha256sum | awk \'{print $1}\')"\n'
+            'echo "GVM_BUILD_OK=${_ok_tok}" > /dev/ttyS0\n'
+            'sync\n'
+            'sleep 1\n'
+        )
+        davfs_cleanup = (
+            'command -v mount.davfs >/dev/null\n'
+            'rm -f /etc/davfs2/secrets\n'
+            'if [ -f /etc/davfs2/secrets ] || grep -qE \'\\bdavfs\\b\' /etc/fstab 2>/dev/null; then\n'
+            '  echo "ERROR: davfs2 residue detected" >&2\n'
+            '  exit 1\n'
+            'fi\n'
+        )
+    else:
+        setup_io = (
+            'stage=setup\n'
+            'trap \'rc=$?; set +e; if ((rc)); then echo "$stage $rc" > /mnt/gvm-out/failed.tmp 2>/dev/null && mv /mnt/gvm-out/failed.tmp /mnt/gvm-out/failed 2>/dev/null; sync; poweroff -ff 2>/dev/null || { echo 1 > /proc/sys/kernel/sysrq 2>/dev/null; echo o > /proc/sysrq-trigger 2>/dev/null; }; fi\' EXIT\n'
+            'mkdir -p /mnt/gvm-out\n'
+            'mount -t virtiofs gvm-out /mnt/gvm-out\n'
+            'exec > >(tee /mnt/gvm-out/build.log /dev/hvc0) 2>&1\n'
+            'emit_step() { echo "STEP=$1" > /mnt/gvm-out/step.txt; }\n'
+            'emit_apt() { echo "$1 $2 $3" > /mnt/gvm-out/apt.tmp 2>/dev/null && mv /mnt/gvm-out/apt.tmp /mnt/gvm-out/apt 2>/dev/null; }\n'
+        )
+        emit_ok_final = 'sync\necho "OK" > /mnt/gvm-out/BUILD_OK\nsync\n'
+        davfs_cleanup = ''
+
     mirror_setup = ''
     mirror_restore = ''
     mirror_verify = ''
     gui_install_block = (
-        'apt-get update -y\n'
+        'for _i in 1 2 3; do apt-get update -y && break || { rc=$?; [ "$_i" -eq 3 ] && exit "$rc"; sleep 3; }; done\n'
         'install_packages --no-install-recommends \\\n'
         f'{gui_pkgs}'
     )
@@ -696,13 +803,10 @@ def _build_builder_script(
         )
     return f"""#!/usr/bin/env bash
 set -euo pipefail
-stage=setup
-trap 'rc=$?; set +e; if ((rc)); then echo "$stage $rc" > /mnt/gvm-out/failed.tmp 2>/dev/null && mv /mnt/gvm-out/failed.tmp /mnt/gvm-out/failed 2>/dev/null; sync; poweroff -ff 2>/dev/null || {{ echo 1 > /proc/sys/kernel/sysrq 2>/dev/null; echo o > /proc/sysrq-trigger 2>/dev/null; }}; fi' EXIT
-mkdir -p /mnt/gvm-out
-mount -t virtiofs gvm-out /mnt/gvm-out
-exec > >(tee /mnt/gvm-out/build.log /dev/hvc0) 2>&1
-export DEBIAN_FRONTEND=noninteractive
+set +x
+{setup_io}export DEBIAN_FRONTEND=noninteractive
 {proxy_lines}
+sysctl -w net.ipv6.conf.all.disable_ipv6=1 net.ipv6.conf.default.disable_ipv6=1 2>/dev/null || true
 systemctl stop --now apt-daily.timer apt-daily-upgrade.timer unattended-upgrades.service 2>/dev/null || true
 if [ -f /etc/apt/sources.list.d/debian.sources ]; then
   sed -i 's/^Types: deb deb-src$/Types: deb/' /etc/apt/sources.list.d/debian.sources
@@ -720,19 +824,19 @@ APTCFG
 install_packages() {{
   apt-get -o APT::Status-Fd=3 install -y "$@" 3> >(set +e; while IFS=: read -r kind pkg pct rest; do
     if [[ $kind == dlstatus || $kind == pmstatus ]]; then
-      echo "$stage $kind $pct" > /mnt/gvm-out/apt.tmp 2>/dev/null && mv /mnt/gvm-out/apt.tmp /mnt/gvm-out/apt 2>/dev/null
+      emit_apt "$stage" "$kind" "$pct"
     fi
   done)
 }}
 
 {mirror_setup}stage=gui_deps
-echo "STEP=gui_deps" > /mnt/gvm-out/step.txt
+emit_step gui_deps
 {gui_install_block}
 
 stage=signing_key
-echo "STEP=claude_desktop" > /mnt/gvm-out/step.txt
+emit_step claude_desktop
 mkdir -p /etc/apt/keyrings
-curl --connect-timeout 15 --max-time 90 --retry 2 -fsSL https://downloads.claude.ai/claude-desktop/key.asc -o /tmp/anthropic.asc
+curl --connect-timeout 15 --max-time 90 --retry 5 --retry-all-errors --retry-delay 2 -fsSL https://downloads.claude.ai/claude-desktop/key.asc -o /tmp/anthropic.asc
 # Enforce exact single primary key fingerprint matching pinned Anthropic signing key
 PRIMARY_FPRS="$(gpg --show-keys --with-colons /tmp/anthropic.asc | awk -F: '/^pub:/ {{want=1; next}} want && /^fpr:/ {{print $10; want=0}}')"
 if [ "$PRIMARY_FPRS" != "{artifacts.ANTHROPIC_APT_GPG_FPR}" ]; then
@@ -748,16 +852,16 @@ Types: deb
 URIs: https://downloads.claude.ai/claude-desktop/apt/stable
 Suites: stable
 Components: main
-Architectures: arm64
+Architectures: {guest_arch}
 Signed-By: /etc/apt/keyrings/anthropic-claude.gpg
 REPO
 
 stage=claude_desktop
-apt-get update -y
+for _i in 1 2 3; do apt-get update -y && break || {{ rc=$?; [ "$_i" -eq 3 ] && exit "$rc"; sleep 3; }}; done
 install_packages claude-desktop
 
 stage=claude_cli
-echo "STEP=claude_cli" > /mnt/gvm-out/step.txt
+emit_step claude_cli
 id -u golduser >/dev/null 2>&1 || useradd -m -s /bin/bash golduser
 cat <<'CURLRC' > /home/golduser/.curlrc
 connect-timeout = 30
@@ -767,7 +871,7 @@ retry = 3
 CURLRC
 chown golduser:golduser /home/golduser/.curlrc
 chmod 0600 /home/golduser/.curlrc
-timeout 900 runuser -u golduser -- env http_proxy="${{http_proxy:-}}" https_proxy="${{https_proxy:-}}" HTTP_PROXY="${{HTTP_PROXY:-}}" HTTPS_PROXY="${{HTTPS_PROXY:-}}" no_proxy="${{no_proxy:-}}" NO_PROXY="${{NO_PROXY:-}}" bash -c 'curl -fsSL --connect-timeout 30 --max-time 300 https://claude.ai/install.sh | bash'
+for _i in 1 2 3; do timeout 900 runuser -u golduser -- env http_proxy="${{http_proxy:-}}" https_proxy="${{https_proxy:-}}" HTTP_PROXY="${{HTTP_PROXY:-}}" HTTPS_PROXY="${{HTTPS_PROXY:-}}" no_proxy="${{no_proxy:-}}" NO_PROXY="${{NO_PROXY:-}}" bash -c 'curl -fsSL --connect-timeout 30 --max-time 300 https://claude.ai/install.sh | bash' && break || {{ rc=$?; [ "$_i" -eq 3 ] && exit "$rc"; sleep 5; }}; done
 rm -f /home/golduser/.curlrc
 su - golduser -c 'export PATH="$HOME/.local/bin:$PATH"; command -v claude >/dev/null'
 command -v vncpasswd >/dev/null
@@ -790,10 +894,7 @@ truncate -s 0 /etc/machine-id
 rm -f /var/lib/dbus/machine-id /var/lib/systemd/random-seed /etc/ssh/ssh_host_*
 rm -rf /home/golduser/.cache /tmp/*
 find /var/log -type f -delete
-{mirror_verify}sync
-echo "OK" > /mnt/gvm-out/BUILD_OK
-sync
-trap - EXIT
+{davfs_cleanup}{mirror_verify}{emit_ok_final}trap - EXIT
 set +e
 timeout 10 systemctl --no-block poweroff 2>/dev/null || true
 sleep 5
@@ -814,30 +915,467 @@ def _make_builder_seed(
     proxy_port: int | None,
     mirror: str = 'official',
     mirror_direct: bool = False,
+    guest_arch: str = 'arm64',
+    use_serial_markers: bool = False,
+    build_nonce: str = '',
 ) -> None:
+    script = _build_builder_script(
+        proxy_port=proxy_port,
+        mirror=mirror,
+        mirror_direct=mirror_direct,
+        guest_arch=guest_arch,
+        use_serial_markers=use_serial_markers,
+        build_nonce=build_nonce,
+    )
+    meta_data = f'instance-id: gold-build-{int(time.time())}\nlocal-hostname: gold-golden\n'
+    b64 = base64.b64encode(script.encode('utf-8')).decode('ascii')
+    user_data = (
+        '#cloud-config\n'
+        'write_files:\n'
+        '  - path: /usr/local/bin/gold-build-golden.sh\n'
+        "    permissions: '0755'\n"
+        '    encoding: b64\n'
+        f'    content: {b64}\n'
+        'runcmd:\n'
+        '  - [bash, /usr/local/bin/gold-build-golden.sh]\n'
+    )
+    if use_serial_markers or pcompat.IS_WINDOWS or not Path('/usr/bin/hdiutil').is_file():
+        iso9660_builder.write_iso_file(
+            seed_iso,
+            'cidata',
+            {
+                'meta-data': meta_data.encode('utf-8'),
+                'user-data': user_data.encode('utf-8'),
+            },
+        )
+        return
     tmp = Path(tempfile.mkdtemp(prefix='seed-', dir=str(work_root)))
     os.chmod(tmp, 0o700)
-    script = _build_builder_script(proxy_port=proxy_port, mirror=mirror, mirror_direct=mirror_direct)
     try:
-        (tmp / 'meta-data').write_text(f'instance-id: gold-build-{int(time.time())}\nlocal-hostname: gold-golden\n', encoding='utf-8')
-        b64 = base64.b64encode(script.encode('utf-8')).decode('ascii')
-        (tmp / 'user-data').write_text(
-            '#cloud-config\n'
-            'write_files:\n'
-            '  - path: /usr/local/bin/gold-build-golden.sh\n'
-            "    permissions: '0755'\n"
-            '    encoding: b64\n'
-            f'    content: {b64}\n'
-            'runcmd:\n'
-            '  - [bash, /usr/local/bin/gold-build-golden.sh]\n',
-            encoding='utf-8',
-        )
+        (tmp / 'meta-data').write_text(meta_data, encoding='utf-8')
+        (tmp / 'user-data').write_text(user_data, encoding='utf-8')
         subprocess.run(
             ['/usr/bin/hdiutil', 'makehybrid', '-iso', '-joliet', '-default-volume-name', 'cidata', '-o', str(seed_iso), str(tmp)],
             check=True, capture_output=True, text=True, timeout=60,
         )
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _parse_serial_markers(serial_path: Path, expected_nonce: str) -> tuple[str, str | None, str | None, bool]:
+    """Parse structured GVM_* markers from builder serial log.
+
+    Returns (last_step, last_apt, failed_marker, ok_matched).
+    `ok_matched` requires the runtime-computed SHA-256(nonce:BUILD_OK) token so
+    raw script echoes can never forge build success.
+    """
+    if not serial_path.is_file():
+        return '', None, None, False
+    last_step = ''
+    last_apt: str | None = None
+    failed_marker: str | None = None
+    ok_matched = False
+    ok_token = f'GVM_BUILD_OK={_build_ok_token(expected_nonce)}'
+    fail_prefix = f'GVM_FAILED={expected_nonce} '
+    try:
+        with serial_path.open('r', encoding='utf-8', errors='replace') as fin:
+            for raw in fin:
+                line = raw.strip()
+                if line.startswith('GVM_STEP='):
+                    last_step = 'STEP=' + line.removeprefix('GVM_STEP=').strip()
+                elif line.startswith('GVM_APT='):
+                    last_apt = line.removeprefix('GVM_APT=').strip()
+                elif line.startswith(fail_prefix):
+                    failed_marker = line.removeprefix(fail_prefix).strip()
+                elif line == ok_token:
+                    ok_matched = True
+    except OSError:
+        pass
+    return last_step, last_apt, failed_marker, ok_matched
+
+
+def _build_windows_qemu_cmd(
+    *,
+    qemu_bin: Path,
+    ovmf_code: Path,
+    efi: Path,
+    disk: Path,
+    seed_iso: Path,
+    relay_port: int,
+    serial_log: Path,
+) -> list[str]:
+    """Build fail-closed QEMU argv for Windows golden image build (-nodefaults, single netdev, no -no-shutdown)."""
+    return [
+        str(qemu_bin),
+        '-no-user-config',
+        '-machine', f'q35,accel={pcompat.windows_qemu_accel()}',
+        '-cpu', pcompat.windows_qemu_cpu(),
+        '-smp', '4',
+        '-m', '4096',
+        '-nodefaults',
+        '-display', 'none',
+        '-monitor', 'none',
+        '-drive', f'if=pflash,format=raw,readonly=on,file={ovmf_code}',
+        '-drive', f'if=pflash,format=raw,file={efi}',
+        '-drive', f'if=virtio,format=qcow2,file={disk}',
+        '-drive', f'id=cd-seed,if=none,media=cdrom,readonly=on,format=raw,file={seed_iso}',
+        '-device', 'ide-cd,bus=ide.0,drive=cd-seed',
+        '-netdev', f'socket,id=net0,connect=127.0.0.1:{relay_port}',
+        '-device', f'virtio-net-pci,netdev=net0,mac={GUEST_MAC}',
+        '-device', 'virtio-rng-pci',
+        '-serial', f'file:{serial_log}',
+    ]
+
+
+def _build_golden_windows_qemu(
+    state_dir: Path,
+    source_dir: Path,
+    *,
+    staged_file: Path | None,
+    disk_gib: int,
+    proxy_port: int | None,
+    mirror: str,
+    mirror_direct: bool,
+    job_id: str,
+    build_timeout_seconds: float | None,
+    cancel_check,
+    set_policy_cb,
+    report,
+) -> dict:
+    def _check_cancel() -> None:
+        if callable(cancel_check) and cancel_check():
+            raise artifacts.DebianArtifactError('golden_build_cancelled', 'Debian 13 母镜像构建已取消')
+
+    tcg_dev = pcompat.windows_tcg_dev_enabled()
+    accel_label = 'TCG 软件模拟（开发测试模式）' if tcg_dev else 'WHPX 加速'
+    report('preparing_tools', 5, f'正在检查 QEMU 虚拟化引擎、OVMF 固件与 {accel_label}')
+    if pcompat.IS_WINDOWS and not tcg_dev and not pcompat.check_whpx_available():
+        raise artifacts.DebianArtifactError(
+            'whpx_unavailable',
+            'Windows 虚拟机监控程序平台（WHPX）未启用；请在“启用或关闭 Windows 功能”中开启后重启电脑',
+        )
+    qemu_bin = artifacts.locate_qemu_binary(state_dir, source_dir=source_dir)
+    qemu_img = artifacts.locate_qemu_img_binary(state_dir, source_dir=source_dir)
+    ovmf = artifacts.locate_ovmf_firmware(state_dir, source_dir=source_dir)
+    if qemu_bin is None or qemu_img is None or ovmf is None:
+        raise artifacts.DebianArtifactError('qemu_missing', '缺少 QEMU 或 OVMF UEFI 固件组件')
+    ovmf_code, ovmf_vars_tpl = ovmf
+    _check_cancel()
+
+    report('preparing_tools', 12, '正在校验并准备官方 Windows gvproxy 网络后端')
+    gvproxy_bin = artifacts.ensure_debian_gvproxy(
+        state_dir, allow_download=True, source_dir=source_dir, proxy_port=proxy_port, cancel_check=cancel_check
+    )
+    _check_cancel()
+
+    report('preparing_tools', 20, '正在下载并校验官方 Linux AMD64 Mihomo 核心')
+    artifacts.ensure_mihomo_linux(
+        state_dir, allow_download=True, proxy_port=proxy_port, cancel_check=cancel_check, arch='amd64'
+    )
+    _check_cancel()
+
+    dl_source_label = '官方源' if mirror == 'official' else artifacts.DEBIAN_MIRRORS[artifacts.DEBIAN_MIRRORS[mirror].cloud_mirror_key or 'official'].label
+    report('downloading_debian', 26, f'正在获取并校验官方 Debian 13 AMD64 镜像（来源：{dl_source_label}）')
+    img_res = ensure_debian_base_image(
+        state_dir,
+        arch='amd64',
+        staged_file=staged_file,
+        proxy_port=proxy_port,
+        mirror=mirror,
+        progress_cb=report,
+        cancel_check=cancel_check,
+        return_source=True,
+    )
+    base_qcow2, cloud_source = img_res if isinstance(img_res, tuple) else (img_res, 'official')
+    _check_cancel()
+
+    work_base = artifacts.tmp_root(state_dir)
+    work = Path(tempfile.mkdtemp(prefix='gold-deb-builder-', dir=str(work_base))).resolve(strict=True)
+    pcompat.harden_private_path(work, is_dir=True)
+    build_succeeded = False
+    try:
+        report('extracting_disk', 38, f'正在准备 qcow2 系统盘并调整容量至 {disk_gib} GiB')
+        disk = work / 'disk.qcow2'
+        efi = work / 'efi-vars.bin'
+        shutil.copyfile(base_qcow2, disk)
+        shutil.copyfile(ovmf_vars_tpl, efi)
+        pcompat.harden_private_path(disk, is_dir=False)
+        pcompat.harden_private_path(efi, is_dir=False)
+
+        resize_res = subprocess.run(
+            [str(qemu_img), 'resize', str(disk), f'{disk_gib}G'],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60, check=False,
+            env=pcompat.clean_subprocess_env(), **pcompat.popen_hidden_kwargs(),
+        )
+        if resize_res.returncode != 0:
+            raise artifacts.DebianArtifactError('qcow2_resize_failed', '无法调整 Debian qcow2 磁盘容量')
+        _check_cancel()
+
+        build_nonce = secrets.token_hex(16)
+        seed_iso = work / 'seed.iso'
+        _make_builder_seed(
+            seed_iso,
+            work_root=work,
+            proxy_port=proxy_port,
+            mirror=mirror,
+            mirror_direct=mirror_direct,
+            guest_arch='amd64',
+            use_serial_markers=True,
+            build_nonce=build_nonce,
+        )
+        _check_cancel()
+
+        build_policy = debian_policy.DebianBuildPacketPolicy(proxy_port=proxy_port, guest_mac=GUEST_MAC)
+        set_policy_cb(build_policy)
+
+        gv_port = qemu_net_relay.reserve_loopback_port()
+        gv_cfg = work / 'gv.yaml'
+        gv_cfg.write_text(
+            'stack:\n'
+            '  subnet: "192.168.127.0/24"\n'
+            '  gatewayIP: "192.168.127.1"\n'
+            '  deviceIP: "192.168.127.2"\n'
+            '  hostIP: "192.168.127.254"\n'
+            '  gatewayMacAddress: "5a:94:ef:e4:0c:dd"\n'
+            '  dhcpStaticLeases:\n'
+            f'    "192.168.127.2": "{GUEST_MAC}"\n',
+            encoding='utf-8',
+        )
+
+        job_obj = pcompat.WindowsJobObject()
+        backend_log = (work / 'gvproxy.log').open('wb')
+        backend = pcompat.popen_in_job(
+            [str(gvproxy_bin), '--config', str(gv_cfg),
+             '--listen-qemu', f'tcp://127.0.0.1:{gv_port}',
+             '--mtu', '1500'],
+            job_obj,
+            stdin=subprocess.DEVNULL, stdout=backend_log, stderr=subprocess.STDOUT,
+            env=pcompat.clean_subprocess_env(), **pcompat.popen_hidden_kwargs(),
+        )
+        relay: qemu_net_relay.QemuPacketRelay | None = None
+        child: subprocess.Popen | None = None
+        serial_log = work / 'serial.log'
+        try:
+            relay = qemu_net_relay.QemuPacketRelay(
+                gvproxy_port=gv_port,
+                policy=build_policy,
+                expected_peer_pid_fn=lambda: child.pid if child is not None else None,
+                peer_pid_lookup_fn=pcompat.lookup_loopback_peer_pid if pcompat.IS_WINDOWS else None,
+            )
+            relay.connect_backend(timeout=15.0, expected_backend_pid=backend.pid)
+            eta_hint = '（TCG 软件模拟开发模式，耗时较长）' if tcg_dev else '（通常 5-15 分钟）'
+            report('installing_desktop_claude', 45, f'正在启动隔离 QEMU VM 安装桌面环境、Chromium 与官方 Claude Desktop{eta_hint}')
+            qemu_cmd = _build_windows_qemu_cmd(
+                qemu_bin=qemu_bin,
+                ovmf_code=ovmf_code,
+                efi=efi,
+                disk=disk,
+                seed_iso=seed_iso,
+                relay_port=relay.listen_port,
+                serial_log=serial_log,
+            )
+            child = pcompat.popen_in_job(
+                qemu_cmd,
+                job_obj,
+                stdin=subprocess.DEVNULL, cwd=str(qemu_bin.parent),
+                env=pcompat.clean_subprocess_env(), **pcompat.popen_hidden_kwargs(),
+            )
+
+            default_timeout = 3600.0 if tcg_dev else _build_timeout_seconds()
+            timeout_secs = float(build_timeout_seconds) if build_timeout_seconds is not None else default_timeout
+            t_start = time.monotonic()
+            t_end = t_start + timeout_secs
+            stall_limit = _STALL_ABORT_SECONDS * 2.0 if tcg_dev else _STALL_ABORT_SECONDS
+            last_step = ''
+            last_poll = t_start - 2
+            received = 0
+            total_received = 0
+            rate_window: deque[tuple[float, int]] = deque()
+            last_activity_at = t_start
+            last_progress_sig = ('', '', -1)
+            blocked_since: float | None = None
+
+            while child.poll() is None and time.monotonic() < t_end:
+                _check_cancel()
+                if backend.poll() is not None:
+                    raise artifacts.DebianArtifactError('gvproxy_exited', '构建网络后端 gvproxy 异常退出')
+                try:
+                    step_rx = relay.step(timeout=0.05)
+                except Exception as exc:
+                    # Fail closed: any relay/policy/protocol error kills the VM immediately.
+                    job_obj.terminate_all()
+                    raise artifacts.DebianArtifactError('relay_error', f'构建网络中继异常中止（{type(exc).__name__}）') from None
+                received += step_rx
+                total_received += step_rx
+                now = time.monotonic()
+                if now - last_poll >= 1.0:
+                    _check_cancel()
+                    cur, apt_line, failed_marker, _ok = _parse_serial_markers(serial_log, build_nonce)
+                    serial_size = _safe_regular_size(serial_log)
+                    progress_sig = (cur, apt_line or '', serial_size)
+                    if received >= 4096 or progress_sig != last_progress_sig:
+                        last_activity_at = now
+                        last_progress_sig = progress_sig
+                    rate_window.append((now, received))
+                    while rate_window and now - rate_window[0][0] > 60.0:
+                        rate_window.popleft()
+                    if failed_marker is not None:
+                        fields = failed_marker.split()
+                        stages = {'setup': '初始化', 'gui_deps': '桌面依赖安装', 'signing_key': 'Anthropic 签名密钥下载或校验',
+                                  'claude_desktop': 'Claude Desktop 软件包安装', 'claude_cli': 'Claude Code CLI 安装及收尾'}
+                        stage = stages.get(fields[0], '环境准备') if fields else '环境准备'
+                        code = fields[1] if len(fields) == 2 and fields[1].isdigit() else '未知'
+                        raise artifacts.DebianArtifactError('golden_build_failed', f'{stage}失败（退出码 {code}）')
+                    if cur in BUILD_STEPS:
+                        pct, message = BUILD_STEPS[cur]
+                        if apt_line:
+                            fields = apt_line.split()
+                            if len(fields) == 3 and fields[0] == cur.removeprefix('STEP='):
+                                try:
+                                    percent = float(fields[2])
+                                except ValueError:
+                                    percent = -1
+                                if 0 <= percent <= 100 and fields[1] in ('dlstatus', 'pmstatus'):
+                                    action = '软件包下载' if fields[1] == 'dlstatus' else '软件包安装'
+                                    message += f' · {action} {percent:.1f}%'
+                        rate = received / (now - last_poll) / 1048576
+                        message += f' · 虚拟机接收 {rate:.2f} MiB/s'
+                        if message != last_step:
+                            report('installing_desktop_claude', pct, message)
+                            last_step = message
+                    snap = build_policy.snapshot()
+                    counters = snap.get('counters') or {}
+                    if (proxy_port is None or mirror_direct) and counters.get('drop.non_public_ip', 0) >= 5 and total_received < 16384:
+                        if blocked_since is None:
+                            blocked_since = now
+                        elif now - blocked_since >= _NETWORK_BLOCK_ABORT_SECONDS:
+                            avg_rate = sum(b for _, b in rate_window) / max(1.0, min(60.0, now - t_start)) / 1048576
+                            block_msg = (
+                                '国内镜像直连出站被策略拦截（疑似本机代理 Fake-IP），请改用官方源后重试'
+                                if proxy_port is not None
+                                else '构建虚拟机出站被策略拦截（疑似本机代理 Fake-IP 或非公网 DNS 解析）'
+                            )
+                            raise artifacts.DebianArtifactError(
+                                'fake_ip_dns_detected',
+                                _format_build_diagnostics(
+                                    block_msg,
+                                    last_step=last_step,
+                                    avg_rate_mib=avg_rate,
+                                    packet_stats=snap,
+                                    job_id=job_id,
+                                    proxy_port=proxy_port,
+                                ),
+                            )
+                    else:
+                        blocked_since = None
+                    if now - last_activity_at >= stall_limit:
+                        avg_rate = sum(b for _, b in rate_window) / max(1.0, min(60.0, now - t_start)) / 1048576
+                        raise artifacts.DebianArtifactError(
+                            'golden_build_stalled',
+                            _format_build_diagnostics(
+                                'Debian 13 母镜像构建长时间无进展，已提前中止且未发布不完整磁盘',
+                                last_step=last_step,
+                                avg_rate_mib=avg_rate,
+                                packet_stats=snap,
+                                job_id=job_id,
+                                proxy_port=proxy_port,
+                            ),
+                        )
+                    received = 0
+                    last_poll = now
+
+            _check_cancel()
+
+            if child.poll() is None:
+                child.terminate()
+                try:
+                    child.wait(timeout=15)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    child.wait(timeout=5)
+                now = time.monotonic()
+                avg_rate = sum(b for _, b in rate_window) / max(1.0, min(60.0, now - t_start)) / 1048576
+                raise artifacts.DebianArtifactError(
+                    'golden_build_timeout',
+                    _format_build_diagnostics(
+                        'Debian 13 母镜像构建超时，未发布不完整磁盘',
+                        last_step=last_step,
+                        avg_rate_mib=avg_rate,
+                        packet_stats=build_policy.snapshot(),
+                        job_id=job_id,
+                        proxy_port=proxy_port,
+                    ),
+                )
+
+            _cur, _apt, failed_marker, ok_matched = _parse_serial_markers(serial_log, build_nonce)
+            if failed_marker is not None:
+                raise artifacts.DebianArtifactError('golden_build_failed', 'Debian 13 母镜像构建阶段报告失败')
+            if child.returncode != 0 or not ok_matched:
+                raise artifacts.DebianArtifactError('golden_build_failed', 'Debian 13 母镜像构建未正常完成，已保留上一代模板')
+
+            report('importing_golden', 95, '正在校验并发布新代际 Debian 13 AMD64 母镜像')
+            meta = artifacts.import_golden_template(
+                state_dir,
+                disk,
+                efi,
+                disk_format='qcow2',
+                guest_os='debian-13-amd64',
+                logical_gib_override=float(disk_gib),
+                qemu_img_bin=qemu_img,
+                features={
+                    'claude_desktop': True,
+                    'claude_cli': True,
+                    'chromium': True,
+                    'tint2': True,
+                    'lxterminal': True,
+                    'cjk_fonts': True,
+                    'apt_mirror': mirror,
+                    'cloud_image_source': cloud_source,
+                },
+            )
+            build_succeeded = True
+            report('completed', 100, f'Debian 13 AMD64 母镜像已构建完成（实占 {meta["allocated_mib"]} MiB）')
+            return meta
+        except Exception:
+            try:
+                cur_step, _apt, fail_m, ok_m = _parse_serial_markers(serial_log, build_nonce)
+                print(
+                    f'[debian_builder] Diagnostic: backend_rc={backend.poll()} child_rc={child.poll() if child else None} '
+                    f'relay_connected={relay.connected if relay else None} vm_closed={relay.vm_closed if relay else None} '
+                    f'step={cur_step!r} failed_marker={fail_m!r} ok_matched={ok_m} policy={build_policy.snapshot()}',
+                    file=sys.stderr,
+                    flush=True,
+                )
+            except Exception:
+                pass
+            raise
+        finally:
+            if relay is not None:
+                relay.close()
+            if child and child.poll() is None:
+                child.terminate()
+                try:
+                    child.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    child.wait(timeout=5)
+            if backend.poll() is None:
+                backend.terminate()
+                try:
+                    backend.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    backend.kill()
+                    backend.wait(timeout=5)
+            job_obj.terminate_all()
+            job_obj.close()
+            backend_log.close()
+    finally:
+        if not build_succeeded:
+            try:
+                _preserve_failure_logs(state_dir, work, None, job_id)
+            except OSError:
+                pass
+        shutil.rmtree(work, ignore_errors=True)
 
 
 def build_golden_template(
@@ -851,6 +1389,7 @@ def build_golden_template(
     status_file: Path | None = None,
     job_id: str = 'cli-build',
     build_timeout_seconds: float | None = None,
+    cancel_file: Path | None = None,
 ) -> dict:
     mirror_key = artifacts.validate_debian_mirror(mirror)
     started_at = _now_iso()
@@ -861,15 +1400,25 @@ def build_golden_template(
     build_policy: debian_policy.DebianBuildPacketPolicy | None = None
 
     def is_cancelled() -> bool:
-        return cancel_requested
+        nonlocal cancel_requested
+        if cancel_requested:
+            return True
+        if cancel_file is not None and cancel_file.exists() and not pcompat.is_reparse_or_symlink(cancel_file):
+            cancel_requested = True
+            return True
+        return False
 
     def _check_cancelled() -> None:
-        if cancel_requested:
+        if is_cancelled():
             raise artifacts.DebianArtifactError('golden_build_cancelled', 'Debian 13 母镜像构建已取消')
 
     def _on_signal(_signum: int, _frame: object) -> None:
         nonlocal cancel_requested
         cancel_requested = True
+
+    def _set_policy(pol: debian_policy.DebianBuildPacketPolicy) -> None:
+        nonlocal build_policy
+        build_policy = pol
 
     def report(phase: str, progress: int, message: str, error: str | None = None) -> None:
         _report_progress(
@@ -897,9 +1446,25 @@ def build_golden_template(
         _cleanup_stale_builder_dirs(work_base)
         _check_cancelled()
 
-        report('preparing_tools', 5, '正在检查网络环境并编译签名原生虚拟化引擎 GoldDebianVM')
+        report('preparing_tools', 5, '正在检查网络环境并准备虚拟化构建组件')
         mirror_direct = _preflight_build_network(proxy_port=proxy_port, mirror=mirror_key)
         _check_cancelled()
+
+        if pcompat.IS_WINDOWS:
+            return _build_golden_windows_qemu(
+                state_dir,
+                source_dir,
+                staged_file=staged_tar,
+                disk_gib=disk_gib,
+                proxy_port=proxy_port,
+                mirror=mirror_key,
+                mirror_direct=mirror_direct,
+                job_id=job_id,
+                build_timeout_seconds=build_timeout_seconds,
+                cancel_check=is_cancelled,
+                set_policy_cb=_set_policy,
+                report=report,
+            )
         helper_bin = artifacts.ensure_helper_binary(source_dir, artifacts.debian_root(state_dir) / 'bin')
         _check_cancelled()
 
@@ -1242,24 +1807,29 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument('--state-dir', type=Path, default=registry.STATE_DIR)
     ap.add_argument('--source-dir', type=Path, default=Path(__file__).resolve().parent)
     ap.add_argument('--debian-tar-xz', type=Path, default=None)
+    ap.add_argument('--debian-image', type=Path, default=None)
     ap.add_argument('--disk-gib', type=int, default=16)
     ap.add_argument('--proxy-port', type=int, default=None)
     ap.add_argument('--mirror', choices=tuple(artifacts.DEBIAN_MIRRORS), default='official')
     ap.add_argument('--status-file', type=Path, default=None)
+    ap.add_argument('--cancel-file', type=Path, default=None)
     ap.add_argument('--job-id', default='cli-build')
     args = ap.parse_args(argv)
     try:
         meta = build_golden_template(
             args.state_dir,
             args.source_dir,
-            staged_tar=args.debian_tar_xz,
+            staged_tar=args.debian_image or args.debian_tar_xz,
             disk_gib=args.disk_gib,
             proxy_port=args.proxy_port,
             mirror=args.mirror,
             status_file=args.status_file,
+            cancel_file=args.cancel_file,
             job_id=args.job_id,
         )
     except Exception as exc:
+        if not isinstance(exc, artifacts.DebianArtifactError):
+            traceback.print_exc(file=sys.stderr)
         print(f'[debian_builder] Failed: {exc}', file=sys.stderr, flush=True)
         return 1
     print(meta)
