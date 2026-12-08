@@ -487,7 +487,11 @@ class QmpReverseServer:
             if addr[0] != '127.0.0.1':
                 conn.close()
                 continue
-            if self._peer_pid_lookup_fn is not None and expected_pid is not None:
+            if self._peer_pid_lookup_fn is not None:
+                if expected_pid is None:
+                    conn.close()
+                    self.close()
+                    raise RuntimeError('expected_pid is required when peer_pid_lookup_fn is set')
                 actual_pid = self._peer_pid_lookup_fn(self.listen_port, int(addr[1]))
                 if actual_pid != expected_pid:
                     conn.close()

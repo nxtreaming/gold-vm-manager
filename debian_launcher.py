@@ -135,10 +135,15 @@ def _secure_unlink(path: Path | None, *, retries: int | None = None, retry_delay
             try:
                 fd = pcompat.open_nofollow(path, os.O_WRONLY)
                 try:
-                    size = min(info.st_size, 1024 * 1024)
-                    if size > 0:
-                        os.write(fd, b'\x00' * size)
-                        os.fsync(fd)
+                    remaining = min(info.st_size, 64 * 1024 * 1024)
+                    chunk = b'\x00' * min(remaining, 1024 * 1024)
+                    while remaining > 0:
+                        to_write = chunk if remaining >= len(chunk) else b'\x00' * remaining
+                        written = os.write(fd, to_write)
+                        if written <= 0:
+                            break
+                        remaining -= written
+                    os.fsync(fd)
                 finally:
                     os.close(fd)
             except OSError:
@@ -826,6 +831,32 @@ def build_seed_iso(
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def _scan_serial_for_marker(serial_log: Path, offset: int, marker: str) -> tuple[int, bool]:
+    """Incrementally scan serial.log for an arbitrary exact substring marker (with overlap)."""
+    try:
+        fd = _open_serial_ro(serial_log)
+    except OSError:
+        return offset, False
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size <= offset:
+            return offset, False
+        overlap = max(len(marker), 64)
+        read_start = max(0, offset - overlap)
+        os.lseek(fd, read_start, os.SEEK_SET)
+        chunk = os.read(fd, 65536)
+        new_offset = read_start + len(chunk)
+    finally:
+        os.close(fd)
+    text = chunk.decode('utf-8', errors='replace')
+    return new_offset, (marker in text)
+
+
+def _qemu_escape(path: Path) -> str:
+    """Escape commas in QEMU QemuOpts file=/path= values."""
+    return str(path).replace(',', ',,')
+
+
 def build_qemu_vm_command(
     *,
     qemu_bin: Path,
@@ -857,7 +888,7 @@ def build_qemu_vm_command(
     if qmp_port is not None:
         qmp_chardev = f'socket,id=qmp0,host=127.0.0.1,port={int(qmp_port)}'
     elif qmp_socket is not None:
-        qmp_chardev = f'socket,id=qmp0,path={qmp_socket},server=on,wait=off'
+        qmp_chardev = f'socket,id=qmp0,path={_qemu_escape(qmp_socket)},server=on,wait=off'
     else:
         raise ValueError('Either qmp_port or qmp_socket is required')
     eff_accel = pcompat.windows_qemu_accel() if accel is None else accel
@@ -872,12 +903,12 @@ def build_qemu_vm_command(
         '-nodefaults',
         '-display', 'none',
         '-monitor', 'none',
-        '-drive', f'if=pflash,format=raw,readonly=on,file={ovmf_code}',
-        '-drive', f'if=pflash,format=raw,file={efi_vars}',
-        '-drive', f'if=virtio,format={disk_format},file={disk_path}',
-        '-drive', f'id=cd-seed,if=none,media=cdrom,readonly=on,format=raw,file={seed_iso}',
+        '-drive', f'if=pflash,format=raw,readonly=on,file={_qemu_escape(ovmf_code)}',
+        '-drive', f'if=pflash,format=raw,file={_qemu_escape(efi_vars)}',
+        '-drive', f'if=virtio,format={disk_format},file={_qemu_escape(disk_path)}',
+        '-drive', f'id=cd-seed,if=none,media=cdrom,readonly=on,format=raw,file={_qemu_escape(seed_iso)}',
         '-device', 'ide-cd,bus=ide.0,id=dev-seed,drive=cd-seed',
-        '-drive', f'id=cd-secrets,if=none,media=cdrom,readonly=on,format=raw,file={secrets_iso}',
+        '-drive', f'id=cd-secrets,if=none,media=cdrom,readonly=on,format=raw,file={_qemu_escape(secrets_iso)}',
         '-device', 'ide-cd,bus=ide.1,id=dev-secrets,drive=cd-secrets',
         '-netdev', f'socket,id=net0,connect=127.0.0.1:{relay_port}',
         '-device', f'virtio-net-pci,netdev=net0,mac={mac}',
@@ -1076,7 +1107,7 @@ def _run_vm_windows_qemu(
         secrets_iso = run_dir / 'secrets.iso'
         iso9660_builder.write_iso_file(secrets_iso, 'GVMSECRETS', secret_files)
 
-        host_tz = _detect_host_timezone()
+        host_tz = _detect_host_timezone() if network_mode == 'offline' else None
         seed_iso = run_dir / 'seed.iso'
         boot_script = _build_guest_boot_script(
             network_mode=network_mode,
@@ -1207,6 +1238,9 @@ def _run_vm_windows_qemu(
                 else:
                     status.pop('secrets_wipe_warning', None)
 
+        acpi_tracker = _AcpiShutdownTracker()
+        secrets_scan_offset = 0
+        last_serial_scan = 0.0
         while child.poll() is None and not force_stop:
             now = time.monotonic()
 
@@ -1217,7 +1251,12 @@ def _run_vm_windows_qemu(
             if not graceful_requested and shutdown_req.exists():
                 graceful_requested = True
 
-            if graceful_requested and not sent_acpi:
+            if acpi_tracker.step(
+                graceful_requested=graceful_requested,
+                vm_ready=True,
+                child_alive=child.poll() is None,
+                now=now,
+            ):
                 sent_acpi = True
                 try:
                     qmp.system_powerdown()
@@ -1228,10 +1267,12 @@ def _run_vm_windows_qemu(
                 _write_status(vdir, status)
                 last_status_flush = now
 
-            if serial_log.is_file():
+            if (now - last_serial_scan) >= 0.5 and serial_log.is_file():
+                last_serial_scan = now
                 if network_mode == 'protected' and not status.get('mihomo_error'):
                     mihomo_scan_offset, mihomo_err = _scan_serial_for_mihomo_failure(serial_log, mihomo_scan_offset)
                     if mihomo_err:
+                        status['mihomo_failed'] = True
                         status['mihomo_error'] = mihomo_err
                         _write_status(vdir, status)
                 if not effective_clipboard and status.get('clipboard_guest_enforced') is None:
@@ -1245,12 +1286,10 @@ def _run_vm_windows_qemu(
                             status['clipboard_guest_enforced'] = True
                             _write_status(vdir, status)
                 if not ejected_secrets:
-                    try:
-                        if secrets_marker in serial_log.read_text(encoding='utf-8', errors='replace'):
-                            _eject_and_wipe_secrets()
-                            _write_status(vdir, status)
-                    except OSError:
-                        pass
+                    secrets_scan_offset, saw_secrets = _scan_serial_for_marker(serial_log, secrets_scan_offset, secrets_marker)
+                    if saw_secrets:
+                        _eject_and_wipe_secrets()
+                        _write_status(vdir, status)
 
             if not status['vnc_ready'] and vnc_banner:
                 listener_state = _check_gvproxy_vnc_listener(backend.pid, vnc_port)
@@ -1304,8 +1343,8 @@ def _run_vm_windows_qemu(
         return 0
     except Exception as exc:
         status['state'] = 'failed-closed'
-        status['error_type'] = type(exc).__name__
-        print(f'[debian_launcher] Failed closed ({type(exc).__name__}): {exc}', file=sys.stderr, flush=True)
+        status['error_type'] = getattr(exc, 'error_type', type(exc).__name__)
+        print(f'[debian_launcher] Failed closed ({status["error_type"]}): {exc}', file=sys.stderr, flush=True)
         return 1
     finally:
         probe_stop.set()

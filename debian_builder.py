@@ -994,6 +994,11 @@ def _parse_serial_markers(serial_path: Path, expected_nonce: str) -> tuple[str, 
     return last_step, last_apt, failed_marker, ok_matched
 
 
+def _qemu_escape(path: Path) -> str:
+    """Escape commas in QEMU QemuOpts file= values."""
+    return str(path).replace(',', ',,')
+
+
 def _build_windows_qemu_cmd(
     *,
     qemu_bin: Path,
@@ -1015,10 +1020,10 @@ def _build_windows_qemu_cmd(
         '-nodefaults',
         '-display', 'none',
         '-monitor', 'none',
-        '-drive', f'if=pflash,format=raw,readonly=on,file={ovmf_code}',
-        '-drive', f'if=pflash,format=raw,file={efi}',
-        '-drive', f'if=virtio,format=qcow2,file={disk}',
-        '-drive', f'id=cd-seed,if=none,media=cdrom,readonly=on,format=raw,file={seed_iso}',
+        '-drive', f'if=pflash,format=raw,readonly=on,file={_qemu_escape(ovmf_code)}',
+        '-drive', f'if=pflash,format=raw,file={_qemu_escape(efi)}',
+        '-drive', f'if=virtio,format=qcow2,file={_qemu_escape(disk)}',
+        '-drive', f'id=cd-seed,if=none,media=cdrom,readonly=on,format=raw,file={_qemu_escape(seed_iso)}',
         '-device', 'ide-cd,bus=ide.0,drive=cd-seed',
         '-netdev', f'socket,id=net0,connect=127.0.0.1:{relay_port}',
         '-device', f'virtio-net-pci,netdev=net0,mac={GUEST_MAC}',
@@ -1142,20 +1147,23 @@ def _build_golden_windows_qemu(
             encoding='utf-8',
         )
 
-        job_obj = pcompat.WindowsJobObject()
-        backend_log = (work / 'gvproxy.log').open('wb')
-        backend = pcompat.popen_in_job(
-            [str(gvproxy_bin), '--config', str(gv_cfg),
-             '--listen-qemu', f'tcp://127.0.0.1:{gv_port}',
-             '--mtu', '1500'],
-            job_obj,
-            stdin=subprocess.DEVNULL, stdout=backend_log, stderr=subprocess.STDOUT,
-            env=pcompat.clean_subprocess_env(), **pcompat.popen_hidden_kwargs(),
-        )
+        job_obj: pcompat.WindowsJobObject | None = None
+        backend_log = None
+        backend: subprocess.Popen | None = None
         relay: qemu_net_relay.QemuPacketRelay | None = None
         child: subprocess.Popen | None = None
         serial_log = work / 'serial.log'
         try:
+            job_obj = pcompat.WindowsJobObject()
+            backend_log = (work / 'gvproxy.log').open('wb')
+            backend = pcompat.popen_in_job(
+                [str(gvproxy_bin), '--config', str(gv_cfg),
+                 '--listen-qemu', f'tcp://127.0.0.1:{gv_port}',
+                 '--mtu', '1500'],
+                job_obj,
+                stdin=subprocess.DEVNULL, stdout=backend_log, stderr=subprocess.STDOUT,
+                env=pcompat.clean_subprocess_env(), **pcompat.popen_hidden_kwargs(),
+            )
             relay = qemu_net_relay.QemuPacketRelay(
                 gvproxy_port=gv_port,
                 policy=build_policy,
@@ -1340,7 +1348,7 @@ def _build_golden_windows_qemu(
             try:
                 cur_step, _apt, fail_m, ok_m = _parse_serial_markers(serial_log, build_nonce)
                 print(
-                    f'[debian_builder] Diagnostic: backend_rc={backend.poll()} child_rc={child.poll() if child else None} '
+                    f'[debian_builder] Diagnostic: backend_rc={backend.poll() if backend else None} child_rc={child.poll() if child else None} '
                     f'relay_connected={relay.connected if relay else None} vm_closed={relay.vm_closed if relay else None} '
                     f'step={cur_step!r} failed_marker={fail_m!r} ok_matched={ok_m} policy={build_policy.snapshot()}',
                     file=sys.stderr,
@@ -1359,16 +1367,18 @@ def _build_golden_windows_qemu(
                 except subprocess.TimeoutExpired:
                     child.kill()
                     child.wait(timeout=5)
-            if backend.poll() is None:
+            if backend is not None and backend.poll() is None:
                 backend.terminate()
                 try:
                     backend.wait(timeout=5)
                 except subprocess.TimeoutExpired:
                     backend.kill()
                     backend.wait(timeout=5)
-            job_obj.terminate_all()
-            job_obj.close()
-            backend_log.close()
+            if job_obj is not None:
+                job_obj.terminate_all()
+                job_obj.close()
+            if backend_log is not None:
+                backend_log.close()
     finally:
         if not build_succeeded:
             try:
@@ -1602,7 +1612,7 @@ def build_golden_template(
                 blocked_since: float | None = None
                 failure_path = gvm_out / 'failed'
                 build_log_path = gvm_out / 'build.log'
-                while child.poll() is None and time.monotonic() < t_end and not cancel_requested:
+                while child.poll() is None and time.monotonic() < t_end and not is_cancelled():
                     if backend.poll() is not None:
                         raise artifacts.DebianArtifactError('gvproxy_exited', '构建网络后端 gvproxy 异常退出')
                     step_file = gvm_out / 'step.txt'

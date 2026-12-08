@@ -595,6 +595,15 @@ def store_saved(state_dir, private_config, endpoints, *, now=None):
 
 def _unlink_verified(state, fd, name, expected_info):
     _same_root(state, fd)
+    if pcompat.IS_WINDOWS:
+        target = Path(fd) / name
+        _need(not pcompat.is_reparse_or_symlink(target), _UNSAFE_FILE)
+        _need(pcompat.verify_windows_owner(target, is_dir=False), _UNSAFE_FILE)
+        entry = target.lstat()
+        _private_file(entry, path=target)
+        _need(_snapshot(entry) == _snapshot(expected_info), _UNSAFE_FILE)
+        target.unlink()
+        return
     entry = _entry(fd, name)
     _private_file(entry)
     _need(_snapshot(entry) == _snapshot(expected_info), _UNSAFE_FILE)
@@ -635,7 +644,7 @@ def _purge_locked(state, fd, *, expired_unbound=True, target_bindings=frozenset(
         if should_remove:
             _unlink_verified(state, fd, name, initial)
             removed += 1
-    if removed:
+    if removed and not pcompat.IS_WINDOWS:
         os.fsync(fd)
     return removed
 
@@ -689,7 +698,8 @@ def release_configuration(state_dir, ticket_id, job_id, *, now=None):
         value = _decode_ticket(record, ticket_id, now)
         _need(value.bound_job == job_id, _BINDING if value.bound_job else '网络配置尚未绑定任务')
         _unlink_verified(state, fd, name, previous)
-        os.fsync(fd)
+        if not pcompat.IS_WINDOWS:
+            os.fsync(fd)
         return True
 
 
@@ -707,7 +717,10 @@ def purge(state_dir, *, expired_unbound=True, vm_ids=(), terminal_jobs=(), now=N
     now_ts = _clock(now)
     with _private_io():
         state = Path(state_dir)
-        _need(state.anchor == '/' and state.name and '..' not in state.parts, _UNSAFE_DIR)
+        if pcompat.IS_WINDOWS:
+            _need(state.is_absolute() and state.name and '..' not in state.parts and not str(state).startswith('\\\\'), _UNSAFE_DIR)
+        else:
+            _need(state.anchor == '/' and state.name and '..' not in state.parts, _UNSAFE_DIR)
         try:
             with _locked_root(state_dir, create=False, exclusive=True) as (checked_state, fd):
                 return _purge_locked(

@@ -288,6 +288,8 @@ class Controller:
             raise AppError('节点校验请求无效', 'vpn_validation_failed')
         submission = payload['submission']
         if type(submission) is dict and submission.get('input_mode') == 'vm':
+            if pcompat.IS_WINDOWS:
+                raise AppError('Windows 不支持 macOS Tart 预装流程', 'unsupported_platform', 501)
             return {'ok': True, **self._reuse_vpn(submission, payload['allow_resolve'])}
         try:
             stored = vpn_store.store_submission(STATE_DIR, submission, allow_resolve=payload['allow_resolve'])
@@ -1369,6 +1371,8 @@ class Handler(BaseHTTPRequestHandler):
                     raise AppError('Windows 不支持 macOS Tart 预装流程', 'unsupported_platform', 501)
                 self._json(200, self.server.controller.preinstall_capabilities())
             elif path == '/api/preinstall/examples':
+                if pcompat.IS_WINDOWS:
+                    raise AppError('Windows 不支持 macOS Tart 预装流程', 'unsupported_platform', 501)
                 self._json(200, self.server.controller.preinstall_examples())
             elif path == '/api/debian/state':
                 self._json(200, self.server.controller.debian_state())

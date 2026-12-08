@@ -148,6 +148,9 @@ if IS_WINDOWS:
     _kernel32.GetCompressedFileSizeW.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(wintypes.DWORD)]
     _kernel32.GetCompressedFileSizeW.restype = wintypes.DWORD
 
+    _kernel32.SetEndOfFile.argtypes = [wintypes.HANDLE]
+    _kernel32.SetEndOfFile.restype = wintypes.BOOL
+
     # --- advapi32 ---
     _advapi32.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
     _advapi32.OpenProcessToken.restype = wintypes.BOOL
@@ -600,6 +603,9 @@ def open_nofollow(path: Path, flags: int, mode: int = 0o600) -> int:
             access = GENERIC_READ | GENERIC_WRITE
             crt_flags = os.O_RDWR | os.O_BINARY
 
+        if flags & os.O_APPEND:
+            crt_flags |= os.O_APPEND
+
         if (flags & os.O_CREAT) and (flags & os.O_EXCL):
             disp = 1  # CREATE_NEW
         elif flags & os.O_CREAT:
@@ -632,7 +638,16 @@ def open_nofollow(path: Path, flags: int, mode: int = 0o600) -> int:
         if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT:
             _kernel32.CloseHandle(handle)
             raise ValueError('不接受符号链接或重解析点路径')
-        return msvcrt.open_osfhandle(handle, crt_flags)
+        if flags & os.O_TRUNC:
+            if not _kernel32.SetEndOfFile(handle):
+                err = ctypes.get_last_error()
+                _kernel32.CloseHandle(handle)
+                raise ctypes.WinError(err)
+        try:
+            return msvcrt.open_osfhandle(handle, crt_flags)
+        except Exception:
+            _kernel32.CloseHandle(handle)
+            raise
 
     nofollow = getattr(os, 'O_NOFOLLOW', 0)
     return os.open(str(path), flags | nofollow, mode)
@@ -1249,23 +1264,6 @@ def windows_file_identity(fd: int) -> tuple[int, int, int] | None:
         st = os.fstat(fd)
         return (int(st.st_dev), int(st.st_ino), 0)
     import msvcrt
-
-    class _FILETIME(ctypes.Structure):
-        _fields_ = [('dwLowDateTime', wintypes.DWORD), ('dwHighDateTime', wintypes.DWORD)]
-
-    class _BY_HANDLE_FILE_INFORMATION(ctypes.Structure):
-        _fields_ = [
-            ('dwFileAttributes', wintypes.DWORD),
-            ('ftCreationTime', _FILETIME),
-            ('ftLastAccessTime', _FILETIME),
-            ('ftLastWriteTime', _FILETIME),
-            ('dwVolumeSerialNumber', wintypes.DWORD),
-            ('nFileSizeHigh', wintypes.DWORD),
-            ('nFileSizeLow', wintypes.DWORD),
-            ('nNumberOfLinks', wintypes.DWORD),
-            ('nFileIndexHigh', wintypes.DWORD),
-            ('nFileIndexLow', wintypes.DWORD),
-        ]
 
     handle = msvcrt.get_osfhandle(fd)
     info = _BY_HANDLE_FILE_INFORMATION()

@@ -217,6 +217,7 @@ class _ShareWebDAVHandler(BaseHTTPRequestHandler):
             self._send_empty(400)
             return
         if length < 0 or length > 65536:
+            self.close_connection = True
             self._send_empty(413)
             return
         if length:
@@ -283,19 +284,26 @@ class _ShareWebDAVHandler(BaseHTTPRequestHandler):
             return
         try:
             st = target.stat()
-            self.send_response(200)
-            self.send_header('Content-Type', 'application/octet-stream')
-            self.send_header('Content-Length', str(st.st_size))
-            self.send_header('Last-Modified', formatdate(st.st_mtime, usegmt=True))
-            self.end_headers()
-            if self.command != 'HEAD':
+            if self.command == 'HEAD':
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/octet-stream')
+                self.send_header('Content-Length', str(st.st_size))
+                self.send_header('Last-Modified', formatdate(st.st_mtime, usegmt=True))
+                self.end_headers()
+            else:
                 with target.open('rb') as fin:
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'application/octet-stream')
+                    self.send_header('Content-Length', str(st.st_size))
+                    self.send_header('Last-Modified', formatdate(st.st_mtime, usegmt=True))
+                    self.end_headers()
                     while True:
                         chunk = fin.read(65536)
                         if not chunk:
                             break
                         self.wfile.write(chunk)
         except OSError:
+            self.close_connection = True
             self._send_empty(500)
 
     def _read_chunked_into(self, fout) -> bool:
@@ -333,17 +341,21 @@ class _ShareWebDAVHandler(BaseHTTPRequestHandler):
 
     def do_PUT(self) -> None:
         if not self._require_auth():
+            self.close_connection = True
             return
         spec, rel_parts, _ = self._parse_target()
         if not self._require_writable(spec):
+            self.close_connection = True
             return
         assert spec is not None
         if not rel_parts:
+            self.close_connection = True
             self._send_empty(403)
             return
         te = (self.headers.get('Transfer-Encoding') or '').strip().lower()
         is_chunked = te == 'chunked'
         if te and not is_chunked:
+            self.close_connection = True
             self._send_empty(501)
             return
         length = 0
@@ -351,17 +363,21 @@ class _ShareWebDAVHandler(BaseHTTPRequestHandler):
             try:
                 length = int(self.headers.get('Content-Length', '0'))
             except ValueError:
+                self.close_connection = True
                 self._send_empty(400)
                 return
             if length < 0 or length > MAX_UPLOAD_BYTES:
+                self.close_connection = True
                 self._send_empty(413)
                 return
         parent = _resolve_jailed(spec.root, rel_parts[:-1], must_exist=True)
         if parent is None or not parent.is_dir():
+            self.close_connection = True
             self._send_empty(409)
             return
         target = _resolve_jailed(spec.root, rel_parts, must_exist=False)
         if target is None or target.is_dir():
+            self.close_connection = True
             self._send_empty(403)
             return
         existed = target.exists()
@@ -533,7 +549,13 @@ class LoopbackShareServer:
             if not _SHARE_NAME_RE.fullmatch(name) or name.lower() in seen_names:
                 raise ValueError(f'Invalid or duplicate share name: {name!r}')
             seen_names.add(name.lower())
-            root = Path(item['path']).resolve(strict=True)
+            raw_root = Path(item['path'])
+            if pcompat.is_reparse_or_symlink(raw_root):
+                raise ValueError(f'Unsafe share root (symlink/reparse): {raw_root}')
+            for ancestor in raw_root.parents:
+                if pcompat.is_reparse_or_symlink(ancestor):
+                    raise ValueError(f'Unsafe share root ancestor (symlink/reparse): {ancestor}')
+            root = raw_root.resolve(strict=True)
             if pcompat.is_reparse_or_symlink(root) or not root.is_dir():
                 raise ValueError(f'Unsafe share root: {root}')
             specs.append(ShareMountSpec(

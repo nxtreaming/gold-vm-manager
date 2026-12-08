@@ -38,28 +38,61 @@ jobs:
           python -B -c "import subprocess, sys; r = subprocess.run(['git', 'check-ignore', 'windows/GoldVMManager/Program.cs', 'windows/GoldVMManager/GoldVMManager.csproj'], capture_output=True, text=True); sys.exit(0 if r.returncode == 1 else f'Unexpected check-ignore exit={r.returncode} out={r.stdout!r} err={r.stderr!r}')"
 
       - name: Verify Windows bundle closure, version parity & packet_policy SHA-256
+        shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
           python -B windows/build_windows_bundle.py --verify-only
           python -B -c "import sys; from pathlib import Path; sys.path.insert(0, 'windows'); import build_windows_bundle as b; print(b.verify_version_and_policy_invariants(Path('.')))"
 
       - name: Run Windows & cross-platform unit tests
+        shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
           python -B -m unittest discover -s tests -p "test_windows_*.py" -v
           python -B -m unittest tests.test_vpn_config.FieldContractTests -v
           python -B -m unittest tests.test_update_download_stats -v
           python -E -s -B -c "import sys, manager, bootstrap; assert all(m not in sys.modules for m in ('lifecycle','oneclick','vm_deletion','vm_disk_growth','host_tools','host_artifacts','quarantine_policy')); print('WINDOWS IMPORT ISOLATION OK')"
 
       - name: Restore & build native WebView2 desktop shell
+        shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
           dotnet restore windows/GoldVMManager/GoldVMManager.csproj -r win-x64
           dotnet publish windows/GoldVMManager/GoldVMManager.csproj --no-restore -c Release -r win-x64 --self-contained true -o build/win-shell
+
+      - name: Download & verify pinned embeddable Python 3.12.10 win-amd64 runtime
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          New-Item -ItemType Directory -Force -Path build/win-python | Out-Null
+          $pyUrl = 'https://www.python.org/ftp/python/3.12.10/python-3.12.10-embed-amd64.zip'
+          $expectedSha = '4acbed6dd1c744b0376e3b1cf57ce906f9dc9e95e68824584c8099a63025a3c3'
+          $zipFile = 'build/python-3.12.10-embed-amd64.zip'
+          Invoke-WebRequest -Uri $pyUrl -OutFile $zipFile -UseBasicParsing
+          $actualSha = (Get-FileHash -Algorithm SHA256 $zipFile).Hash.ToLowerInvariant()
+          if ($actualSha -ne $expectedSha) {
+            throw "Embeddable Python SHA-256 mismatch: $actualSha != $expectedSha"
+          }
+          Expand-Archive -Path $zipFile -DestinationPath build/win-python -Force
+          if (-not (Test-Path build/win-python/python.exe)) {
+            throw "Missing python.exe after extracting embeddable Python"
+          }
 
       - name: Assemble portable Windows bundle & Inno Setup installer
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
           $ver = python -B -c "import bootstrap; print(bootstrap.CONTROLLER_VERSION)"
-          python -B windows/build_windows_bundle.py --output dist/GoldVMManager --shell-exe build/win-shell/GoldVMManager.exe
+          python -B windows/build_windows_bundle.py --output dist/GoldVMManager --shell-exe build/win-shell/GoldVMManager.exe --python-dir build/win-python
+          if (-not (Test-Path dist/GoldVMManager/python/python.exe)) {
+            throw "Bundled python/python.exe missing from dist/GoldVMManager"
+          }
+          & dist/GoldVMManager/python/python.exe -E -s -B -c "import manager, bootstrap; print('BUNDLED PYTHON OK:', manager.VERSION)"
           New-Item -ItemType Directory -Force -Path dist/release | Out-Null
           $zipPath = "dist/release/Gold-VM-Manager-$ver-win64-portable.zip"
           Compress-Archive -Path dist/GoldVMManager/* -DestinationPath $zipPath -Force
@@ -70,7 +103,6 @@ jobs:
           }
           if (-not $iscc) { throw "Inno Setup 6 (iscc.exe) not found on windows-2022 runner" }
           & $iscc.Source "/DMyAppVersion=$ver" "/Odist\release" windows/installer.iss
-          if ($LASTEXITCODE -ne 0) { throw "iscc.exe failed with exit code $LASTEXITCODE" }
           $exePath = "dist/release/Gold-VM-Manager-$ver-win64-setup.exe"
           if (-not (Test-Path $exePath)) { throw "Expected installer not produced: $exePath" }
           $sums = @()

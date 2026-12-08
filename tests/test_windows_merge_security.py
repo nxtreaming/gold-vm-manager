@@ -34,7 +34,6 @@ import debian_engine
 import debian_launcher
 import debian_policy
 import debian_registry
-import install_app
 import manager
 import packet_policy
 import platform_compat as pcompat
@@ -236,6 +235,42 @@ class WindowsBuildFailClosedTests(unittest.TestCase):
         self.assertIn('connect=127.0.0.1:54321', netdevs[0])
         for bad in ('user', 'tap', 'hubport'):
             self.assertNotIn(bad, netdevs[0])
+
+        # Verify comma escaping in QEMU -drive paths (Finding #12)
+        comma_cmd = debian_builder._build_windows_qemu_cmd(
+            qemu_bin=Path(r'C:\Gold\bin\qemu-system-x86_64.exe'),
+            ovmf_code=Path(r'C:\Users\Alice, Bob\OVMF_CODE.fd'),
+            efi=Path(r'C:\Users\Alice, Bob\efi.bin'),
+            disk=Path(r'C:\Users\Alice, Bob\disk.qcow2'),
+            seed_iso=Path(r'C:\Users\Alice, Bob\seed.iso'),
+            relay_port=54321,
+            serial_log=Path(r'C:\Users\Alice, Bob\serial.log'),
+        )
+        self.assertTrue(any('Alice,, Bob' in arg for arg in comma_cmd))
+
+    def test_qmp_reverse_server_fails_closed_when_expected_pid_missing(self):
+        srv = qemu_net_relay.QmpReverseServer(
+            timeout=2.0,
+            peer_pid_lookup_fn=lambda _lp, _pp: 1234,
+        )
+        cli_holder: list[socket.socket] = []
+
+        def _connect():
+            try:
+                cli_holder.append(socket.create_connection(('127.0.0.1', srv.listen_port), timeout=2))
+            except OSError:
+                pass
+
+        t = threading.Thread(target=_connect, daemon=True)
+        t.start()
+        try:
+            with self.assertRaises(RuntimeError):
+                srv.accept_client(expected_pid=None, deadline_seconds=3.0)
+        finally:
+            t.join(timeout=2)
+            for c in cli_holder:
+                c.close()
+            srv.close()
 
     def test_debian_build_packet_policy_has_no_host_share_port(self):
         sig = inspect.signature(debian_policy.DebianBuildPacketPolicy.__init__)
@@ -597,6 +632,17 @@ class DualArchMirrorQcow2RollbackTests(unittest.TestCase):
                         with self.assertRaises(artifacts.DebianArtifactError):
                             artifacts.verify_qcow2_standalone(img, qemu_img_bin=fake_qimg)
 
+            # Fail closed when qemu-img is missing for qcow2 import (Finding #5)
+            efi = root / 'efi.bin'
+            efi.write_bytes(b'\x00' * 8192)
+            big_qcow2 = root / 'big.qcow2'
+            with big_qcow2.open('wb') as fout:
+                fout.truncate(65 * 1024 * 1024)
+            with mock.patch.object(artifacts, 'locate_qemu_img_binary', return_value=None):
+                with self.assertRaises(artifacts.DebianArtifactError) as ctx:
+                    artifacts.import_golden_template(root / 'state', big_qcow2, efi, disk_format='qcow2')
+                self.assertEqual(ctx.exception.code, 'qemu_missing')
+
     def test_frozen_v177_registry_validator_accepts_new_registry_entries(self):
         """R-10 rollback test: exact v1.7.7 _validate_registry must accept new entries."""
         def frozen_v177_validate_registry(data: dict) -> dict:
@@ -764,14 +810,22 @@ class WindowsCancelPortListenerTimezoneAndApiTests(unittest.TestCase):
 
             with mock.patch.object(pcompat, 'IS_WINDOWS', True):
                 # 1. macOS-only routes return 501 unsupported_platform
-                st, data = _req('GET', '/api/preinstall/capabilities', headers={'Authorization': f'Bearer {token}'})
-                self.assertEqual(st, 501)
-                self.assertEqual(data.get('code'), 'unsupported_platform')
+                for gpath in ('/api/preinstall/capabilities', '/api/preinstall/examples'):
+                    st, data = _req('GET', gpath, headers={'Authorization': f'Bearer {token}'})
+                    self.assertEqual(st, 501, gpath)
+                    self.assertEqual(data.get('code'), 'unsupported_platform')
 
                 for mpath in ('/api/build', '/api/preinstall/create', '/api/vms/gold/action'):
                     st, data = _req('POST', mpath, body=b'{}', headers=auth_headers)
                     self.assertEqual(st, 501, mpath)
                     self.assertEqual(data.get('code'), 'unsupported_platform')
+
+                # validate_vpn input_mode='vm' also returns 501 on Windows (Finding #11)
+                ctrl = manager.Controller.__new__(manager.Controller)
+                with self.assertRaises(manager.AppError) as vm_ctx:
+                    ctrl.validate_vpn({'submission': {'input_mode': 'vm', 'vm': 'gold'}, 'allow_resolve': False})
+                self.assertEqual(vm_ctx.exception.status, 501)
+                self.assertEqual(vm_ctx.exception.code, 'unsupported_platform')
 
                 # 2. Unknown route still returns 404 (not 501)
                 st, data = _req('POST', '/api/nonexistent/route', body=b'{}', headers=auth_headers)
@@ -884,11 +938,49 @@ class WindowsLiveSecurityTests(unittest.TestCase):
                 )
                 self.assertEqual(probe.returncode, 42, f'Expected lock contention 42, got {probe.returncode}: {probe.stderr}')
 
+    def test_windows_open_nofollow_trunc_and_vpn_store_lifecycle(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            # Verify O_TRUNC actually truncates on Windows (Finding #4)
+            fp = root / 'trunc.txt'
+            fp.write_bytes(b'0123456789ABCDEF')
+            fd = pcompat.open_nofollow(fp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC)
+            try:
+                os.write(fd, b'HI')
+            finally:
+                os.close(fd)
+            self.assertEqual(fp.read_bytes(), b'HI')
+
+            # Verify vpn_store store + claim + release + purge work end-to-end on Windows (Finding #3)
+            state_dir = root / 'state'
+            pcompat.harden_private_path(root, is_dir=True)
+            sample_yaml = (
+                'proxies:\n'
+                '  - name: n1\n'
+                '    type: trojan\n'
+                '    server: 8.8.8.8\n'
+                '    port: 443\n'
+                '    password: secret\n'
+                '    sni: example.com\n'
+            )
+            res = vpn_store.store_submission(state_dir, {'input_mode': 'yaml', 'yaml_text': sample_yaml}, allow_resolve=False)
+            cid = res['configuration_id']
+            job_id = 'a' * 32
+            vpn_store.claim_configuration(state_dir, cid, job_id)
+            self.assertTrue(vpn_store.release_configuration(state_dir, cid, job_id))
+
+            res2 = vpn_store.store_submission(state_dir, {'input_mode': 'yaml', 'yaml_text': sample_yaml}, allow_resolve=False)
+            cid2 = res2['configuration_id']
+            vm_id = 'b' * 32
+            vpn_store.claim_configuration(state_dir, cid2, vm_id)
+            removed = vpn_store.purge(state_dir, expired_unbound=False, vm_ids=(vm_id,))
+            self.assertEqual(removed, 1)
+
     def test_windows_popen_in_job_terminates_child_on_job_close(self):
         job = pcompat.WindowsJobObject()
         proc = pcompat.popen_in_job(
             [sys.executable, '-B', '-c', 'import time; time.sleep(60)'],
-            job=job,
+            job_obj=job,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,

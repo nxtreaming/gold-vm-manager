@@ -1265,8 +1265,9 @@ def import_golden_template(
         raise DebianArtifactError('invalid_golden_disk', '母镜像磁盘文件无效或过小')
     if fmt == 'qcow2':
         qimg = qemu_img_bin or locate_qemu_img_binary(state_dir)
-        if qimg is not None:
-            verify_qcow2_standalone(src_disk, qemu_img_bin=qimg)
+        if qimg is None:
+            raise DebianArtifactError('qemu_missing', '缺少 qemu-img，无法校验 qcow2 镜像安全性')
+        verify_qcow2_standalone(src_disk, qemu_img_bin=qimg)
     if not src_efi.is_file() or src_efi.stat().st_size < 4096:
         raise DebianArtifactError('invalid_golden_efi', '母镜像 EFI 变量文件无效')
 
