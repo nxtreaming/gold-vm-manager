@@ -34,6 +34,7 @@ import setup_profile
 import oneclick
 import vpn_store
 import github_star
+import addon_bridge
 import debian_artifacts as dart
 import debian_engine
 import debian_registry as dreg
@@ -81,10 +82,11 @@ ENV = {
 
 
 class AppError(Exception):
-    def __init__(self, message, code='invalid_request', status=400):
+    def __init__(self, message, code='invalid_request', status=400, details=None):
         super().__init__(message)
         self.code = code
         self.status = status
+        self.details = details
 
 
 def strict_pairs(items):
@@ -178,6 +180,11 @@ class Controller:
         self.github_star = github_star.StarService(
             lambda: private_json(STATE_DIR / "github-star.json", {}),
             lambda receipt: atomic_json(STATE_DIR / "github-star.json", receipt))
+        self.addon = addon_bridge.AddonUpgradeService(
+            lambda name, default=None: private_json(STATE_DIR / name, default),
+            lambda name, value: atomic_json(STATE_DIR / name, value),
+            lambda name: (STATE_DIR / name).unlink() if (STATE_DIR / name).exists() and not (STATE_DIR / name).is_symlink() else None,
+        )
         self.debian = debian_engine.DebianController(
             STATE_DIR, Path(__file__).resolve().parent, event_cb=self.event)
         self._cache = None
@@ -207,6 +214,95 @@ class Controller:
                         'flow_not_found': '授权会话已结束，请重新开始。'}
             raise AppError(messages.get(str(error), '暂时无法连接 GitHub，请稍后重试。'),
                            'github_star_' + str(error), 503) from None
+
+    def addon_action(self, op, payload):
+        if type(payload) is not dict:
+            raise AppError('请求格式无效')
+        try:
+            if op == 'checkout':
+                if set(payload) - {'email'}:
+                    raise AppError('参数格式错误')
+                return self.addon.start_checkout(payload.get('email'))
+            if op == 'checkout-url':
+                if set(payload) != {'flow_id'}:
+                    raise AppError('缺少支付会话标识')
+                return self.addon.get_checkout_url(payload.get('flow_id'))
+            if op == 'cancel':
+                if set(payload) != {'flow_id'}:
+                    raise AppError('缺少支付会话标识')
+                return self.addon.cancel(payload.get('flow_id'))
+            if op == 'dismiss-pending':
+                if payload:
+                    raise AppError('参数格式错误')
+                return self.addon.dismiss_pending()
+            if op == 'visibility':
+                if set(payload) != {'hidden'} or type(payload.get('hidden')) is not bool:
+                    raise AppError('参数格式错误')
+                return self.addon.set_hidden(payload['hidden'])
+            if op == 'install-local':
+                if set(payload) - {'license_path', 'order_id', 'email'}:
+                    raise AppError('参数格式错误')
+                return self.addon.start_local_install(
+                    license_path=payload.get('license_path'),
+                    order_id=payload.get('order_id'),
+                    email=payload.get('email'),
+                )
+            if op == 'integrate':
+                if set(payload) != {'hosts'}:
+                    raise AppError('参数格式错误')
+                return self.addon.configure_hosts(payload.get('hosts'))
+            if op == 'check-update':
+                if payload:
+                    raise AppError('参数格式错误')
+                return self.addon.check_update()
+            if op == 'apply-update':
+                if payload:
+                    raise AppError('参数格式错误')
+                return self.addon.apply_update()
+            if op == 'bind-vm':
+                allowed_keys = {'vm_type', 'vm_name', 'acknowledge_write', 'resolution', 'existing_alias'}
+                if set(payload) - allowed_keys:
+                    raise AppError('绑定参数格式错误')
+                vm_type = payload.get('vm_type')
+                vm_name = payload.get('vm_name')
+                if not isinstance(vm_name, str) or not vm_name:
+                    raise AppError('请选择要绑定的虚拟机')
+                if vm_type == 'debian':
+                    reg = dreg.load_debian_registry(STATE_DIR)
+                    entry = (reg.get('vms') or {}).get(vm_name)
+                    if not entry:
+                        raise AppError('未找到该 Debian 虚拟机', 'unknown_vm', 404)
+                    vm_id = entry['vm_id']
+                    vm_state, _, _ = self.debian._live_state(vm_id)
+                    existing_shares = dreg.read_debian_shares_for_ui(STATE_DIR, vm_id)
+                    save_fn = lambda sp: self.debian_shares(vm_name, sp)
+                    vm_running = vm_state in ('starting', 'running', 'stopping')
+                elif vm_type == 'macos':
+                    self._vm(vm_name)
+                    cfg = private_json(CONFIG_PATH, {'version': 1, 'vms': {}})
+                    existing_shares = ((cfg.get('vms') or {}).get(vm_name) or {}).get('shares') or []
+                    vm_id = vm_name
+                    st = self.state()
+                    vm_row = next((v for v in (st.get('vms') or []) if v.get('name') == vm_name), {})
+                    vm_running = vm_row.get('state') in ('running', 'starting')
+                    save_fn = lambda sp: self.save_shares(vm_name, sp)
+                else:
+                    raise AppError('虚拟机类型必须是 debian 或 macos', 'invalid_vm_type', 400)
+
+                return self.addon.bind_vm(
+                    vm_type=vm_type,
+                    vm_name=vm_name,
+                    vm_id=vm_id,
+                    vm_running=vm_running,
+                    existing_shares=existing_shares,
+                    save_shares_fn=save_fn,
+                    acknowledge_write=payload.get('acknowledge_write') is True,
+                    resolution=payload.get('resolution'),
+                    existing_alias=payload.get('existing_alias'),
+                )
+            raise AppError('未知扩展操作', 'not_found', 404)
+        except addon_bridge.AddonError as err:
+            raise AppError(str(err), err.code, err.status, details=err.details or None) from None
 
     def bases(self):
         try:
@@ -1236,13 +1332,15 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(200, self.server.controller.state())
             elif path == '/api/project-star':
                 self._json(200, self.server.controller.github_star.status())
+            elif path == '/api/addon/status':
+                self._json(200, self.server.controller.addon.status())
             elif path == '/api/preinstall/capabilities':
                 self._json(200, self.server.controller.preinstall_capabilities())
             elif path == '/api/preinstall/examples':
                 self._json(200, self.server.controller.preinstall_examples())
             elif path == '/api/debian/state':
                 self._json(200, self.server.controller.debian_state())
-            elif path in ('/', '/index.html', '/app.js', '/style.css', '/preinstall.js', '/preinstall.css', '/github-star.js', '/debian.js', '/debian.css'):
+            elif path in ('/', '/index.html', '/app.js', '/style.css', '/preinstall.js', '/preinstall.css', '/github-star.js', '/debian.js', '/debian.css', '/addon-bridge.js', '/addon-bridge.css'):
                 name = 'index.html' if path in ('/', '/index.html') else path[1:]
                 asset = STATIC / name
                 if asset.is_symlink() or asset.resolve() != STATIC.resolve() / name:
@@ -1292,6 +1390,9 @@ class Handler(BaseHTTPRequestHandler):
                 value = self.server.controller.validate_vpn(payload)
             elif path in ('/api/project-star/start', '/api/project-star/poll', '/api/project-star/cancel'):
                 value = self.server.controller.project_star(path.rsplit('/', 1)[1], payload)
+            elif path.startswith('/api/addon/'):
+                op = path[len('/api/addon/'):]
+                value = self.server.controller.addon_action(op, payload)
             elif path == '/api/preinstall/create':
                 value = self.server.controller.create_preinstall(payload)
             elif path == '/api/preinstall/resume':
@@ -1347,7 +1448,10 @@ class Handler(BaseHTTPRequestHandler):
             self._json(202 if path.endswith(('/action','/delete')) or path in ('/api/build', '/api/preinstall/create', '/api/preinstall/resume', '/api/debian/golden/build') else 200, value)
         except AppError as e:
             self.close_connection = True
-            self._json(e.status, {'ok': False, 'error': str(e), 'code': e.code})
+            err_body = {'ok': False, 'error': str(e), 'code': e.code}
+            if e.details:
+                err_body['details'] = e.details
+            self._json(e.status, err_body)
         except (BrokenPipeError, ConnectionResetError):
             pass
         except Exception:
