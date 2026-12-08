@@ -600,7 +600,7 @@ def _unlink_verified(state, fd, name, expected_info):
         _need(not pcompat.is_reparse_or_symlink(target), _UNSAFE_FILE)
         _need(pcompat.verify_windows_owner(target, is_dir=False), _UNSAFE_FILE)
         entry = target.lstat()
-        _private_file(entry, path=target)
+        _need(stat.S_ISREG(entry.st_mode) and entry.st_nlink == 1 and 0 <= entry.st_size <= _MAX_RECORD_BYTES, _UNSAFE_FILE)
         _need(_snapshot(entry) == _snapshot(expected_info), _UNSAFE_FILE)
         target.unlink()
         return

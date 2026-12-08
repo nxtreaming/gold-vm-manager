@@ -925,15 +925,20 @@ class WindowsLiveSecurityTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             lock_path = Path(td).resolve() / 'shared.lock'
             with pcompat.file_lock(lock_path, blocking=True):
+                probe_script = (
+                    f"import sys\n"
+                    f"sys.path.insert(0, {str(ROOT)!r})\n"
+                    f"import platform_compat as p\n"
+                    f"from pathlib import Path\n"
+                    f"fd = p.open_nofollow(Path({str(lock_path)!r}), 2)\n"
+                    f"try:\n"
+                    f"    p.lock_fd_exclusive(fd, blocking=False)\n"
+                    f"    sys.exit(0)\n"
+                    f"except BlockingIOError:\n"
+                    f"    sys.exit(42)\n"
+                )
                 probe = subprocess.run(
-                    [
-                        sys.executable, '-B', '-c',
-                        f"import sys; sys.path.insert(0, {str(ROOT)!r}); import platform_compat as p; "
-                        f"from pathlib import Path; "
-                        f"fd = p.open_nofollow(Path({str(lock_path)!r}), 2); "
-                        f"try:\n p.lock_fd_exclusive(fd, blocking=False); sys.exit(0)\n"
-                        f"except BlockingIOError:\n sys.exit(42)\n",
-                    ],
+                    [sys.executable, '-B', '-c', probe_script],
                     capture_output=True, text=True, timeout=15, check=False,
                 )
                 self.assertEqual(probe.returncode, 42, f'Expected lock contention 42, got {probe.returncode}: {probe.stderr}')
