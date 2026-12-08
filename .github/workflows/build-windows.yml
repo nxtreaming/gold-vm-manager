@@ -34,17 +34,8 @@ jobs:
           dotnet-version: '8.0.x'
 
       - name: Verify Windows source files are not gitignored
-        shell: pwsh
         run: |
-          $ErrorActionPreference = 'Stop'
-          $PSNativeCommandUseErrorActionPreference = $false
-          $ignored = git check-ignore windows/GoldVMManager/Program.cs windows/GoldVMManager/GoldVMManager.csproj 2>&1
-          if ($LASTEXITCODE -eq 0) {
-            throw "Windows source files are unexpectedly ignored by .gitignore: $ignored"
-          }
-          if ($LASTEXITCODE -ne 1) {
-            throw "git check-ignore failed unexpectedly with exit code ${LASTEXITCODE}: $ignored"
-          }
+          python -B -c "import subprocess, sys; r = subprocess.run(['git', 'check-ignore', 'windows/GoldVMManager/Program.cs', 'windows/GoldVMManager/GoldVMManager.csproj'], capture_output=True, text=True); sys.exit(0 if r.returncode == 1 else f'Unexpected check-ignore exit={r.returncode} out={r.stdout!r} err={r.stderr!r}')"
 
       - name: Verify Windows bundle closure, version parity & packet_policy SHA-256
         run: |
