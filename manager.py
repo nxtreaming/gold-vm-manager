@@ -40,7 +40,7 @@ import debian_engine
 import debian_registry as dreg
 
 APP = 'gold-vm-manager'
-VERSION = '1.7.8'
+VERSION = '1.7.9'
 VPN_VALIDATE_PATH = '/api/preinstall/vpn/validate'
 # Cover JSON escaping for the 256 KiB input limit without raising other routes' caps.
 VPN_VALIDATE_MAX_WIRE = 6 * 256 * 1024 + 16384
@@ -242,7 +242,7 @@ class Controller:
             except dreg.DebianRegistryError as exc:
                 raise AppError(str(exc), exc.code, exc.status) from None
         for mname in self.bases():
-            if mname in ISOLATED_VMS:
+            if _is_isolated_vm(mname):
                 continue
             try:
                 sid = self._macos_vm_stable_id(mname)
@@ -362,7 +362,7 @@ class Controller:
                     save_fn = lambda sp: self.debian_shares(vm_name, sp)
                 elif vm_type == 'macos':
                     self._vm(vm_name)
-                    if vm_name in ISOLATED_VMS:
+                    if _is_isolated_vm(vm_name):
                         raise AppError('Purge 测试虚拟机禁止共享宿主目录', 'shares_disabled', 403)
                     if vm_name in self.operations or self.build_busy(vm_name):
                         raise AppError('此 VM 正在执行操作，请稍后再绑定', 'busy', 409)
