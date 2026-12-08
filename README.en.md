@@ -7,7 +7,7 @@
 
 Give Claude Desktop and Claude Code their own Debian desktop on an Apple Silicon Mac, or create a full macOS VM. Configure proxy access and shared folders per machine. Project folders are read-only by default.
 
-**[Install Gold VM Manager](#install-the-manager-host-mac)** · [Download for macOS (v1.7.9)](https://github.com/wbw20000/gold-vm-manager/releases/download/v1.7.9/Gold-VM-Manager-1.7.9-arm64.dmg) · [简体中文](README.md)
+**[Install Gold VM Manager](#install-the-manager-host-mac)** · [Download for macOS (v1.7.9)](https://github.com/wbw20000/gold-vm-manager/releases/download/v1.7.9/Gold-VM-Manager-1.7.9-arm64.dmg) · [Optional Mailbox Extension (3 Install Paths)](#optional-extension-goldvmmanager-mailbox-3-ways-to-install) · [简体中文](README.md)
 
 <a href="https://github.com/wbw20000/gold-vm-manager/releases">
   <picture>
@@ -48,6 +48,38 @@ First setup uses ordinary networking. After setup, Protected Start restricts out
 3. This build is ad-hoc signed and has no Apple notarization. For a local source build, see the [source installation guide](SOURCE_INSTALL.md).
 
 Debian desktops require TigerVNC. Install TigerVNC.app in Applications or your personal Applications folder (with Homebrew, run `brew install --cask tigervnc`). Open Desktop signs you in automatically.
+
+## Optional extension: GoldVMManager-Mailbox (3 ways to install)
+
+The open-source **Gold VM Manager** base remains 100% free and local-first. If you want host AI orchestrators (Antigravity, Codex CLI, DeepSeekHarness, Claude Code, Orca, Cursor, etc.) to safely dispatch tasks to Claude Code inside your isolated VMs over a one-way mailbox (`agent-in` read-only / `agent-out` read-write), the optional paid extension [**GoldVMManager-Mailbox**](https://goldvmmanager.com) ($29 USD one-time with 12 months of updates and perpetual offline fallback) supports **3 installation / upgrade paths** sharing the same dual-key Ed25519 verification and anti-rollback core:
+
+1. **Path 1 · One-click upgrade inside Gold VM Manager v1.7.9+ (recommended if you already use the base app):**
+   Open **Gold VM Manager v1.7.9+** → click **“✨ 升级信箱版”** in the sidebar (can be hidden anytime with `×` and restored later) → checkout completes and is detected automatically with offline Ed25519 verification → select host AI Skills via checkboxes and bind `agent-in` (RO) + `agent-out` (RW) to any existing Debian or macOS VM (also supports local `.gvmlic` import or order ID + email recovery).
+2. **Path 2 · Graphical one-click installer `.dmg` (zero-terminal for beginners):**
+   After checkout on [goldvmmanager.com](https://goldvmmanager.com), download the native Swift wizard [`GoldVMManager-Mailbox-Installer-v1.0.1-arm64.dmg`](https://goldvmmanager.com/downloads/installer/GoldVMManager-Mailbox-Installer-v1.0.1-arm64.dmg) (ad-hoc signed Preview; right-click → Open on first launch; checksums in [`SHA256SUMS.txt`](https://goldvmmanager.com/SHA256SUMS.txt)). It checks/installs Xcode Command Line Tools, automatically downloads and SHA-256 verifies **Gold VM Manager v1.7.9** if not yet installed, and completes verified installation from `.gvmlic` or order recovery.
+3. **Path 3 · All-in-one auditable CLI (for developers & 2-step offline audit):**
+   Automatically installs **Gold VM Manager v1.7.9** from dual CDN/GitHub mirrors (pinned SHA-256) if missing, then verifies and installs the Mailbox extension:
+
+   ```bash
+   curl -fsSL https://goldvmmanager.com/install-mailbox.sh | bash -s -- --license ~/Downloads
+   ```
+
+   <details>
+   <summary>Expand: 2-step offline signature verification &amp; official dual Ed25519 release public keys</summary>
+
+   ```bash
+   curl -fsSLO https://goldvmmanager.com/install-mailbox.sh
+   curl -fsSLO https://goldvmmanager.com/install-mailbox.sh.sig
+   printf '%s\n' \
+     'goldvmmanager-release namespaces="goldvmmanager-mailbox-installer-sh-v1" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMsIfC/savhvBazVYLdyw7BUESjDysVawLXjDJQnrrYZ' \
+     'goldvmmanager-release namespaces="goldvmmanager-mailbox-installer-sh-v1" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDAGupp45lHKyU/MembbtXbzJ+0hbA8GHvN4eQuJX6bj' \
+     > gvm_signers
+   ssh-keygen -Y verify -f gvm_signers -I goldvmmanager-release \
+     -n goldvmmanager-mailbox-installer-sh-v1 -s install-mailbox.sh.sig < install-mailbox.sh \
+     && bash install-mailbox.sh --license ~/Downloads
+   ```
+
+   </details>
 
 ## Download and fill in the YAML (host Mac)
 

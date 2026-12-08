@@ -7,7 +7,7 @@
 
 在 Apple Silicon Mac 上，为 Claude Desktop 和 Claude Code 准备一台独立的 Debian 桌面。也可以创建完整的 macOS 虚拟机。每台机器独立配置代理和共享目录，项目目录默认只读。
 
-**[开始安装](#安装管理器宿主-mac)** · [下载 macOS 安装包（v1.7.9）](https://github.com/wbw20000/gold-vm-manager/releases/download/v1.7.9/Gold-VM-Manager-1.7.9-arm64.dmg) · [通用“会蹬模型” Skill（一键复制）](skills/ai-driving-rhythm/README.md) · [English](README.en.md)
+**[开始安装](#安装管理器宿主-mac)** · [下载 macOS 安装包（v1.7.9）](https://github.com/wbw20000/gold-vm-manager/releases/download/v1.7.9/Gold-VM-Manager-1.7.9-arm64.dmg) · [可选信箱扩展（3 种安装方式）](#可选扩展goldvmmanager-mailbox-单向信箱3-种安装方式) · [通用“会蹬模型” Skill（一键复制）](skills/ai-driving-rhythm/README.md) · [English](README.en.md)
 
 <a href="https://github.com/wbw20000/gold-vm-manager/releases">
   <picture>
@@ -48,6 +48,38 @@
 Debian 桌面使用 TigerVNC。首次使用请将 TigerVNC.app 安装到“应用程序”或个人“应用程序”（Homebrew 用户可运行 `brew install --cask tigervnc`）。点「打开桌面」即可自动登录。
 
 **打开后的第一屏：**在 Finder 的「前往 → 前往文件夹…」输入 `~/Applications`，双击 **Gold VM 管理器**。在「虚拟机控制台」看 **本机资源 → 可用磁盘**。右上角点 **新建 VM 及预装软件**；不要点旁边的「高级选项 → 仅安装 VM」，后者只生成系统暂存盘，不会发布可用的机器。左侧列表用于选择**已有**机器，不是创建入口。
+
+## 可选扩展：GoldVMManager-Mailbox 单向信箱（3 种安装方式）
+
+免费的开源底座 **Gold VM Manager** 永久完整可用。如果你希望让宿主机上的 AI 总控（Antigravity、Codex CLI、DeepSeekHarness、Claude Code、Orca、Cursor 等）通过单向只读/读写信箱目录安全调度隔离虚拟机内的 Claude Code，可按需选择官方可选扩展 [**GoldVMManager-Mailbox**](https://goldvmmanager.com)（$29 USD 一次买断，含 12 个月更新与永久离线使用，提供以下 3 种安装与升级方式，共用同一套双公钥 Ed25519 验签与抗回滚校验）：
+
+1. **方式 1 · 开源底座内一键升级（已有底座推荐，零命令行）：**
+   打开 **Gold VM Manager v1.7.9+** → 点击左侧栏 **「✨ 升级信箱版」**（不需要时可点右侧 `×` 一键隐藏，随时可恢复）→ 完成付款后自动检测状态并执行 Ed25519 验签安装 → 在界面内勾选写入 AI 总控 Skill，并一键为已有 Debian / macOS 虚拟机挂载只读 `agent-in` 与读写 `agent-out`（也支持导入本地 `.gvmlic` 或凭订单号 + 邮箱一键找回）。
+2. **方式 2 · 图形化一键安装器 `.dmg`（新手小白免敲命令）：**
+   在 [goldvmmanager.com](https://goldvmmanager.com) 获取许可证后，下载原生 Swift 图形安装器 [`GoldVMManager-Mailbox-Installer-v1.0.1-arm64.dmg`](https://goldvmmanager.com/downloads/installer/GoldVMManager-Mailbox-Installer-v1.0.1-arm64.dmg)（Preview 未公证版，首次打开右键选「打开」；校验和见 [`SHA256SUMS.txt`](https://goldvmmanager.com/SHA256SUMS.txt)）。向导会自动检测/引导安装 Xcode Command Line Tools、按固定 SHA-256 自动补装开源底座 `v1.7.9`（若本机未安装）、导入 `.gvmlic` 或凭订单号找回并完成安装。
+3. **方式 3 · 一条命令全包安装（开发者 / 支持两步离线验签审计）：**
+   未安装开源底座时会自动从官网 CDN / GitHub 双镜像下载并强校验 SHA-256 补装 `Gold VM 管理器 v1.7.9`，并完成信箱版验签安装：
+
+   ```bash
+   curl -fsSL https://goldvmmanager.com/install-mailbox.sh | bash -s -- --license ~/Downloads
+   ```
+
+   <details>
+   <summary>展开：两步离线验签审计命令与官方双 Ed25519 发布公钥</summary>
+
+   ```bash
+   curl -fsSLO https://goldvmmanager.com/install-mailbox.sh
+   curl -fsSLO https://goldvmmanager.com/install-mailbox.sh.sig
+   printf '%s\n' \
+     'goldvmmanager-release namespaces="goldvmmanager-mailbox-installer-sh-v1" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMsIfC/savhvBazVYLdyw7BUESjDysVawLXjDJQnrrYZ' \
+     'goldvmmanager-release namespaces="goldvmmanager-mailbox-installer-sh-v1" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDAGupp45lHKyU/MembbtXbzJ+0hbA8GHvN4eQuJX6bj' \
+     > gvm_signers
+   ssh-keygen -Y verify -f gvm_signers -I goldvmmanager-release \
+     -n goldvmmanager-mailbox-installer-sh-v1 -s install-mailbox.sh.sig < install-mailbox.sh \
+     && bash install-mailbox.sh --license ~/Downloads
+   ```
+
+   </details>
 
 ## 下载并填写 YAML（宿主 Mac）
 
