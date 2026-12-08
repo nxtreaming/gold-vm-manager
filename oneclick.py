@@ -162,8 +162,10 @@ mv -f "$TMP" "$DEST" || fail "复制 @AGENT@ 失败。"
   && /usr/bin/plutil -insert ProgramArguments -array "$PLIST.tmp" \
   && /usr/bin/plutil -insert ProgramArguments.0 -string "$DEST" "$PLIST.tmp" \
   && /usr/bin/plutil -insert ProgramArguments.1 -string "--run-vdagent" "$PLIST.tmp" \
+  && /usr/bin/plutil -insert LimitLoadToSessionType -string "Aqua" "$PLIST.tmp" \
   && /usr/bin/plutil -insert RunAtLoad -bool true "$PLIST.tmp" \
   && /usr/bin/plutil -insert KeepAlive -bool true "$PLIST.tmp" \
+  && /usr/bin/plutil -insert ThrottleInterval -integer 10 "$PLIST.tmp" \
   && /usr/bin/plutil -insert StandardOutPath -string "$LOG_DIR/agent.log" "$PLIST.tmp" \
   && /usr/bin/plutil -insert StandardErrorPath -string "$LOG_DIR/agent.log" "$PLIST.tmp" \
   || { rm -f "$PLIST.tmp"; fail "无法生成登录项配置。"; }

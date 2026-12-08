@@ -1206,11 +1206,24 @@
     return menu;
   }
 
+  function handleToggleClipboard(vm) {
+    const nextEnabled = vm.clipboard_enabled === false;
+    return withBusy(async () => {
+      const res = await req(`/api/debian/vms/${encodeURIComponent(vm.name)}/clipboard`, 'POST', { enabled: nextEnabled });
+      showNotice(res.message || (nextEnabled ? '已开启双向剪贴板（开机自启）' : '已关闭双向剪贴板'));
+    }, vm);
+  }
+
   function actionsFor(vm) {
     const row = el('div', 'debian-card-actions');
     const k = (a) => vk(vm.name, a);
     const dis = busy || Boolean(pollError);
     const shareItem = { label: '共享文件夹', onClick: () => openSharesModal(latestVM(vm)) };
+    const clipOn = vm.clipboard_enabled !== false;
+    const clipItem = {
+      label: clipOn ? '关闭剪贴板同步' : '开启剪贴板同步',
+      onClick: () => handleToggleClipboard(latestVM(vm)),
+    };
     const inReservation = isStartingReservation(vm);
     const forceItem = {
       label: '强制停止',
@@ -1225,6 +1238,7 @@
       row.append(menuFor(vm, [
         { label: vm.vpn_configured ? '更换代理节点' : '设置代理节点', onClick: () => openBindVPNModal(latestVM(vm)) },
         shareItem,
+        clipItem,
         { label: '删除', danger: true, onClick: () => handleDelete(latestVM(vm)) },
       ]));
     } else if (vm.state === 'running') {
@@ -1232,6 +1246,7 @@
       row.append(btn('关机', 'button button-secondary', () => handleShutdown(latestVM(vm)), { disabled: dis, key: k('shutdown') }));
       row.append(menuFor(vm, [
         shareItem,
+        clipItem,
         forceItem,
       ]));
     } else if (vm.state === 'starting' || vm.state === 'stopping') {
@@ -1261,6 +1276,7 @@
     return JSON.stringify([
       vm.name, vm.state, Boolean(vm.vnc_ready), vm.cpu, vm.memory_gib, gib(vm.allocated_mib),
       Boolean(vm.vpn_configured), vm.network?.runtime_mode || null,
+      vm.clipboard_enabled !== false, vm.clipboard_effective ?? null,
       shares.map((s) => [s.id || null, s.name, s.path, Boolean(s.read_only), s.enabled !== false, Boolean(s.invalid)]),
       vm.last_error || null,
       revealedPasswords.get(vm.name) || '',
@@ -1280,7 +1296,12 @@
     head.append(titleWrap, chipFor(vm));
     card.append(head);
 
-    card.append(el('p', 'debian-card-facts', `${vm.cpu} 核 · ${vm.memory_gib} GiB 内存 · 已用 ${gib(vm.allocated_mib)}`));
+    const clipOn = vm.clipboard_enabled !== false;
+    const clipPending = vm.state === 'running' && vm.clipboard_effective !== null && vm.clipboard_effective !== undefined && vm.clipboard_effective !== clipOn;
+    const clipText = clipPending
+      ? `剪贴板：${clipOn ? '已设为开启' : '已设为关闭'}（重启后生效）`
+      : (clipOn ? '剪贴板：双向同步（默认自启）' : '剪贴板：已关闭');
+    card.append(el('p', 'debian-card-facts', `${vm.cpu} 核 · ${vm.memory_gib} GiB 内存 · 已用 ${gib(vm.allocated_mib)} · ${clipText}`));
     card.append(networkLine(vm));
     const pl = passwordLine(vm);
     if (pl) card.append(pl);

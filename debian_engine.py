@@ -177,9 +177,10 @@ def _tigervnc_viewer() -> Path | None:
     return None
 
 
-def _open_tigervnc(viewer: Path, port: int, password: str) -> None:
+def _open_tigervnc(viewer: Path, port: int, password: str, *, clipboard_enabled: bool = True) -> None:
     # TigerVNC's PasswordFile format is one obfuscated eight-byte DES block.
     # Pass it through an anonymous pipe, never a disk file, clipboard or argv.
+    clip_flag = '1' if clipboard_enabled else '0'
     try:
         block = _vnc_des_obfuscate(password)
         read_fd, write_fd = os.pipe()
@@ -187,7 +188,9 @@ def _open_tigervnc(viewer: Path, port: int, password: str) -> None:
             with os.fdopen(write_fd, 'wb') as writer:
                 writer.write(block)
             proc = subprocess.Popen(
-                [str(viewer), '-Shared', '-PasswordFile', '/dev/stdin', f'127.0.0.1::{port}'],
+                [str(viewer), '-Shared',
+                 f'-AcceptClipboard={clip_flag}', f'-SendClipboard={clip_flag}',
+                 '-PasswordFile', '/dev/stdin', f'127.0.0.1::{port}'],
                 stdin=reader, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 start_new_session=True,
             )
@@ -370,6 +373,8 @@ class DebianController:
                 elif not last_err and vm_state == 'unknown':
                     last_err = '虚拟机运行锁或进程状态异常，已锁定删除与修改操作，请先核查进程'
 
+                clip_cfg = entry.get('clipboard_enabled', True) is not False
+                clip_eff = (status.get('clipboard_enabled', clip_cfg) is not False) if is_active else None
                 vms.append({
                     'id': name,
                     'vm_id': vm_id,
@@ -385,6 +390,10 @@ class DebianController:
                     'vnc_ready': bool(vm_state == 'running' and status.get('vnc_ready')),
                     'vpn_configured': bool(entry.get('vpn_configured')),
                     'vpn_summary': vpn_summary,
+                    'clipboard_enabled': clip_cfg,
+                    'clipboard_effective': clip_eff,
+                    'clipboard_locked': False,
+                    'clipboard_locked_reason': None,
                     'network': {
                         'runtime_mode': status.get('network_mode') if is_active else None,
                         'mode': status.get('network_mode', 'protected' if entry.get('vpn_configured') else 'offline'),
@@ -800,6 +809,42 @@ class DebianController:
         self._emit(name, 'shares', '已更新 Debian VM 共享目录配置')
         return {'ok': True, 'shares': shares, 'message': msg}
 
+    def set_clipboard(self, name: str, payload: dict) -> dict:
+        if type(payload) is not dict or set(payload) != {'enabled'} or type(payload.get('enabled')) is not bool:
+            raise DebianControllerError('剪贴板设置请求格式错误')
+        enabled = payload['enabled']
+        with self.lock:
+            entry = self._require_entry(name)
+            if name in self.operations:
+                raise DebianControllerError('此 VM 正在执行操作，请稍后再修改剪贴板设置', 'busy', 409)
+            self.operations[name] = {'action': 'clipboard', 'started_at': _now_iso()}
+        try:
+            try:
+                updated = dreg.set_debian_clipboard(self.state_dir, name, enabled)
+            except dreg.DebianRegistryError as exc:
+                raise DebianControllerError(str(exc), exc.code, exc.status) from None
+            vm_state, status, _ = self._live_state(entry['vm_id'])
+        finally:
+            with self.lock:
+                self.operations.pop(name, None)
+        is_active = vm_state in ('starting', 'running', 'stopping')
+        restart_required = is_active
+        clip_eff = (status.get('clipboard_enabled', True) is not False) if is_active else None
+        msg = (
+            '双向剪贴板已设为开机默认开启；当前运行中的虚拟机需重启后生效' if (enabled and restart_required)
+            else '双向剪贴板已设为开机默认开启，下次启动自动生效' if enabled
+            else '双向剪贴板已设为关闭；当前运行中的虚拟机需重启后生效' if restart_required
+            else '双向剪贴板已关闭，下次启动不再与宿主机同步剪贴板'
+        )
+        self._emit(name, 'clipboard', msg)
+        return {
+            'ok': True,
+            'clipboard_enabled': updated.get('clipboard_enabled', True) is not False,
+            'clipboard_effective': clip_eff,
+            'restart_required': restart_required,
+            'message': msg,
+        }
+
     def delete_vm(self, name: str, payload: dict) -> dict:
         if type(payload) is not dict or set(payload) != {'confirm_name', 'acknowledge_erase'}:
             raise DebianControllerError('删除请求格式错误')
@@ -1050,7 +1095,8 @@ class DebianController:
                 if start_mode == 'protected' and not gstatus['mihomo_ready']:
                     raise DebianControllerError('缺少已校验的 Linux ARM64 Mihomo 核心，请先在准备工具中下载校验', 'mihomo_missing', 409)
 
-                self._spawn_launcher(name, vm_id, start_mode, vnc_port)
+                clip_enabled = entry.get('clipboard_enabled', True) is not False
+                self._spawn_launcher(name, vm_id, start_mode, vnc_port, clipboard_enabled=clip_enabled)
                 msg = ('正在启动受保护 Debian 13 虚拟机（独立 Mihomo + DebianPacketPolicy 硬锁出口）'
                        if start_mode == 'protected'
                        else '正在以纯离线沙箱模式启动 Debian 13 虚拟机（无外网出口）')
@@ -1073,7 +1119,11 @@ class DebianController:
                     password = dreg.read_vnc_password(self.state_dir, vm_id)
                 except dreg.DebianRegistryError as exc:
                     raise DebianControllerError(str(exc), exc.code, exc.status) from None
-                _open_tigervnc(viewer, vnc_port, password)
+                eff_clip = status.get('clipboard_enabled', entry.get('clipboard_enabled', True)) is not False
+                if eff_clip:
+                    _open_tigervnc(viewer, vnc_port, password)
+                else:
+                    _open_tigervnc(viewer, vnc_port, password, clipboard_enabled=False)
                 emit_args = (name, 'open-vnc', '已启动 TigerVNC 桌面连接')
                 result = {'ok': True, 'viewer': 'tigervnc', 'message': '已启动 TigerVNC，正在连接桌面'}
             elif act == 'copy-vnc-password':
@@ -1100,7 +1150,7 @@ class DebianController:
             return result
         raise DebianControllerError('未知操作')
 
-    def _spawn_launcher(self, name: str, vm_id: str, network_mode: str, vnc_port: int) -> None:
+    def _spawn_launcher(self, name: str, vm_id: str, network_mode: str, vnc_port: int, *, clipboard_enabled: bool = True) -> None:
         vdir = dreg.vm_dir(self.state_dir, vm_id)
         # Validate launcher and prepare log file BEFORE writing starting reservation!
         launcher = registry.safe_path(self.source_dir / 'debian_launcher.py', must_exist=True)
@@ -1122,6 +1172,7 @@ class DebianController:
             'state': 'starting',
             'network_mode': network_mode,
             'network_protected': True,
+            'clipboard_enabled': bool(clipboard_enabled),
             'launcher_pid': None,
             'vm_pid': None,
             'gvproxy_pid': None,
@@ -1131,17 +1182,23 @@ class DebianController:
             'active_shares': [],
             'packet_stats': {},
         }
+        argv = [
+            sys.executable, '-B', str(launcher),
+            '--state-dir', str(self.state_dir),
+            '--source-dir', str(self.source_dir),
+            '--vm-id', vm_id,
+            '--network-mode', network_mode,
+        ]
+        # Default-on omits flag for backward compatibility with older launcher copies; only explicit off passes --no-clipboard.
+        if not clipboard_enabled:
+            argv.append('--no-clipboard')
         try:
             with logfile.open('x', encoding='utf-8') as log:
                 os.chmod(logfile, 0o600)
                 # Write starting reservation right before Popen so _live_state never reports stopped during startup window!
                 registry.write_private(vdir / 'status.json', status_reservation)
                 proc = subprocess.Popen(
-                    [sys.executable, '-B', str(launcher),
-                     '--state-dir', str(self.state_dir),
-                     '--source-dir', str(self.source_dir),
-                     '--vm-id', vm_id,
-                     '--network-mode', network_mode],
+                    argv,
                     stdin=subprocess.DEVNULL,
                     stdout=log,
                     stderr=subprocess.STDOUT,

@@ -20,6 +20,7 @@ import sys
 import tempfile
 import threading
 import time
+import unicodedata
 from urllib.parse import urlsplit, unquote
 import uuid
 
@@ -38,7 +39,7 @@ import debian_engine
 import debian_registry as dreg
 
 APP = 'gold-vm-manager'
-VERSION = '1.7.7'
+VERSION = '1.7.8'
 VPN_VALIDATE_PATH = '/api/preinstall/vpn/validate'
 # Cover JSON escaping for the 256 KiB input limit without raising other routes' caps.
 VPN_VALIDATE_MAX_WIRE = 6 * 256 * 1024 + 16384
@@ -63,6 +64,13 @@ VM_BASES = {
 }
 # Dedicated local test-VM bindings are not distributed with the public source.
 ISOLATED_VMS = frozenset()
+
+
+def _is_isolated_vm(vm):
+    if type(vm) is not str:
+        return False
+    norm = unicodedata.normalize('NFC', vm).casefold()
+    return any(unicodedata.normalize('NFC', x).casefold() == norm for x in ISOLATED_VMS)
 STATIC = Path(__file__).resolve().parent / 'static'
 ENV = {
     'HOME': str(HOME), 'TART_HOME': str(HOME / '.tart'),
@@ -674,13 +682,14 @@ class Controller:
                 preinstall_status = self._preinstalled_status(base, runtime, environment) if preinstalled else None
                 if preinstall_status is not None and preinstall_status['first_setup_pending'] is None:
                     error = '首次设置记录（network-mode.json）异常；不会启动，请检查私有运行目录。'
-                pause_supported = vm not in ISOLATED_VMS and not managed_environment and not effective_shares(active)
+                isolated = _is_isolated_vm(vm)
+                pause_supported = not isolated and not managed_environment and not effective_shares(active)
                 protected_ready = (base / 'launcher.py').is_file()
                 if vm_state == 'running':
                     try:
                         _, command = self._pid(vm)
                         protected_ready = '--net-fd=' in command and runtime.get('state') in ('starting', 'running')
-                        if vm in ISOLATED_VMS:
+                        if isolated:
                             protected_ready = protected_ready and '--no-clipboard' in command and not any(flag in command for flag in ('--dir', '--disk', '--rosetta', '--vnc'))
                         if '--dir=' in command or ' --dir ' in command:
                             pause_supported = False
@@ -690,6 +699,15 @@ class Controller:
                 pending = vm_state in ('running', 'suspended') and effective_shares(desired) != effective_shares(active)
                 latest = next((e for e in events_snapshot if e['vm'] == vm), None)
                 capacity = self._disk_capacity(vm, base, item, environment, settings, config_pin)
+                if preinstalled:
+                    import preinstall_runtime
+                    clip_pol = preinstall_runtime.clipboard_policy(base, recovery=recovery_mode, isolated=isolated)
+                elif recovery_mode:
+                    clip_pol = {'enabled': False, 'state': 'disabled', 'locked': True, 'locked_reason': 'recovery', 'warning': None}
+                elif isolated:
+                    clip_pol = {'enabled': False, 'state': 'disabled', 'locked': True, 'locked_reason': 'isolated', 'warning': None}
+                else:
+                    clip_pol = {'enabled': True, 'state': 'shared', 'locked': False, 'locked_reason': None, 'warning': None}
                 vms.append({
                     'id': vm, 'name': vm, 'state': vm_state,
                     'cpu': settings.get('cpuCount'),
@@ -702,12 +720,17 @@ class Controller:
                                 'blocked': control.get('drop_proxy') is True,
                                 'management_enabled': runtime.get('management_enabled') is True and vm_state == 'running',
                                 'normal_network': vm_state == 'running' and runtime.get('network_mode') == 'first-setup-normal-network'},
-                    'shares': desired, 'active_shares': active, 'shares_locked': vm in ISOLATED_VMS, 'pending_share_changes': pending,
+                    'clipboard_shared': bool(clip_pol['enabled']),
+                    'clipboard_state': clip_pol['state'],
+                    'clipboard_locked': bool(clip_pol['locked']),
+                    'clipboard_locked_reason': clip_pol['locked_reason'],
+                    'clipboard_warning': clip_pol['warning'],
+                    'shares': desired, 'active_shares': active, 'shares_locked': isolated, 'pending_share_changes': pending,
                     'pause_supported': pause_supported, 'busy': vm in self.operations or self.build_busy(vm),
-                    'rebuild_supported': not preinstalled and vm not in ISOLATED_VMS and settings.get('os', 'darwin') == 'darwin',
+                    'rebuild_supported': not preinstalled and not isolated and settings.get('os', 'darwin') == 'darwin',
                     'setup_required': setup_active, 'setup_profile': profile,
                     'preinstalled': preinstall_status,
-                    'recovery_supported': setup_active and vm not in ISOLATED_VMS,
+                    'recovery_supported': setup_active and not isolated,
                     'recovery_mode': recovery_mode,
                     'operation': self.operations.get(vm), 'last_error': error, 'last_event': latest,
                 })
@@ -753,6 +776,48 @@ class Controller:
 
     def debian_shares(self, vm, payload):
         return self._debian_call(self.debian.save_shares, vm, payload)
+
+    def debian_clipboard(self, vm, payload):
+        return self._debian_call(self.debian.set_clipboard, vm, payload)
+
+    def set_vm_clipboard(self, vm, payload):
+        if type(payload) is not dict or set(payload) != {'enabled'} or type(payload.get('enabled')) is not bool:
+            raise AppError('剪贴板设置请求格式错误')
+        enabled = payload['enabled']
+        with self.lock:
+            base = self._vm(vm)
+            isolated = _is_isolated_vm(vm)
+            if isolated and enabled:
+                raise AppError('此隔离虚拟机已锁定禁用剪贴板共享', 'clipboard_locked', 409)
+            item = self.inventory(fresh=True).get(vm)
+            if not item:
+                raise AppError('VM 不存在', 'missing_vm', 404)
+            if item['State'] != 'stopped':
+                raise AppError('请先关闭这台虚拟机，再修改剪贴板共享设置', 'wrong_state', 409)
+            if vm in self.operations or self.build_busy(vm):
+                raise AppError('此 VM 正在执行操作，请稍后再修改剪贴板设置', 'busy', 409)
+            environment = self._environment(vm) if (base / 'environment.json').is_file() else {}
+            if environment.get('version') not in PROTECTED_VERSIONS:
+                raise AppError('这台虚拟机未由受保护预装环境管理；宿主机通道默认已开启，请在客机内安装剪贴板组件', 'clipboard_unmanaged', 409)
+            import preinstall_runtime
+            try:
+                pol = preinstall_runtime.set_clipboard_shared(base, enabled, isolated=isolated)
+            except preinstall_runtime.RuntimePreparationError as exc:
+                if exc.code == 'environment-in-use':
+                    raise AppError('虚拟机正在运行或被占用，请先停机再修改', 'wrong_state', 409) from None
+                if exc.code == 'isolated-clipboard-locked':
+                    raise AppError('此隔离虚拟机已锁定禁用剪贴板共享', 'clipboard_locked', 409) from None
+                raise AppError('保存剪贴板设置失败（' + exc.code + '）', exc.code, 409) from None
+            msg = '已开启双向剪贴板通道，下次正常启动后自动生效' if enabled else '已关闭剪贴板共享，下次启动将传入 --no-clipboard'
+            self.event(vm, 'clipboard', msg)
+            return {
+                'ok': True,
+                'clipboard_shared': bool(pol['enabled']),
+                'clipboard_state': pol['state'],
+                'clipboard_locked': bool(pol['locked']),
+                'clipboard_locked_reason': pol['locked_reason'],
+                'message': msg,
+            }
 
     def debian_vpn(self, vm, payload):
         return self._debian_call(self.debian.bind_vpn, vm, payload)
@@ -1235,7 +1300,7 @@ class Handler(BaseHTTPRequestHandler):
             elif path == '/api/debian/vms/create':
                 value = self.server.controller.debian_create(payload)
             elif path.startswith('/api/debian/vms/'):
-                dmatch = re.fullmatch(r'/api/debian/vms/([^/]+)/(action|shares|vpn|delete)', unquote(path, errors='strict'))
+                dmatch = re.fullmatch(r'/api/debian/vms/([^/]+)/(action|shares|vpn|clipboard|delete)', unquote(path, errors='strict'))
                 if not dmatch:
                     raise AppError('未找到 Debian 操作', 'not_found', 404)
                 dvm, droute = dmatch.groups()
@@ -1245,10 +1310,12 @@ class Handler(BaseHTTPRequestHandler):
                     value = self.server.controller.debian_shares(dvm, payload)
                 elif droute == 'vpn':
                     value = self.server.controller.debian_vpn(dvm, payload)
+                elif droute == 'clipboard':
+                    value = self.server.controller.debian_clipboard(dvm, payload)
                 else:
                     value = self.server.controller.debian_delete(dvm, payload)
             else:
-                match = re.fullmatch(r'/api/vms/([^/]+)/(action|shares|delete|expand-disk)', unquote(path, errors='strict'))
+                match = re.fullmatch(r'/api/vms/([^/]+)/(action|shares|clipboard|delete|expand-disk)', unquote(path, errors='strict'))
                 if not match:
                     raise AppError('未找到操作', 'not_found', 404)
                 vm, route = match.groups()
@@ -1256,6 +1323,8 @@ class Handler(BaseHTTPRequestHandler):
                     value = self.server.controller.expand_disk(vm, payload)
                 elif route == 'delete':
                     value = self.server.controller.delete_vm(vm, payload)
+                elif route == 'clipboard':
+                    value = self.server.controller.set_vm_clipboard(vm, payload)
                 elif route == 'action':
                     value = self.server.controller.action(vm, payload)
                 else:

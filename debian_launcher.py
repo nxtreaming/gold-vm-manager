@@ -272,6 +272,7 @@ def _build_guest_boot_script(
     share_mounts: list[tuple[str, str, bool]],
     host_timezone: str | None = None,
     host_utc_epoch: int | None = None,
+    clipboard_enabled: bool = True,
 ) -> str:
     """Return a secret-free bash boot script injected via cloud-init seed ISO.
 
@@ -289,6 +290,7 @@ def _build_guest_boot_script(
             f'mkdir -p {q_dest} && mount -t virtiofs -o {opts} {q_tag} {q_dest} 2>/dev/null || true'
         )
     mount_block = '\n'.join(mount_lines)
+    clip_flag = '1' if clipboard_enabled else '0'
 
     if network_mode == 'protected':
         vpn_block = f"""
@@ -469,13 +471,72 @@ ActiveByDefault=True
 CONFIG
   fi
 {proxy_exports}  export BROWSER=/usr/local/bin/gold-browser
-  Xtigervnc :1 -SecurityTypes VncAuth -PasswordFile "$HOME/.vnc/passwd" -BlacklistThreshold=0 -localhost no -geometry 1440x900 -dpi 96 >/tmp/vnc.log 2>&1 &
+  CLIP_ENABLED={clip_flag}
+  CLIP_DIR="${{XDG_RUNTIME_DIR:-/run/user/$(id -u)}}/gold-clipboard"
+  mkdir -p "$CLIP_DIR" 2>/dev/null || CLIP_DIR="$HOME/.cache/gold-clipboard"
+  mkdir -p "$CLIP_DIR" 2>/dev/null || true
+  chmod 0700 "$CLIP_DIR" 2>/dev/null || true
+  pkill -x -u "$(id -u)" vncconfig 2>/dev/null || true
+  for _w in 1 2 3 4 5 6 7 8 9 10; do
+    pgrep -x -u "$(id -u)" vncconfig >/dev/null 2>&1 || break
+    sleep 0.2
+  done
+  XVNC_HELP="$(Xtigervnc -help 2>&1 || true)"
+  XVNC_CLIP_ARGS=""
+  if printf '%s' "$XVNC_HELP" | grep -q -- '-AcceptCutText'; then
+    XVNC_CLIP_ARGS="$XVNC_CLIP_ARGS -AcceptCutText=$CLIP_ENABLED"
+  fi
+  if printf '%s' "$XVNC_HELP" | grep -q -- '-SendCutText'; then
+    XVNC_CLIP_ARGS="$XVNC_CLIP_ARGS -SendCutText=$CLIP_ENABLED"
+  fi
+  if [ "$CLIP_ENABLED" = "1" ] && printf '%s' "$XVNC_HELP" | grep -q -- '-MaxCutText'; then
+    XVNC_CLIP_ARGS="$XVNC_CLIP_ARGS -MaxCutText=1048576"
+  fi
+  XVNC_DEGRADED=0
+  # shellcheck disable=SC2086
+  Xtigervnc :1 -SecurityTypes VncAuth -PasswordFile "$HOME/.vnc/passwd" -BlacklistThreshold=0 -localhost no -geometry 1440x900 -dpi 96 $XVNC_CLIP_ARGS >/tmp/vnc.log 2>&1 &
+  XVNC_PID=$!
   sleep 1.2
+  if ! kill -0 "$XVNC_PID" 2>/dev/null && [ -n "$XVNC_CLIP_ARGS" ]; then
+    XVNC_DEGRADED=1
+    printf '{{"mode":"degraded","reason":"clipboard_args_rejected"}}\n' > "$CLIP_DIR/state.json" 2>/dev/null || true
+    Xtigervnc :1 -SecurityTypes VncAuth -PasswordFile "$HOME/.vnc/passwd" -BlacklistThreshold=0 -localhost no -geometry 1440x900 -dpi 96 >/tmp/vnc.log 2>&1 &
+    XVNC_PID=$!
+    sleep 1.2
+  fi
   eval "$(dbus-launch --sh-syntax)"
   xdg-mime default gold-browser.desktop x-scheme-handler/http x-scheme-handler/https 2>/dev/null || true
   xsetroot -solid "#1c1c1e" 2>/dev/null || true
   openbox >/tmp/openbox.log 2>&1 &
   sleep 0.8
+  if [ "$CLIP_ENABLED" = "1" ]; then
+    if command -v vncconfig >/dev/null 2>&1; then
+      (
+        for _x in $(seq 1 30); do
+          xset q >/dev/null 2>&1 && break
+          sleep 0.5
+        done
+        if [ "$XVNC_DEGRADED" = "1" ]; then
+          printf '{{"mode":"degraded","reason":"clipboard_args_rejected","daemon":"vncconfig"}}\n' > "$CLIP_DIR/state.json" 2>/dev/null || true
+        else
+          printf '{{"mode":"enabled","daemon":"vncconfig"}}\n' > "$CLIP_DIR/state.json" 2>/dev/null || true
+        fi
+        _restarts=0
+        while kill -0 "$XVNC_PID" 2>/dev/null && [ "$_restarts" -lt 10 ]; do
+          vncconfig -nowin -SetPrimary=1 -SendPrimary=0 >>"$CLIP_DIR/vncconfig.log" 2>&1 || true
+          _restarts=$((_restarts + 1))
+          if [ -f "$CLIP_DIR/vncconfig.log" ] && [ "$(wc -c < "$CLIP_DIR/vncconfig.log" 2>/dev/null || echo 0)" -gt 65536 ]; then
+            tail -c 16384 "$CLIP_DIR/vncconfig.log" > "$CLIP_DIR/vncconfig.log.tmp" 2>/dev/null && mv -f "$CLIP_DIR/vncconfig.log.tmp" "$CLIP_DIR/vncconfig.log" 2>/dev/null || true
+          fi
+          sleep 2
+        done
+      ) >/dev/null 2>&1 &
+    elif [ "$XVNC_DEGRADED" != "1" ]; then
+      printf '{{"mode":"enabled_no_daemon","daemon":null}}\n' > "$CLIP_DIR/state.json" 2>/dev/null || true
+    fi
+  elif [ "$XVNC_DEGRADED" != "1" ]; then
+    printf '{{"mode":"disabled","daemon":null}}\n' > "$CLIP_DIR/state.json" 2>/dev/null || true
+  fi
   tint2 >/tmp/tint2.log 2>&1 &
   ime_wait=0
   while [ -e /run/gold-ime-preparing ] && [ "$ime_wait" -lt {IME_WAIT_MAX_SECONDS} ]; do
@@ -580,6 +641,7 @@ def run_vm(
     vm_id: str,
     network_mode: str,
     self_test: bool = False,
+    clipboard_enabled: bool | None = None,
 ) -> int:
     os.umask(0o077)
     vdir = dreg.vm_dir(state_dir, vm_id)
@@ -661,6 +723,13 @@ def run_vm(
         config = registry.read_private(vdir / 'config.json')
         if not isinstance(config, dict) or config.get('vm_id') != vm_id:
             raise RuntimeError('Invalid Debian VM config.json')
+
+        cfg_clip = config.get('clipboard_enabled', True)
+        if type(cfg_clip) is not bool:
+            cfg_clip = True
+        eff_clip = cfg_clip if clipboard_enabled is None else bool(clipboard_enabled)
+        status['clipboard_enabled'] = eff_clip
+        _write_status(vdir, status)
 
         mac = str(config['mac'])
         vnc_port = int(config['vnc_port'])
@@ -757,6 +826,7 @@ def run_vm(
             share_mounts=guest_mounts,
             host_timezone=host_tz,
             host_utc_epoch=host_epoch,
+            clipboard_enabled=eff_clip,
         )
         build_seed_iso(
             seed_iso,
@@ -1070,6 +1140,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument('--vm-id', required=True)
     ap.add_argument('--network-mode', choices=('protected', 'offline'), default='protected')
     ap.add_argument('--self-test', action='store_true')
+    clip_grp = ap.add_mutually_exclusive_group()
+    clip_grp.add_argument('--clipboard', dest='clipboard_enabled', action='store_true', default=None)
+    clip_grp.add_argument('--no-clipboard', dest='clipboard_enabled', action='store_false')
     args = ap.parse_args(argv)
     return run_vm(
         state_dir=args.state_dir,
@@ -1077,6 +1150,7 @@ def main(argv: list[str] | None = None) -> int:
         vm_id=args.vm_id,
         network_mode=args.network_mode,
         self_test=args.self_test,
+        clipboard_enabled=args.clipboard_enabled,
     )
 
 

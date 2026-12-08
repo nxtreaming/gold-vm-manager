@@ -81,7 +81,8 @@ def _validate_registry(data: dict) -> dict:
                 or not MAC_RE.fullmatch(str(entry.get('mac', '')))
                 or type(entry.get('vnc_port')) is not int
                 or not VNC_PORT_MIN <= entry['vnc_port'] <= VNC_PORT_MAX
-                or entry.get('engine') != 'debian-vz'):
+                or entry.get('engine') != 'debian-vz'
+                or ('clipboard_enabled' in entry and type(entry.get('clipboard_enabled')) is not bool)):
             raise DebianRegistryError('invalid_debian_entry', 'Debian 虚拟机注册项无效', 500)
     return data
 
@@ -384,6 +385,23 @@ def bind_debian_vpn(
             registry.write_private(vdir / 'config.json', entry)
             registry.write_private(registry_path(state_dir), data)
             return {'ok': True, 'name': name, 'vpn_configured': True, 'vpn_summary': bundle['summary']}
+
+
+def set_debian_clipboard(state_dir: Path, name: str, enabled: bool) -> dict:
+    """Persist per-VM bidirectional clipboard setting (takes effect on next boot)."""
+    if type(enabled) is not bool:
+        raise DebianRegistryError('invalid_clipboard_setting', '剪贴板开关必须是布尔值', 400)
+    with registry.state_lock(state_dir):
+        data = load_debian_registry(state_dir)
+        entry = data['vms'].get(name)
+        if entry is None:
+            raise DebianRegistryError('unknown_vm', '未知 Debian 虚拟机', 404)
+        vdir = vm_dir(state_dir, entry['vm_id'])
+        entry['clipboard_enabled'] = enabled
+        _validate_registry(data)
+        registry.write_private(vdir / 'config.json', entry)
+        registry.write_private(registry_path(state_dir), data)
+        return dict(entry)
 
 
 def _raw_shares_list(state_dir: Path, vm_id: str) -> list:

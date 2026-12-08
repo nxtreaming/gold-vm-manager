@@ -76,6 +76,9 @@ FIRST_SETUP_NETWORK = 'first-setup-normal-network'
 # prepared earlier: every start keeps --no-clipboard. Recovery always keeps it.
 CLIPBOARD_NAME = 'clipboard.json'
 _SHARED_CLIPBOARD = {'version': 1, 'clipboard': 'shared'}
+_DISABLED_CLIPBOARD = {'version': 1, 'clipboard': 'disabled'}
+ISOLATION_NAME = 'isolation.json'
+_ISOLATED_RECORD = {'version': 1, 'isolated': True}
 
 
 class RuntimePreparationError(RuntimeError):
@@ -576,10 +579,24 @@ def first_setup_pending(base):
         raise RuntimePreparationError('invalid-network-mode') from None
 
 
-def clipboard_shared(base):
-    """True only for the exact private record written at preparation; absent is False.
+def is_isolated_environment(base):
+    """True if host-only isolation.json marks this VM as permanently isolated (fail-closed on bad record)."""
+    try:
+        base = _directory(base)
+        record = base / ISOLATION_NAME
+        if not os.path.lexists(str(record)):
+            return False
+        raw, _ = _read(record, cap=4096)
+        _need(_json(_parse(raw)) == _json(_ISOLATED_RECORD), 'invalid-isolation-record')
+        return True
+    except Exception:
+        return True
 
-    Anything else at that name fails closed and is never repaired.
+
+def clipboard_shared(base):
+    """True only for the exact shared private record; absent or explicit disabled is False.
+
+    Anything else at that name fails closed and is never repaired automatically.
     """
     try:
         base = _directory(base)
@@ -587,10 +604,86 @@ def clipboard_shared(base):
         if not os.path.lexists(str(record)):
             return False
         raw, _ = _read(record, cap=4096)
-        _need(_json(_parse(raw)) == _json(_SHARED_CLIPBOARD), 'invalid-clipboard-record')
-        return True
+        canonical = _json(_parse(raw))
+        if canonical == _json(_SHARED_CLIPBOARD):
+            return True
+        if canonical == _json(_DISABLED_CLIPBOARD):
+            return False
+        raise RuntimePreparationError('invalid-clipboard-record')
     except Exception:
         raise RuntimePreparationError('invalid-clipboard-record') from None
+
+
+def clipboard_policy(base, *, recovery=False, isolated=False):
+    """Unified truth table for Tart VM clipboard state (UI, API and launch checks)."""
+    env_isolated = bool(isolated) or is_isolated_environment(base)
+    if recovery:
+        return {'enabled': False, 'state': 'disabled', 'locked': True, 'locked_reason': 'recovery', 'warning': None}
+    if env_isolated:
+        conflict = False
+        try:
+            conflict = clipboard_shared(base) is True
+        except RuntimePreparationError:
+            conflict = True
+        return {
+            'enabled': False,
+            'state': 'disabled',
+            'locked': True,
+            'locked_reason': 'isolated',
+            'warning': 'isolated-clipboard-conflict' if conflict else None,
+        }
+    try:
+        base = _directory(base)
+        record = base / CLIPBOARD_NAME
+        if not os.path.lexists(str(record)):
+            return {'enabled': False, 'state': 'missing', 'locked': False, 'locked_reason': None, 'warning': None}
+        shared = clipboard_shared(base)
+        return {
+            'enabled': shared,
+            'state': 'shared' if shared else 'disabled',
+            'locked': False,
+            'locked_reason': None,
+            'warning': None,
+        }
+    except RuntimePreparationError:
+        return {
+            'enabled': False,
+            'state': 'corrupt',
+            'locked': False,
+            'locked_reason': None,
+            'warning': 'invalid-clipboard-record',
+        }
+
+
+def set_clipboard_shared(base, enabled, *, isolated=False):
+    """Atomically toggle host-only clipboard.json while holding exclusive run.lock."""
+    _need(type(enabled) is bool, 'invalid-clipboard-setting')
+    staged = None
+    try:
+        base = _directory(base)
+        with _run_lock(base):
+            if enabled and (bool(isolated) or is_isolated_environment(base)):
+                raise RuntimePreparationError('isolated-clipboard-locked')
+            record = base / CLIPBOARD_NAME
+            _need(not os.path.islink(str(record)), 'symlink-path-refused')
+            staged = base / ('.' + CLIPBOARD_NAME + '-' + uuid.uuid4().hex)
+            payload = _SHARED_CLIPBOARD if enabled else _DISABLED_CLIPBOARD
+            _write(staged, _json(payload))
+            os.replace(str(staged), str(record))
+            staged = None
+            _sync(base)
+            _need(clipboard_shared(base) is enabled, 'clipboard-record-write-failed')
+            return clipboard_policy(base, isolated=isolated)
+    except RuntimePreparationError:
+        raise
+    except Exception:
+        raise RuntimePreparationError('clipboard-record-write-failed') from None
+    finally:
+        if staged is not None:
+            try:
+                os.unlink(str(staged))
+            except OSError:
+                pass
 
 
 def require_first_setup(base):
@@ -921,7 +1014,13 @@ def build_tart_command(base, meta, vm_name, network_fd, share_plan, no_graphics=
     _need(vm_name == meta['vm_name'], 'invalid-v2-launch-binding')
     # Tart's clipboard channel is a virtio console, not a network path; the
     # guest uses it only once the person has installed the agent there.
-    clipboard = [] if not recovery and clipboard_shared(base) else ['--no-clipboard']
+    env_isolated = is_isolated_environment(base)
+    if env_isolated:
+        if clipboard_shared(base):
+            raise RuntimePreparationError('isolated-clipboard-conflict')
+        clipboard = ['--no-clipboard']
+    else:
+        clipboard = [] if not recovery and clipboard_shared(base) else ['--no-clipboard']
     if first_setup:
         # Tart's own normal network for first setup only: no fenced NIC, no filter.
         _need(network_fd is None and not recovery, 'invalid-v2-launch-binding')
