@@ -55,12 +55,13 @@ class FieldContractTests(unittest.TestCase):
         return caught.exception
 
     def test_all_supported_protocols_and_transports(self):
-        config = fields(*(node(kind) for kind in vpn.SUPPORTED_TYPES))
+        config = fields(*(node(kind) for kind in vpn.ENCRYPTED_TYPES))
         self.assertEqual(config.summary['node_count'], 5)
-        self.assertEqual(config.summary['protocols'], list(vpn.SUPPORTED_TYPES))
+        self.assertEqual(config.summary['protocols'], list(vpn.ENCRYPTED_TYPES))
         self.assertEqual(config.endpoints, (('tcp', '8.8.8.8', 443), ('udp', '8.8.8.8', 443)))
         self.assertEqual(config.summary['endpoint_count'], 2)
         self.assertEqual(len(config.private_config['proxies']), 5)
+        self.assertEqual(set(vpn.SUPPORTED_TYPES), set(vpn.ENCRYPTED_TYPES) | set(vpn.CHAIN_ONLY_TYPES))
 
     def test_fields_never_launch_ruby_read_files_or_resolve_implicitly(self):
         with patch.object(vpn.subprocess, 'run', side_effect=AssertionError('no executable')) as run, \
@@ -155,7 +156,7 @@ class FieldContractTests(unittest.TestCase):
         self.assertFalse(fields(node()).summary['normalization_required'])
 
     def test_unknown_node_options_rejected(self):
-        for option in ('plugin', 'ws-opts', 'grpc-opts', 'dialer-proxy', 'interface-name', 'routing-mark', 'fingerprint', 'ports'):
+        for option in ('plugin', 'ws-opts', 'grpc-opts', 'interface-name', 'routing-mark', 'fingerprint', 'ports'):
             with self.subTest(option=option):
                 self.assertInvalid(node(**{option: 'dummy'}))
 
@@ -556,6 +557,28 @@ class TemplateTests(unittest.TestCase):
                 self.assertEqual(result.summary['node_count'], 1)
                 self.assertEqual(result.summary['protocols'], [kind])
 
+    @unittest.skipUnless(os.path.isfile('/usr/bin/ruby'), 'System Ruby is not available')
+    def test_filling_documented_chain_block_is_accepted_by_the_upload_parser(self):
+        template = self.upload_template()
+        prefix = '# chain: '
+        chain_lines = [line[len(prefix):] for line in template.splitlines() if line.startswith(prefix)]
+        self.assertTrue(chain_lines)
+        text = 'proxies:\n' + '\n'.join(chain_lines) + '\n'
+        filled = (text.replace('192.0.2.10', '8.8.8.8')
+                  .replace('198.51.100.20', '1.1.1.2')
+                  .replace('00000000-0000-0000-0000-000000000000', DUMMY_UUID)
+                  .replace('REPLACE_WITH_SOCKS5_USERNAME', 'exit-user')
+                  .replace('REPLACE_WITH_SOCKS5_PASSWORD', DUMMY_PASSWORD))
+        with patch.object(socket, 'getaddrinfo', side_effect=AssertionError('no DNS')):
+            result = vpn.parse_submission({'input_mode': 'yaml', 'yaml_text': filled})
+        self.assertEqual(result.summary['node_count'], 2)
+        self.assertEqual(result.summary['endpoint_count'], 1)
+        self.assertEqual(result.summary['protocols'], ['socks5', 'vless'])
+        self.assertEqual(result.endpoints, (('tcp', '8.8.8.8', 443),))
+        self.assertEqual(result.private_config['proxy-groups'][0]['proxies'], ['proxy-2'])
+        self.assertEqual(result.private_config['proxies'][1]['dialer-proxy'], 'proxy-1')
+        self.assertEqual(result.private_config['rules'], ['MATCH,PROXY', 'MATCH,REJECT'])
+
     def test_json_template_has_no_nodes(self):
         path = Path(__file__).resolve().parents[1] / 'examples' / 'vpn' / 'fields.json'
         # Only the committed template is read; no host/user configuration files.
@@ -701,6 +724,396 @@ class W3StoreAndMaterialsRegressionTests(unittest.TestCase):
         result = svc.poll(flow_id)
         self.assertEqual(result['status'], 'cancelled')
         self.assertEqual(calls, [('POST', g.DEVICE_URL), ('POST', g.TOKEN_URL)])
+
+
+class ProxyChainTests(unittest.TestCase):
+    @staticmethod
+    def _socks5(dialer, server='1.1.1.2', port=1080, **overrides):
+        value = {'type': 'socks5', 'server': server, 'port': port, 'dialer-proxy': dialer}
+        value.update(overrides)
+        return value
+
+    @staticmethod
+    def _http(dialer, server='1.1.1.3', port=8080, **overrides):
+        value = {'type': 'http', 'server': server, 'port': port, 'dialer-proxy': dialer}
+        value.update(overrides)
+        return value
+
+    def test_t01_two_hop_vless_entry_and_socks5_exit(self):
+        entry = node('vless', name='HK-Entry', server='8.8.8.8', port=443)
+        exit_auth = self._socks5('HK-Entry', name='US-Home', username='isp-user', password=DUMMY_PASSWORD)
+        result = fields(entry, exit_auth)
+        self.assertEqual(result.endpoints, (('tcp', '8.8.8.8', 443),))
+        self.assertEqual(result.summary['node_count'], 2)
+        self.assertEqual(result.summary['endpoint_count'], 1)
+        self.assertEqual(result.summary['protocols'], ['socks5', 'vless'])
+        self.assertIn(vpn._NAME_WARNING, result.summary['warnings'])
+        self.assertIn(vpn._CHAIN_WARNING, result.summary['warnings'])
+        self.assertIn(vpn._CHAIN_PLAINTEXT_HOP_WARNING, result.summary['warnings'])
+        self.assertTrue(result.summary['normalization_required'])
+        p1, p2 = result.private_config['proxies']
+        self.assertEqual(p1['name'], 'proxy-1')
+        self.assertNotIn('dialer-proxy', p1)
+        self.assertEqual(p2['name'], 'proxy-2')
+        self.assertEqual(p2['dialer-proxy'], 'proxy-1')
+        self.assertIs(p2['udp'], False)
+        self.assertIs(p2['tls'], False)
+        self.assertNotIn('skip-cert-verify', p2)
+        self.assertEqual(p2['username'], 'isp-user')
+        self.assertEqual(p2['password'], DUMMY_PASSWORD)
+        self.assertEqual(result.private_config['proxy-groups'], [{'name': 'PROXY', 'type': 'select', 'proxies': ['proxy-2']}])
+        self.assertEqual(result.private_config['rules'], ['MATCH,PROXY', 'MATCH,REJECT'])
+        # Idempotent reparse without DNS.
+        reparsed = fields(*result.private_config['proxies'])
+        self.assertEqual(reparsed.private_json, result.private_json)
+        self.assertEqual(reparsed.endpoints, result.endpoints)
+
+        # Unauthenticated socks5 exit with explicit skip-cert-verify: False and udp: False.
+        exit_noauth = self._socks5('HK-Entry', server='1.1.1.4', udp=False, **{'skip-cert-verify': False})
+        noauth = fields(entry, exit_noauth)
+        self.assertNotIn('username', noauth.private_config['proxies'][1])
+        self.assertNotIn('password', noauth.private_config['proxies'][1])
+        self.assertNotIn('skip-cert-verify', noauth.private_config['proxies'][1])
+        self.assertEqual(fields(*noauth.private_config['proxies']).private_json, noauth.private_json)
+
+    def test_t02_two_hop_trojan_entry_and_https_exit_with_tls(self):
+        entry = node('trojan', name='SG-Transit', server='8.8.8.8', port=443)
+        exit_https = self._http('SG-Transit', server='1.1.1.3', port=8443, tls=True, sni='exit.example.com',
+                                username='u', password=DUMMY_PASSWORD)
+        result = fields(entry, exit_https)
+        self.assertEqual(result.endpoints, (('tcp', '8.8.8.8', 443),))
+        self.assertIn(vpn._CHAIN_WARNING, result.summary['warnings'])
+        self.assertNotIn(vpn._CHAIN_PLAINTEXT_HOP_WARNING, result.summary['warnings'])
+        p2 = result.private_config['proxies'][1]
+        self.assertIs(p2['tls'], True)
+        self.assertIs(p2['udp'], False)
+        self.assertIs(p2['skip-cert-verify'], False)
+        self.assertEqual(p2['sni'], 'exit.example.com')
+        self.assertEqual(p2['dialer-proxy'], 'proxy-1')
+        self.assertEqual(result.private_config['rules'], ['MATCH,PROXY', 'MATCH,REJECT'])
+        self.assertEqual(fields(*result.private_config['proxies']).private_json, result.private_json)
+
+        # Plaintext HTTP exit adds plaintext hop warning and omits skip-cert-verify.
+        plain_http = fields(entry, self._http('SG-Transit', server='1.1.1.4', port=8080))
+        self.assertIn(vpn._CHAIN_PLAINTEXT_HOP_WARNING, plain_http.summary['warnings'])
+        self.assertNotIn('skip-cert-verify', plain_http.private_config['proxies'][1])
+
+    def test_t03_encrypted_two_hop_chains(self):
+        ss_entry = node('ss', name='SS-Entry', server='8.8.8.8', port=8388)
+        vless_exit = node('vless', name='VLESS-Exit', server='1.1.1.2', port=443,
+                          **{'dialer-proxy': 'SS-Entry', 'reality-opts': {'public-key': DUMMY_KEY, 'short-id': 'ab'}})
+        res1 = fields(ss_entry, vless_exit)
+        self.assertEqual(res1.endpoints, (('tcp', '8.8.8.8', 8388), ('udp', '8.8.8.8', 8388)))
+        self.assertEqual(res1.private_config['proxy-groups'][0]['proxies'], ['proxy-2'])
+        self.assertEqual(res1.private_config['rules'], ['MATCH,PROXY'])
+        self.assertNotIn(vpn._CHAIN_PLAINTEXT_HOP_WARNING, res1.summary['warnings'])
+
+        tuic_entry = node('tuic', name='TUIC-Entry', server='8.8.4.4', port=443)
+        hy2_exit = node('hysteria2', name='HY2-Exit', server='9.9.9.9', port=443, **{'dialer-proxy': 'TUIC-Entry'})
+        res2 = fields(tuic_entry, hy2_exit)
+        self.assertEqual(res2.endpoints, (('udp', '8.8.4.4', 443),))
+        self.assertEqual(res2.private_config['proxy-groups'][0]['proxies'], ['proxy-2'])
+        self.assertEqual(res2.private_config['rules'], ['MATCH,PROXY'])
+
+    def test_t04_three_and_four_node_chains_and_branching_tree(self):
+        n1 = node('vless', name='A', server='8.8.8.1', port=443)
+        n2 = node('trojan', name='B', server='8.8.8.2', port=443, **{'dialer-proxy': 'A'})
+        n3 = node('ss', name='C', server='8.8.8.3', port=8388, **{'dialer-proxy': 'B'})
+        n4 = self._socks5('C', name='D', server='8.8.8.4', port=1080)
+        n5 = self._http('B', name='E', server='8.8.8.5', port=8080)
+        result = fields(n1, n2, n3, n4, n5)
+        self.assertEqual(result.endpoints, (('tcp', '8.8.8.1', 443),))
+        self.assertEqual(result.private_config['proxy-groups'][0]['proxies'], ['proxy-4', 'proxy-5'])
+        self.assertEqual([p.get('dialer-proxy') for p in result.private_config['proxies']],
+                         [None, 'proxy-1', 'proxy-2', 'proxy-3', 'proxy-2'])
+        self.assertEqual(fields(*result.private_config['proxies']).private_json, result.private_json)
+
+    def test_t05_forward_reference_is_supported_and_idempotent(self):
+        exit_node = self._socks5('Entry-Later', name='Exit-First', server='1.1.1.2', port=1080)
+        entry_node = node('vless', name='Entry-Later', server='8.8.8.8', port=443)
+        result = fields(exit_node, entry_node)
+        self.assertEqual(result.endpoints, (('tcp', '8.8.8.8', 443),))
+        self.assertEqual(result.private_config['proxies'][0]['dialer-proxy'], 'proxy-2')
+        self.assertNotIn('dialer-proxy', result.private_config['proxies'][1])
+        self.assertEqual(result.private_config['proxy-groups'][0]['proxies'], ['proxy-1'])
+        reparsed = fields(*result.private_config['proxies'])
+        self.assertEqual(reparsed.private_json, result.private_json)
+        self.assertEqual(reparsed.endpoints, result.endpoints)
+
+    def test_t06_and_t31_shared_entry_and_mixed_standalone_ordering(self):
+        standalone = node('trojan', name='Direct-C', server='9.9.9.9', port=443)
+        entry = node('vless', name='Shared-A', server='8.8.8.8', port=443)
+        exit1 = self._socks5('Shared-A', name='Exit-B1', server='1.1.1.2', port=1080)
+        exit2 = node('trojan', name='Exit-B2', server='1.1.1.3', port=443, **{'dialer-proxy': 'Shared-A'})
+        result = fields(standalone, entry, exit1, exit2)
+        self.assertEqual(result.endpoints, (('tcp', '8.8.8.8', 443), ('tcp', '9.9.9.9', 443)))
+        # Chained exits come before standalone exits (P2-8 / T-31).
+        self.assertEqual(result.private_config['proxy-groups'][0]['proxies'], ['proxy-3', 'proxy-4', 'proxy-1'])
+        self.assertEqual(fields(*result.private_config['proxies']).private_json, result.private_json)
+
+    def test_t07_domain_pinning_on_both_entry_and_exit(self):
+        resolver = Mock(side_effect=lambda h: ['8.8.8.8', '8.8.4.4'] if h == 'entry.example.com' else ['1.1.1.2'])
+        entry = node('vless', name='Entry', server='entry.example.com', port=443)
+        del entry['servername']
+        exit_node = self._http('Entry', server='exit.example.com', port=8443, tls=True)
+        result = fields(entry, exit_node, resolver=resolver)
+        self.assertEqual(result.endpoints, (('tcp', '8.8.4.4', 443),))
+        self.assertEqual(result.private_config['proxies'][0]['server'], '8.8.4.4')
+        self.assertEqual(result.private_config['proxies'][0]['servername'], 'entry.example.com')
+        self.assertEqual(result.private_config['proxies'][1]['server'], '1.1.1.2')
+        self.assertEqual(result.private_config['proxies'][1]['sni'], 'exit.example.com')
+        self.assertIn(vpn._PIN_WARNING, result.summary['warnings'])
+
+    def test_t08_t09_t34_t35_t36_reference_validation_and_reserved_names(self):
+        entry = node('vless', name='Entry', server='8.8.8.8', port=443)
+        # T-08: missing target / proxy-group name.
+        with self.assertRaises(vpn.VPNConfigurationError):
+            fields(entry, self._socks5('NonExistent'))
+        with self.assertRaises(vpn.VPNConfigurationError):
+            imported({'proxies': [entry, self._socks5('MyGroup')],
+                      'proxy-groups': [{'name': 'MyGroup', 'type': 'select', 'proxies': ['Entry']}]})
+        # T-36: unnamed target cannot be referenced.
+        with self.assertRaises(vpn.VPNConfigurationError):
+            fields(node('vless', server='8.8.8.8', port=443), self._socks5('proxy-1'))
+        # T-09: reserved outbound names rejected even if a node uses that name.
+        for reserved in ('DIRECT', 'direct', 'REJECT', 'reject-drop', 'PROXY', 'PASS', 'COMPATIBLE', 'GLOBAL', ' Global '):
+            with self.subTest(reserved=reserved), self.assertRaises(vpn.VPNConfigurationError):
+                fields(node('vless', name=reserved.strip(), server='8.8.8.8', port=443),
+                       self._socks5(reserved))
+        # T-35: empty, whitespace, None, non-string dialer-proxy rejected.
+        for bad in ('', '   ', None, 123, [], True):
+            with self.subTest(bad=bad), self.assertRaises(vpn.VPNConfigurationError):
+                fields(entry, node('trojan', server='1.1.1.2', **{'dialer-proxy': bad}))
+        # T-34: user names node 1 as 'proxy-2' and node 3 references 'proxy-2' -> resolves to 'proxy-1'.
+        n1 = node('vless', name='proxy-2', server='8.8.8.1', port=443)
+        n2 = node('vless', name='other', server='8.8.8.2', port=443)
+        n3 = self._socks5('proxy-2', name='leaf', server='1.1.1.2', port=1080)
+        res = fields(n1, n2, n3)
+        self.assertEqual(res.private_config['proxies'][2]['dialer-proxy'], 'proxy-1')
+
+    def test_t10_t11_t12_loops_depth_and_duplicate_targets(self):
+        # T-10: self loop, 2-cycle, 3-cycle.
+        with self.assertRaises(vpn.VPNConfigurationError):
+            fields(node('vless', name='A', server='8.8.8.1', **{'dialer-proxy': 'A'}))
+        with self.assertRaises(vpn.VPNConfigurationError):
+            fields(node('vless', name='A', server='8.8.8.1', **{'dialer-proxy': 'B'}),
+                   node('vless', name='B', server='8.8.8.2', **{'dialer-proxy': 'A'}))
+        with self.assertRaises(vpn.VPNConfigurationError):
+            fields(node('vless', name='A', server='8.8.8.1', **{'dialer-proxy': 'C'}),
+                   node('vless', name='B', server='8.8.8.2', **{'dialer-proxy': 'A'}),
+                   node('vless', name='C', server='8.8.8.3', **{'dialer-proxy': 'B'}))
+        # T-11: 5 nodes in a chain exceeds MAX_CHAIN_NODES (4).
+        chain5 = [node('vless', name='N1', server='8.8.8.1')]
+        for i in range(2, 6):
+            chain5.append(node('vless', name=f'N{i}', server=f'8.8.8.{i}', **{'dialer-proxy': f'N{i - 1}'}))
+        with self.assertRaises(vpn.VPNConfigurationError):
+            fields(*chain5)
+        # T-12: duplicated target name rejected.
+        with self.assertRaises(vpn.VPNConfigurationError):
+            fields(node('vless', name='Dup', server='8.8.8.1'),
+                   node('vless', name='Dup', server='8.8.8.2'),
+                   self._socks5('Dup', server='1.1.1.2'))
+
+    def test_t13_t14_t15_t24_t29_chain_only_protocol_constraints(self):
+        entry = node('vless', name='Entry', server='8.8.8.8', port=443)
+        # T-13: standalone socks5/http rejected.
+        for kind in vpn.CHAIN_ONLY_TYPES:
+            with self.subTest(standalone=kind), self.assertRaises(vpn.VPNConfigurationError):
+                fields({'type': kind, 'server': '1.1.1.2', 'port': 1080})
+        # T-14: socks5/http cannot be used as upstream.
+        for kind in vpn.CHAIN_ONLY_TYPES:
+            with self.subTest(upstream=kind), self.assertRaises(vpn.VPNConfigurationError):
+                fields(entry,
+                       {'type': kind, 'name': 'Mid', 'server': '1.1.1.2', 'port': 1080, 'dialer-proxy': 'Entry'},
+                       node('trojan', name='Leaf', server='1.1.1.3', **{'dialer-proxy': 'Mid'}))
+        # T-15 & T-24: udp: True, skip-cert-verify: True, http sni without tls, socks5 tls with domain, half creds.
+        bad_exits = [
+            self._socks5('Entry', udp=True),
+            self._socks5('Entry', tls=True, udp=True),
+            self._http('Entry', udp=True),
+            self._socks5('Entry', **{'skip-cert-verify': True}),
+            self._socks5('Entry', tls=True, **{'skip-cert-verify': True}),
+            self._http('Entry', tls=True, sni='x.example.com', **{'skip-cert-verify': True}),
+            self._http('Entry', tls=False, sni='x.example.com'),
+            self._socks5('Entry', tls=True, server='exit.example.com'),
+            self._socks5('Entry', username='only-user'),
+            self._socks5('Entry', password='only-pass'),
+            self._http('Entry', username='only-user'),
+            self._http('Entry', password='only-pass'),
+            # T-29: RFC 1929 (256 UTF-8 bytes) and RFC 7617 (colon in HTTP username).
+            self._socks5('Entry', username='a' * 256, password='ok'),
+            self._socks5('Entry', username='ok', password='b' * 256),
+            self._socks5('Entry', username='中' * 86, password='ok'),  # 258 UTF-8 bytes
+            self._http('Entry', username='bad:user', password='ok'),
+        ]
+        resolver = Mock(return_value=['1.1.1.2'])
+        for bad in bad_exits:
+            with self.subTest(bad=bad), self.assertRaises(vpn.VPNConfigurationError):
+                fields(entry, bad, resolver=resolver)
+        # Positive boundary: 255 UTF-8 bytes (85 Chinese chars = 255 bytes) accepted for socks5.
+        ok_255 = fields(entry, self._socks5('Entry', username='中' * 85, password='a' * 255))
+        self.assertEqual(len(ok_255.private_config['proxies'][1]['username'].encode('utf-8')), 255)
+        # Positive boundary: socks5 tls=True with literal public IPv4 accepted.
+        ok_s5_tls = fields(entry, self._socks5('Entry', server='1.1.1.2', tls=True))
+        self.assertIs(ok_s5_tls.private_config['proxies'][1]['tls'], True)
+        self.assertIs(ok_s5_tls.private_config['proxies'][1]['skip-cert-verify'], False)
+        self.assertNotIn(vpn._CHAIN_PLAINTEXT_HOP_WARNING, ok_s5_tls.summary['warnings'])
+
+    def test_t16_and_t28_precise_udp_upstream_compatibility(self):
+        # T-16: tuic/hysteria2 over udp=False direct upstream rejected.
+        for exit_kind in ('tuic', 'hysteria2'):
+            with self.subTest(exit_kind=exit_kind), self.assertRaises(vpn.VPNConfigurationError):
+                fields(node('vless', name='NoUDP', server='8.8.8.1', udp=False),
+                       node(exit_kind, name='Exit', server='1.1.1.2', **{'dialer-proxy': 'NoUDP'}))
+        # T-28a: ss udp=True over ss udp=False rejected; ss udp=False over ss udp=False allowed.
+        with self.assertRaises(vpn.VPNConfigurationError):
+            fields(node('ss', name='E', server='8.8.8.1', udp=False),
+                   node('ss', name='X', server='1.1.1.2', udp=True, **{'dialer-proxy': 'E'}))
+        ok_tcp_ss = fields(node('ss', name='E', server='8.8.8.1', udp=False),
+                           node('ss', name='X', server='1.1.1.2', udp=False, **{'dialer-proxy': 'E'}))
+        self.assertEqual(ok_tcp_ss.private_config['rules'], ['MATCH,PROXY', 'MATCH,REJECT'])
+        # T-28b: hysteria2 -> vless(udp=True) -> ss(udp=False) allowed (vless carries UoT over TCP).
+        ok_uot = fields(node('ss', name='A', server='8.8.8.1', udp=False),
+                        node('vless', name='B', server='8.8.8.2', udp=True, **{'dialer-proxy': 'A'}),
+                        node('hysteria2', name='C', server='8.8.8.3', **{'dialer-proxy': 'B'}))
+        self.assertEqual(ok_uot.endpoints, (('tcp', '8.8.8.1', 443),))
+        # T-28c: hysteria2 -> ss(udp=True) -> ss(udp=False) rejected (recursive through ss).
+        with self.assertRaises(vpn.VPNConfigurationError):
+            fields(node('ss', name='A', server='8.8.8.1', udp=False),
+                   node('ss', name='B', server='8.8.8.2', udp=True, **{'dialer-proxy': 'A'}),
+                   node('hysteria2', name='C', server='8.8.8.3', **{'dialer-proxy': 'B'}))
+
+    def test_t17_t18_t22_t23_relay_ssrf_collision_and_resolver_order(self):
+        entry = node('vless', name='Entry', server='8.8.8.8', port=443)
+        # T-17: relay proxy-groups rejected (case-insensitive) and non-string type rejected.
+        for bad_group in ({'name': 'Chain', 'type': 'relay', 'proxies': ['Entry']},
+                          {'name': 'Chain', 'type': ' RELAY ', 'proxies': ['Entry']},
+                          {'name': 'Bad', 'type': 123}):
+            with self.subTest(bad_group=bad_group), self.assertRaises(vpn.VPNConfigurationError):
+                imported({'proxies': [entry], 'proxy-groups': [bad_group]})
+        # T-18: exit SSRF addresses and port 53 rejected.
+        for bad_ip in ('127.0.0.1', '10.0.0.1', '169.254.169.254', '198.18.0.1', '::1'):
+            with self.subTest(bad_ip=bad_ip), self.assertRaises(vpn.VPNConfigurationError):
+                fields(entry, self._socks5('Entry', server=bad_ip, port=1080))
+        with self.assertRaises(vpn.VPNConfigurationError):
+            fields(entry, self._socks5('Entry', server='1.1.1.2', port=53))
+        # T-22: chained node sharing (ip, port) with any root entry rejected (even across protocols).
+        with self.assertRaises(vpn.VPNConfigurationError):
+            fields(node('tuic', name='Entry', server='8.8.8.8', port=443),
+                   self._socks5('Entry', server='8.8.8.8', port=443))
+        # Different port on same IP is permitted because fence is (proto, ip, port).
+        diff_port = fields(node('vless', name='Entry', server='8.8.8.8', port=443),
+                           self._socks5('Entry', server='8.8.8.8', port=1080))
+        self.assertEqual(diff_port.endpoints, (('tcp', '8.8.8.8', 443),))
+        # T-23: graph errors never invoke resolver.
+        never = Mock(side_effect=AssertionError('resolver must not be called on Phase 1 failure'))
+        bad_graphs = [
+            [node('vless', name='A', server='a.example.com', **{'dialer-proxy': 'A'})],
+            [node('vless', name='A', server='a.example.com', **{'dialer-proxy': 'Missing'})],
+            [node('vless', name='A', server='a.example.com'), self._socks5('A', name='B', server='b.example.com'),
+             node('trojan', name='C', server='c.example.com', **{'dialer-proxy': 'B'})],
+            [node('vless', name='N1', server='a.example.com'),
+             node('vless', name='N2', server='b.example.com', **{'dialer-proxy': 'N1'}),
+             node('vless', name='N3', server='c.example.com', **{'dialer-proxy': 'N2'}),
+             node('vless', name='N4', server='d.example.com', **{'dialer-proxy': 'N3'}),
+             node('vless', name='N5', server='e.example.com', **{'dialer-proxy': 'N4'})],
+            [node('vless', name='DIRECT', server='a.example.com'), self._socks5('DIRECT', server='b.example.com')],
+        ]
+        for bad in bad_graphs:
+            with self.assertRaises(vpn.VPNConfigurationError):
+                fields(*bad, resolver=never)
+        never.assert_not_called()
+
+    def test_t25_t26_t27_t37_compat_golden_and_max_forest(self):
+        # T-25 & T-26: standalone configs (including ss udp=False) preserve exact v1.7.11 rules and bytes.
+        ss_no_udp = fields(node('ss', udp=False))
+        self.assertEqual(ss_no_udp.private_config['rules'], ['MATCH,PROXY'])
+        self.assertEqual(ss_no_udp.endpoints, (('tcp', '8.8.8.8', 443),))
+        self.assertEqual(ss_no_udp.summary, {
+            'node_count': 1, 'endpoint_count': 1, 'protocols': ['ss'],
+            'warnings': [], 'normalization_required': False,
+        })
+        # T-27: non-chained duplicate names and non-dict proxy-groups stay compatible with v1.7.11.
+        compat = imported({
+            'proxies': [node('trojan', name='Same', server='8.8.8.1'), node('trojan', name='Same', server='8.8.8.2')],
+            'proxy-groups': ['legacy-non-dict-placeholder', {'name': 'G', 'type': 'select', 'proxies': ['Same']}],
+        })
+        self.assertEqual(compat.summary['node_count'], 2)
+        self.assertEqual(compat.private_config['proxy-groups'][0]['proxies'], ['proxy-1', 'proxy-2'])
+        # T-37: 16-node forest (4 trees of depth 4).
+        forest = []
+        for tree in range(4):
+            base = f'T{tree}'
+            forest.append(node('vless', name=f'{base}-1', server=f'8.8.{tree + 1}.1', port=443))
+            forest.append(node('trojan', name=f'{base}-2', server=f'8.8.{tree + 1}.2', port=443,
+                               **{'dialer-proxy': f'{base}-1'}))
+            forest.append(node('ss', name=f'{base}-3', server=f'8.8.{tree + 1}.3', port=8388,
+                               **{'dialer-proxy': f'{base}-2'}))
+            forest.append(self._socks5(f'{base}-3', name=f'{base}-4', server=f'8.8.{tree + 1}.4', port=1080))
+        res = fields(*forest)
+        self.assertEqual(res.summary['node_count'], 16)
+        self.assertEqual(res.summary['endpoint_count'], 4)
+        self.assertEqual(res.private_config['proxy-groups'][0]['proxies'],
+                         ['proxy-4', 'proxy-8', 'proxy-12', 'proxy-16'])
+
+    def test_t32_cross_platform_yaml_quoted_names_golden(self):
+        import safe_yaml
+        sample = (
+            'proxies:\n'
+            '  - name: "香港 中转: 01"\n'
+            '    type: vless\n'
+            '    server: 8.8.8.8\n'
+            '    port: 443\n'
+            f'    uuid: "{DUMMY_UUID}"\n'
+            '    network: tcp\n'
+            '    tls: true\n'
+            '    servername: entry.example.com\n'
+            '  - name: "美国 落地\'s"\n'
+            '    type: socks5\n'
+            '    server: 1.1.1.2\n'
+            '    port: 1080\n'
+            '    username: "user1"\n'
+            f'    password: "{DUMMY_PASSWORD}"\n'
+            '    dialer-proxy: "香港 中转: 01"\n'
+        )
+        expected_parsed = {
+            'proxies': [
+                {'name': '香港 中转: 01', 'type': 'vless', 'server': '8.8.8.8', 'port': 443,
+                 'uuid': DUMMY_UUID, 'network': 'tcp', 'tls': True, 'servername': 'entry.example.com'},
+                {'name': "美国 落地's", 'type': 'socks5', 'server': '1.1.1.2', 'port': 1080,
+                 'username': 'user1', 'password': DUMMY_PASSWORD, 'dialer-proxy': '香港 中转: 01'},
+            ]
+        }
+        self.assertEqual(safe_yaml.safe_load_yaml(sample), expected_parsed)
+        if os.path.isfile('/usr/bin/ruby'):
+            self.assertEqual(vpn._safe_yaml(sample), expected_parsed)
+            cfg = vpn.parse_submission({'input_mode': 'yaml', 'yaml_text': sample})
+            self.assertEqual(cfg.endpoints, (('tcp', '8.8.8.8', 443),))
+            self.assertEqual(cfg.private_config['proxies'][1]['dialer-proxy'], 'proxy-1')
+
+    def test_t33_optional_local_mihomo_validates_generated_chain_configs(self):
+        candidates = [
+            Path('/Applications/Clash Verge.app/Contents/MacOS/verge-mihomo'),
+        ]
+        mihomo = next((p for p in candidates if p.is_file() and os.access(p, os.X_OK)), None)
+        if mihomo is None:
+            self.skipTest('Local Mihomo binary is not installed')
+        import tempfile
+        configs = [
+            fields(node('vless', name='A', server='8.8.8.8', port=443),
+                   self._socks5('A', server='1.1.1.2', port=1080, username='u', password=DUMMY_PASSWORD)),
+            fields(node('trojan', name='A', server='8.8.8.8', port=443),
+                   self._http('A', server='1.1.1.3', port=8443, tls=True, sni='exit.example.com')),
+            fields(node('tuic', name='A', server='8.8.4.4', port=443),
+                   node('hysteria2', name='B', server='9.9.9.9', port=443, **{'dialer-proxy': 'A'})),
+        ]
+        for idx, cfg in enumerate(configs):
+            with self.subTest(config=idx), tempfile.TemporaryDirectory(prefix='gold-mihomo-t-') as tmp:
+                path = Path(tmp) / 'config.yaml'
+                path.write_text(cfg.private_json, encoding='utf-8')
+                proc = subprocess.run([str(mihomo), '-t', '-d', tmp, '-f', str(path)],
+                                      capture_output=True, text=True, timeout=15)
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
 
 
 if __name__ == '__main__':

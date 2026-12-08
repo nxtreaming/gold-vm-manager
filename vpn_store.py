@@ -26,7 +26,8 @@ import platform_compat as pcompat
 if not pcompat.IS_WINDOWS:
     import fcntl
 from vpn_config import (MAX_INPUT_BYTES, SUPPORTED_TYPES, VPNConfigurationError,
-                        _hostname, _NAME_WARNING, _PIN_WARNING, _POLICY_WARNING,
+                        _CHAIN_PLAINTEXT_HOP_WARNING, _CHAIN_WARNING, _hostname,
+                        _NAME_WARNING, _PIN_WARNING, _POLICY_WARNING,
                         _public_ipv4, _WARNINGS, parse_submission)
 
 MAX_AGE_SECONDS = 3600
@@ -42,7 +43,10 @@ _CONSENT = 'explicit_user_submission'
 _RECORD_KEYS = {'version', 'configuration_id', 'created_unix', 'consent',
                 'private_config', 'endpoints', 'summary', 'digest', 'bound_job', 'record_digest'}
 _SUMMARY_KEYS = {'node_count', 'endpoint_count', 'protocols', 'warnings', 'normalization_required'}
-_SAFE_WARNINGS = frozenset((*_WARNINGS.values(), _NAME_WARNING, _PIN_WARNING, _POLICY_WARNING))
+_SAFE_WARNINGS = frozenset((
+    *_WARNINGS.values(), _NAME_WARNING, _PIN_WARNING, _POLICY_WARNING,
+    _CHAIN_WARNING, _CHAIN_PLAINTEXT_HOP_WARNING,
+))
 _DEFAULT_RESOLVER = object()
 
 _INVALID_RECORD = '网络配置记录无效；请重新校验上传'

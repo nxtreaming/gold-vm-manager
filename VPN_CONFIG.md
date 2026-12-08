@@ -16,8 +16,8 @@ result = parse_submission({'input_mode': 'fields', 'nodes': node_dicts})
 
 - `private_config`: a JSON-compatible dictionary containing credentials.
 - `private_json`: deterministic sorted compact JSON, also valid YAML; **private**.
-- `endpoints`: sorted, deduplicated tuple of `(tcp|udp, public_ipv4, port)`; **private**. Shadowsocks permits TCP and, when enabled, UDP; TUIC/Hysteria2 use UDP; VLESS/Trojan use TCP.
-- `summary`: only `node_count`, `endpoint_count`, sorted `protocols`, fixed-text `warnings`, and `normalization_required`. Safe to expose; no input names, endpoints, credentials or exception details.
+- `endpoints`: sorted, deduplicated tuple of `(tcp|udp, public_ipv4, port)`; **private**. Only **entry nodes** (nodes without `dialer-proxy`) are added to `endpoints`. Shadowsocks permits TCP and, when enabled, UDP; TUIC/Hysteria2 use UDP; VLESS/Trojan use TCP. Chained downstream/exit nodes never enter `endpoints`.
+- `summary`: only `node_count`, `endpoint_count` (count of pinned entry endpoints allowed through the guest fence), sorted `protocols`, fixed-text `warnings`, and `normalization_required`. Safe to expose; no input names, endpoints, credentials or exception details.
 
 A stored ticket is single-use and an unclaimed one expires after an hour, so a later VM cannot reuse the ticket itself. `vpn_store.store_saved(state_dir, private_config, endpoints)` issues a new ticket for a configuration the manager already validated and kept with one of its own VMs (read back by `preinstall_runtime.saved_private_config`). It accepts the configuration only if reparsing it here, without any resolver, reproduces it and its endpoints exactly; its summary carries no warnings because nothing is replaced.
 
@@ -31,11 +31,21 @@ Both modes use the same Clash node keys and strict types (integer ports, real bo
 
 | Type | Supported |
 | --- | --- |
-| `tuic` | UUID/password, verified TLS SNI, ALPN, `cubic`/`new_reno`/`bbr`, `native`/`quic` relay; bounded integer timing/packet options |
-| `vless` | Canonical nonzero UUID; `tls: true`, TCP only; optional `xtls-rprx-vision`, `xudp`, typed Reality public key/short ID, known browser fingerprints |
-| `trojan` | Password, verified TLS SNI, TCP only, ALPN and known browser fingerprints |
-| `ss` | Password; only `aes-128-gcm`, `aes-256-gcm`, `chacha20-ietf-poly1305`; optional UDP |
-| `hysteria2` | Password, verified TLS SNI, optional integer Mbps `up`/`down`, optional `salamander` + `obfs-password` |
+| `tuic` | UUID/password, verified TLS SNI, ALPN, `cubic`/`new_reno`/`bbr`, `native`/`quic` relay; bounded integer timing/packet options; optional `dialer-proxy` |
+| `vless` | Canonical nonzero UUID; `tls: true`, TCP only; optional `xtls-rprx-vision`, `xudp`, typed Reality public key/short ID, known browser fingerprints; optional `dialer-proxy` |
+| `trojan` | Password, verified TLS SNI, TCP only, ALPN and known browser fingerprints; optional `dialer-proxy` |
+| `ss` | Password; only `aes-128-gcm`, `aes-256-gcm`, `chacha20-ietf-poly1305`; optional UDP; optional `dialer-proxy` |
+| `hysteria2` | Password, verified TLS SNI, optional integer Mbps `up`/`down`, optional `salamander` + `obfs-password`; optional `dialer-proxy` |
+| `socks5` (exit only) | **Must specify `dialer-proxy`** and cannot be referenced as an upstream; TCP only (`udp` must be omitted or `false`); optional `username` + `password` pair (each 1–255 UTF-8 bytes per RFC 1929); optional `tls: true` (literal public IPv4 only, `skip-cert-verify: false`) |
+| `http` (exit only) | **Must specify `dialer-proxy`** and cannot be referenced as an upstream; TCP only (`udp` must be omitted or `false`); optional `username` + `password` pair (`username` must not contain `:`); optional `tls: true` with verified `sni` and `skip-cert-verify: false` |
+
+### Chained proxies (`dialer-proxy`)
+
+- **Supported syntax**: Node-level `dialer-proxy` referencing the exact original `name` of an explicit upstream node in `proxies` (any order, including forward references). Legacy `proxy-groups` with `type: relay` are **rejected fail-closed** rather than silently ignored.
+- **Safety bounds**: No loops or self-references; maximum chain length is **4 nodes** (`MAX_CHAIN_NODES = 4`, i.e., up to 3 `dialer-proxy` hops); built-in outbound names (`DIRECT`, `REJECT`, `REJECT-DROP`, `PASS`, `COMPATIBLE`, `PROXY`, `GLOBAL`) are rejected; referenced target names must be unique; empty/null `dialer-proxy` values are rejected (remove the key if unused).
+- **Quoting node names**: Quote node `name` and `dialer-proxy` values with double quotes when they contain spaces, colons (`: `), apostrophes (`'`), or YAML 1.1 boolean words (`y`, `n`, `yes`, `no`, `on`, `off`) so macOS Ruby/Psych and Windows `safe_yaml.py` parse them identically.
+- **UDP compatibility**: UDP-dependent chained nodes (`tuic`, `hysteria2`, and `ss` with `udp: true`) require their upstream chain to support UDP (stopping once a `vless`/`trojan` TCP-carried UoT hop with `udp: true` is reached).
+- **Fence & selector policy**: Only entry nodes (without `dialer-proxy`) are added to `endpoints`, and no chained node may share an `(ip, port)` with any entry node. Pure transit nodes stay in `proxies` for dialing and are omitted from the `PROXY` selector; chained exit nodes appear before standalone exit nodes in `PROXY`. When any chained exit node has `udp: false` (including `socks5`/`http` exits), `rules` becomes `['MATCH,PROXY', 'MATCH,REJECT']` so Mihomo rejects UDP rather than falling back to `DIRECT`.
 
 Unknown keys/types fail closed. No VMess, WS/gRPC, plugins, SSR, Shadowsocks 2022/legacy ciphers, Hysteria port hopping, custom trust certificates, insecure TLS, or disabled SNI. No providers, subscription downloads, scripts, YAML tags/anchors/aliases/merges/object construction, file/path directives or custom listeners. Rejected constructs are **not** silently adopted.
 
@@ -45,7 +55,7 @@ YAML mode requires **system `/usr/bin/ruby` with Psych/JSON** as a bootstrap pre
 
 Uploaded rules/DNS/TUN/controller/groups and allowlisted general settings are replaced, with fixed normalization warnings. Require **explicit normalization consent before creating a guest** whenever `summary.normalization_required` is true. Unknown top-level settings are rejected; submit only explicit nodes if a full config contains unsupported directives.
 
-Output has silent logging, loopback-only local proxy/DNS, no controller API or controller secret, IPv6 disabled, owned TUN, no saved selection/history, generated `proxy-N` identities, a `PROXY` selector without DIRECT, and final `MATCH,PROXY`. DNS uses IP-literal DoH through `#PROXY`, including explicit bootstrap/proxy DNS, without plaintext bootstrap or fallback. Endpoint fence integration remains mandatory; normalization is not a substitute for the fence. Parent must check compatibility with its pinned Mihomo version.
+Output has silent logging, loopback-only local proxy/DNS, no controller API or controller secret, IPv6 disabled, owned TUN, no saved selection/history, generated `proxy-N` identities (with `dialer-proxy` remapped to generated IDs), a `PROXY` selector without DIRECT (listing exit nodes only, chained exits first), and `MATCH,PROXY` (followed by `MATCH,REJECT` when any chained exit disables UDP). DNS uses IP-literal DoH through `#PROXY`, including explicit bootstrap/proxy DNS, without plaintext bootstrap or fallback. Endpoint fence integration remains mandatory; normalization is not a substitute for the fence. Parent must check compatibility with its pinned Mihomo version.
 
 **Initial user administrator consent is still required for guest service/TUN setup. Generated config is not evidence of installation, connection, isolation or readiness.** No runtime/native app/VM/disk execution is performed here.
 

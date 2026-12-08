@@ -618,6 +618,78 @@ class StoreTests(unittest.TestCase):
         self.run.side_effect = subprocess.TimeoutExpired(SECRET, 12)
         self.reject(store.resolve_public_hostname, HOST)
 
+    def test_t19_and_t30_chained_proxy_store_saved_and_tamper_detection(self):
+        # Forward-referenced 2-hop chain: socks5 exit referencing vless entry.
+        chained = {
+            'input_mode': 'fields',
+            'nodes': [
+                {'name': 'US-Exit', 'type': 'socks5', 'server': '1.1.1.2', 'port': 1080,
+                 'username': 'exit-user', 'password': SECRET, 'dialer-proxy': 'HK-Entry'},
+                {'name': 'HK-Entry', 'type': 'vless', 'server': IP, 'port': 443,
+                 'uuid': '11111111-2222-4333-8444-555555555555', 'network': 'tcp', 'tls': True,
+                 'servername': HOST},
+            ],
+        }
+        result = self.submit(chained)
+        self.assertEqual(result['summary']['node_count'], 2)
+        self.assertEqual(result['summary']['endpoint_count'], 1)
+        self.assertEqual(result['summary']['protocols'], ['socks5', 'vless'])
+        self.assertTrue(result['summary']['normalization_required'])
+        self.assertIn(store._CHAIN_WARNING, result['summary']['warnings'])
+        self.assertIn(store._CHAIN_PLAINTEXT_HOP_WARNING, result['summary']['warnings'])
+        self.assert_redacted(json.dumps(result))
+
+        loaded = self.read(now=NOW)
+        self.assertEqual(loaded.endpoints, (('tcp', IP, 443),))
+        self.assertEqual(loaded.private_config['proxies'][0]['dialer-proxy'], 'proxy-2')
+        self.assertEqual(loaded.private_config['proxy-groups'][0]['proxies'], ['proxy-1'])
+        self.assertEqual(loaded.private_config['rules'], ['MATCH,PROXY', 'MATCH,REJECT'])
+
+        claimed = self.claim(now=NOW)
+        self.assertEqual(claimed.endpoints, (('tcp', IP, 443),))
+
+        # store_saved round-trip reproduces chain without DNS and clears warnings.
+        reissued = store.store_saved(self.state, claimed.private_config, claimed.endpoints, now=NOW + 10)
+        self.assertEqual(reissued['summary']['node_count'], 2)
+        self.assertEqual(reissued['summary']['endpoint_count'], 1)
+        self.assertEqual(reissued['summary']['protocols'], ['socks5', 'vless'])
+        self.assertFalse(reissued['summary']['normalization_required'])
+        self.assertEqual(reissued['summary']['warnings'], [])
+        reloaded = store.load_configuration(self.state, reissued['configuration_id'], now=NOW + 10)
+        self.assertEqual(reloaded.private_config, claimed.private_config)
+        self.assertEqual(reloaded.endpoints, claimed.endpoints)
+
+        # T-19: tamper without recomputing digest -> integrity error.
+        path = self.inputs / (reissued['configuration_id'] + '.json')
+        original = json.loads(path.read_text(encoding='utf-8'))
+        def write_record(rec):
+            path.write_text(json.dumps(rec), encoding='utf-8')
+            os.chmod(path, 0o600)
+
+        bad_no_digest = copy.deepcopy(original)
+        bad_no_digest['private_config']['proxies'][0]['dialer-proxy'] = 'DIRECT'
+        write_record(bad_no_digest)
+        with self.assertRaises(store.VPNStoreError) as caught:
+            store.load_configuration(self.state, reissued['configuration_id'], now=NOW + 10)
+        self.assertEqual(str(caught.exception), store._INTEGRITY)
+
+        # T-30: tamper WITH recomputed unkeyed digests -> policy check rejects as _INVALID_RECORD.
+        def mutate_and_resign(mutator):
+            rec = copy.deepcopy(original)
+            mutator(rec)
+            rec['digest'] = store._digest(rec['private_config'], rec['endpoints'])
+            rec['record_digest'] = store._record_digest(rec)
+            write_record(rec)
+            with self.assertRaises(store.VPNStoreError) as err:
+                store.load_configuration(self.state, reissued['configuration_id'], now=NOW + 10)
+            self.assertEqual(str(err.exception), store._INVALID_RECORD)
+
+        mutate_and_resign(lambda r: r['private_config']['proxies'][0].__setitem__('dialer-proxy', 'DIRECT'))
+        mutate_and_resign(lambda r: r['private_config']['proxies'][0].__setitem__('dialer-proxy', 'PROXY'))
+        mutate_and_resign(lambda r: r['private_config']['proxy-groups'][0]['proxies'].append('proxy-2'))
+        mutate_and_resign(lambda r: r['endpoints'].append(['tcp', '1.1.1.2', 1080]))
+        mutate_and_resign(lambda r: r['private_config']['proxies'][0].pop('dialer-proxy'))
+
 
 if __name__ == '__main__':
     unittest.main()

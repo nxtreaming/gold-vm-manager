@@ -8,6 +8,7 @@
   'use strict';
   const MAX_BYTES = 256 * 1024;
   const PROTOCOLS = ['tuic', 'vless', 'trojan', 'ss', 'hysteria2'];
+  const SUMMARY_PROTOCOLS = ['tuic', 'vless', 'trojan', 'ss', 'hysteria2', 'socks5', 'http'];
   const APPS = ['CCBaga-A.app', 'CCBaga-B.app', 'Clash Verge.app', 'Claude.app'];
   const CIPHERS = ['aes-128-gcm', 'aes-256-gcm', 'chacha20-ietf-poly1305'];
   const WARNINGS = {
@@ -19,6 +20,8 @@
     'Uploaded general settings were replaced by owned guest policy.': '原通用设置将替换为固定保护策略。',
     'Domain endpoints were pinned to validated public IPv4 addresses.': '域名已显式解析并固定为经过校验的公网 IPv4。',
     'Submitted node names were replaced by generated private identifiers.': '节点名称将替换为中性私有编号。',
+    'Chained proxy dependencies were preserved; only entry nodes are allowed through the guest fence and only exit nodes appear in PROXY.': '已保留链式代理跳转关系：网络围栏仅放行入口节点，PROXY 选择器仅列出末端出口节点。',
+    'Chained SOCKS5/HTTP exit nodes without TLS send credentials and target hosts unencrypted from the upstream proxy to the exit server.': '未启用 TLS 的 SOCKS5/HTTP 落地节点将在中转服务器到落地服务器之间明文传输节点凭据与访问目标（客机到中转仍走加密隧道）。',
   };
   function need(ok, message) { if (!ok) throw new Error(message); }
   function text(value) { return typeof value === 'string' ? value : ''; }
@@ -162,7 +165,7 @@
     need(result?.configuration_stored_privately === true && result.vpn_connected === false && /^[0-9a-f]{32}$/.test(text(result.configuration_id)) &&
       Number.isInteger(result.expires_in_seconds) && result.expires_in_seconds > 0 && s &&
       Number.isInteger(s.node_count) && s.node_count >= 1 && s.node_count <= 16 && Number.isInteger(s.endpoint_count) && s.endpoint_count >= 1 && s.endpoint_count <= 32 &&
-      Array.isArray(s.protocols) && s.protocols.length > 0 && s.protocols.every(p => PROTOCOLS.includes(p)) && Array.isArray(s.warnings) && typeof s.normalization_required === 'boolean', '本机服务未返回有效的私有节点校验凭据。');
+      Array.isArray(s.protocols) && s.protocols.length > 0 && s.protocols.every(p => SUMMARY_PROTOCOLS.includes(p)) && Array.isArray(s.warnings) && typeof s.normalization_required === 'boolean', '本机服务未返回有效的私有节点校验凭据。');
     return { id: result.configuration_id, expires: now + Math.min(3600, result.expires_in_seconds) * 1000, normalization: s.normalization_required };
   }
   async function defaultSave(document, content, filename, mime) {
@@ -251,7 +254,7 @@
     yamlPanel.append(node('p', 'form-note', '可下载模板并在本机填好，再填写文件的绝对路径。用在线模型整理时只给占位值，真实密码、UUID 和订阅链接留在本机。'));
     const exampleYaml = action('下载 YAML 填写模板', () => downloadExample('yaml'), 'text-button');
     const exampleRow = node('div', 'preinstall-actions'); exampleRow.append(exampleYaml); yamlPanel.append(exampleRow);
-    field(yamlPanel, 'yamlPath', '本地 Clash YAML 绝对路径', { placeholder: '/绝对路径/clash.yaml', note: '只读取你指定的本机文件（≤ 256 KiB，最多 16 个节点）；不上传文件，不支持订阅链接。' });
+    field(yamlPanel, 'yamlPath', '本地 Clash YAML 绝对路径', { placeholder: '/绝对路径/clash.yaml', note: '只读取你指定的本机文件（≤ 256 KiB，最多 16 个节点，支持 dialer-proxy 链式代理）；不上传文件，不支持订阅链接。' });
     const manualSettings = node('details', 'preinstall-disclosure');
     manualSettings.id = 'preinstall-manual-fields';
     const manualSummary = node('summary', '', '手工填写'); manualSettings.append(manualSummary); vpnInputs.append(manualSettings);

@@ -184,6 +184,43 @@ rules:
         self.assertIn(('tcp', '8.8.8.8', 443), cfg.endpoints)
         self.assertIn(('tcp', '1.1.1.1', 8388), cfg.endpoints)
 
+    def test_parses_chained_proxy_yaml_and_rejects_relay_groups(self):
+        sample = """
+proxies:
+  - name: "美国 落地"
+    type: socks5
+    server: 1.1.1.2
+    port: 1080
+    username: "home-user"
+    password: "home-pass"
+    dialer-proxy: "香港 中转"
+  - name: "香港 中转"
+    type: vless
+    server: 8.8.8.8
+    port: 443
+    uuid: "11111111-2222-4333-8444-555555555555"
+    network: tcp
+    tls: true
+    servername: entry.example.com
+"""
+        parsed = safe_yaml.safe_load_yaml(sample)
+        self.assertEqual(parsed['proxies'][0]['dialer-proxy'], '香港 中转')
+        with mock.patch.object(vpn_config.sys, 'platform', 'win32'):
+            cfg = vpn_config.parse_submission({'input_mode': 'yaml', 'yaml_text': sample})
+        self.assertEqual(cfg.endpoints, (('tcp', '8.8.8.8', 443),))
+        self.assertEqual(cfg.private_config['proxies'][0]['dialer-proxy'], 'proxy-2')
+        self.assertEqual(cfg.private_config['proxy-groups'][0]['proxies'], ['proxy-1'])
+        self.assertEqual(cfg.private_config['rules'], ['MATCH,PROXY', 'MATCH,REJECT'])
+
+        relay_yaml = sample + "\nproxy-groups:\n  - name: Chain\n    type: relay\n    proxies: [\"香港 中转\", \"美国 落地\"]\n"
+        with mock.patch.object(vpn_config.sys, 'platform', 'win32'):
+            with self.assertRaises(vpn_config.VPNConfigurationError):
+                vpn_config.parse_submission({'input_mode': 'yaml', 'yaml_text': relay_yaml})
+
+        debian_js = (ROOT / 'static' / 'debian.js').read_text(encoding='utf-8')
+        self.assertIn(vpn_config._CHAIN_WARNING, debian_js)
+        self.assertIn(vpn_config._CHAIN_PLAINTEXT_HOP_WARNING, debian_js)
+
     def test_rejects_adversarial_yaml_constructs(self):
         bad_docs = [
             'a: &anc foo\nb: *anc\n',               # anchor + alias

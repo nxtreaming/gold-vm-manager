@@ -65,3 +65,22 @@ proxies: []
 #     password: "REPLACE_WITH_HYSTERIA2_PASSWORD"
 #     sni: vpn.example.com
 #     skip-cert-verify: false
+
+# 链式代理示例（可选：入口节点 + dialer-proxy 落地节点；去掉各行开头的「# chain: 」）
+# 注意：节点名含空格、冒号或引号时请用双引号包裹；不支持旧式 type: relay 代理组。
+# chain:   - name: "entry-node"
+# chain:     type: vless
+# chain:     server: 192.0.2.10
+# chain:     port: 443
+# chain:     uuid: "00000000-0000-0000-0000-000000000000"
+# chain:     network: tcp
+# chain:     tls: true
+# chain:     servername: vpn.example.com
+# chain:     skip-cert-verify: false
+# chain:   - name: "exit-node"
+# chain:     type: socks5
+# chain:     server: 198.51.100.20
+# chain:     port: 1080
+# chain:     username: "REPLACE_WITH_SOCKS5_USERNAME"
+# chain:     password: "REPLACE_WITH_SOCKS5_PASSWORD"
+# chain:     dialer-proxy: "entry-node"

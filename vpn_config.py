@@ -15,11 +15,15 @@ import uuid
 
 MAX_INPUT_BYTES = 256 * 1024
 MAX_NODES = 16
+MAX_CHAIN_NODES = 4
 MAX_TREE_NODES = 8192
 MAX_DEPTH = 16
 MAX_OUTPUT_BYTES = MAX_INPUT_BYTES * 8
-SUPPORTED_TYPES = ('hysteria2', 'ss', 'trojan', 'tuic', 'vless')
+ENCRYPTED_TYPES = ('hysteria2', 'ss', 'trojan', 'tuic', 'vless')
+CHAIN_ONLY_TYPES = ('http', 'socks5')
+SUPPORTED_TYPES = ('http', 'hysteria2', 'socks5', 'ss', 'trojan', 'tuic', 'vless')
 SUPPORTED_SS_CIPHERS = ('aes-128-gcm', 'aes-256-gcm', 'chacha20-ietf-poly1305')
+_RESERVED_OUTBOUNDS = frozenset({'direct', 'reject', 'reject-drop', 'pass', 'compatible', 'proxy', 'global'})
 
 # This is the existing system Ruby/Psych safe_load pattern, with stricter
 # preflight limits and no file argument. No exception or secret goes to stderr.
@@ -196,6 +200,14 @@ _WARNINGS = {
 _POLICY_WARNING = 'Uploaded general settings were replaced by owned guest policy.'
 _PIN_WARNING = 'Domain endpoints were pinned to validated public IPv4 addresses.'
 _NAME_WARNING = 'Submitted node names were replaced by generated private identifiers.'
+_CHAIN_WARNING = (
+    'Chained proxy dependencies were preserved; only entry nodes are allowed '
+    'through the guest fence and only exit nodes appear in PROXY.'
+)
+_CHAIN_PLAINTEXT_HOP_WARNING = (
+    'Chained SOCKS5/HTTP exit nodes without TLS send credentials and target '
+    'hosts unencrypted from the upstream proxy to the exit server.'
+)
 _DANGEROUS_KEYS = {
     'script', 'scripts', 'proxy-providers', 'rule-providers', 'providers',
     'use', 'url', 'path', 'file', 'external-ui', 'external-ui-url',
@@ -323,7 +335,7 @@ def _identity(value):
     return str(parsed)
 
 
-_COMMON = {'name', 'type', 'server', 'port', 'udp'}
+_COMMON = {'name', 'type', 'server', 'port', 'udp', 'dialer-proxy'}
 _TLS = {'skip-cert-verify', 'alpn', 'client-fingerprint'}
 _OPTIONS = {
     'tuic': _COMMON | {'uuid', 'password', 'sni', 'disable-sni', 'reduce-rtt',
@@ -333,23 +345,140 @@ _OPTIONS = {
     'trojan': _COMMON | _TLS | {'password', 'sni', 'network', 'tls'},
     'ss': _COMMON | {'cipher', 'password'},
     'hysteria2': _COMMON | {'password', 'sni', 'skip-cert-verify', 'alpn', 'up', 'down', 'obfs', 'obfs-password'},
+    'socks5': _COMMON | {'username', 'password', 'tls', 'skip-cert-verify'},
+    'http': _COMMON | {'username', 'password', 'tls', 'sni', 'skip-cert-verify'},
 }
 
 
-def _node(raw, index, resolver, cache, warnings):
-    if type(raw) is not dict or type(raw.get('type')) is not str or raw['type'] not in SUPPORTED_TYPES:
-        _fail('Unsupported proxy type; supported types are tuic, vless, trojan, ss and hysteria2')
+def _plan_chain(raw_nodes, warnings):
+    """Phase 1: validate node skeletons and dialer-proxy DAG before any DNS lookup."""
+    count = len(raw_nodes)
+    types = {}
+    udps = {}
+    name_counts = {}
+    name_to_index = {}
+    raw_dialers = {}
+    for index, raw in enumerate(raw_nodes, 1):
+        if type(raw) is not dict or type(raw.get('type')) is not str or raw['type'] not in SUPPORTED_TYPES:
+            _fail('Unsupported proxy type; supported types are tuic, vless, trojan, ss, hysteria2, and chained socks5 or http')
+        kind = raw['type']
+        if set(raw) - _OPTIONS[kind]:
+            _fail('Unsupported proxy options; no permissive fallback')
+        if kind in CHAIN_ONLY_TYPES:
+            udp = _boolean(raw, 'udp', False)
+            if udp:
+                _fail('UDP is not supported for chained SOCKS5 or HTTP exit nodes')
+        else:
+            udp = _boolean(raw, 'udp', True)
+        types[index] = kind
+        udps[index] = udp
+        if 'name' in raw:
+            orig_name = _text(raw['name'], 256)
+            warnings.add(_NAME_WARNING)
+            name_counts[orig_name] = name_counts.get(orig_name, 0) + 1
+            name_to_index.setdefault(orig_name, index)
+        if 'dialer-proxy' in raw:
+            dp = raw['dialer-proxy']
+            if type(dp) is not str or not 1 <= len(dp) <= 256 or not dp.strip():
+                _fail('Proxy dialer-proxy must be a non-empty node name')
+            if dp.strip().lower() in _RESERVED_OUTBOUNDS:
+                _fail('Proxy dialer-proxy cannot reference built-in outbound names')
+            raw_dialers[index] = dp
+
+    upstream = {}
+    for index in range(1, count + 1):
+        if index not in raw_dialers:
+            upstream[index] = None
+            continue
+        dp = raw_dialers[index]
+        if dp not in name_counts:
+            _fail('Proxy dialer-proxy must reference an explicit proxy node defined in proxies')
+        if name_counts[dp] > 1:
+            _fail('Proxy dialer-proxy target name is duplicated in proxies')
+        upstream[index] = name_to_index[dp]
+
+    for index in range(1, count + 1):
+        kind = types[index]
+        parent = upstream[index]
+        if kind in CHAIN_ONLY_TYPES and parent is None:
+            _fail('SOCKS5 and HTTP proxies must specify dialer-proxy and cannot be used as entry nodes')
+        if parent is not None and types[parent] in CHAIN_ONLY_TYPES:
+            _fail('SOCKS5 and HTTP proxies can only be used as exit nodes, not as dialer-proxy upstreams')
+        seen = {index}
+        curr = parent
+        chain_len = 1
+        while curr is not None:
+            if curr in seen:
+                _fail('Proxy dialer-proxy chain must not contain loops')
+            seen.add(curr)
+            chain_len += 1
+            if chain_len > MAX_CHAIN_NODES:
+                _fail('Proxy dialer-proxy chain exceeds maximum length of four nodes')
+            curr = upstream[curr]
+        needs_udp = kind in ('tuic', 'hysteria2') or (kind == 'ss' and udps[index])
+        if needs_udp and parent is not None:
+            curr = parent
+            while curr is not None:
+                if not udps[curr]:
+                    _fail('UDP-dependent chained proxy requires upstream nodes with UDP enabled')
+                if types[curr] in ('vless', 'trojan'):
+                    break
+                curr = upstream[curr]
+
+    roots = [i for i in range(1, count + 1) if upstream[i] is None]
+    transits = {u for u in upstream.values() if u is not None}
+    exits = [i for i in range(1, count + 1) if i not in transits]
+    if not roots or not exits:
+        _fail('Proxy dialer-proxy chain must have at least one entry and one exit node')
+    return upstream
+
+
+def _node(raw, index, upstream_index, resolver, cache, warnings):
     kind = raw['type']
-    if set(raw) - _OPTIONS[kind]:
-        _fail('Unsupported proxy options; no permissive fallback')
-    if 'name' in raw:
-        _text(raw['name'], 256)
-        warnings.add(_NAME_WARNING)
+    tls_enabled = False
+    username = password = None
+    if kind in CHAIN_ONLY_TYPES:
+        tls_enabled = _boolean(raw, 'tls', False)
+        if _boolean(raw, 'skip-cert-verify', False):
+            _fail('Insecure TLS or disabled SNI is not supported')
+        has_user = 'username' in raw
+        has_pass = 'password' in raw
+        if has_user != has_pass:
+            _fail('SOCKS5 and HTTP authentication requires both username and password')
+        if has_user:
+            username = _text(raw['username'])
+            password = _text(raw['password'])
+            if kind == 'socks5':
+                if len(username.encode('utf-8')) > 255 or len(password.encode('utf-8')) > 255:
+                    _fail('SOCKS5 username and password must be at most 255 UTF-8 bytes')
+            elif ':' in username:
+                _fail('HTTP proxy username must not contain a colon')
+        if kind == 'http' and not tls_enabled and 'sni' in raw:
+            _fail('HTTP proxy SNI requires TLS to be enabled')
+        if kind == 'socks5' and tls_enabled:
+            raw_server = _text(raw.get('server'), 253)
+            try:
+                ipaddress.IPv4Address(raw_server)
+            except ValueError:
+                _fail('SOCKS5 TLS requires a literal public IPv4 server address')
     server, port, default_name = _endpoint(raw, resolver, cache, warnings)
+    udp = _boolean(raw, 'udp', False) if kind in CHAIN_ONLY_TYPES else _boolean(raw, 'udp', True)
     node = {'name': 'proxy-' + str(index), 'type': kind, 'server': server,
-            'port': port, 'udp': _boolean(raw, 'udp', True)}
+            'port': port, 'udp': udp}
     transports = ['udp'] if kind in ('tuic', 'hysteria2') else ['tcp']
-    if kind == 'ss':
+    if kind in CHAIN_ONLY_TYPES:
+        node['tls'] = tls_enabled
+        if username is not None:
+            node['username'] = username
+            node['password'] = password
+        if tls_enabled:
+            if kind == 'http':
+                _tls(raw, node, 'sni', default_name)
+            else:
+                node['skip-cert-verify'] = False
+        else:
+            warnings.add(_CHAIN_PLAINTEXT_HOP_WARNING)
+    elif kind == 'ss':
         if raw.get('cipher') not in SUPPORTED_SS_CIPHERS:
             _fail('Unsupported Shadowsocks cipher; only reviewed AEAD ciphers are supported')
         node.update(cipher=raw['cipher'], password=_text(raw.get('password')))
@@ -415,10 +544,19 @@ def _node(raw, index, resolver, cache, warnings):
                 _fail('Hysteria2 obfuscation requires salamander and a password')
             node['obfs'] = 'salamander'
             node['obfs-password'] = _text(raw.get('obfs-password'))
-    return node, [(transport, server, port) for transport in transports]
+    if upstream_index is not None:
+        node['dialer-proxy'] = 'proxy-' + str(upstream_index)
+    return node, [(transport, server, port) for transport in transports], (server, port)
 
 
 def _guest_policy(nodes):
+    transit = {node['dialer-proxy'] for node in nodes if 'dialer-proxy' in node}
+    chained_exits = [node for node in nodes if node['name'] not in transit and 'dialer-proxy' in node]
+    direct_exits = [node for node in nodes if node['name'] not in transit and 'dialer-proxy' not in node]
+    exit_nodes = chained_exits + direct_exits
+    if not exit_nodes:
+        _fail('Proxy configuration must contain at least one exit node')
+    rules = ['MATCH,PROXY', 'MATCH,REJECT'] if any(not node['udp'] for node in chained_exits) else ['MATCH,PROXY']
     return {
         'mixed-port': 7890, 'allow-lan': False, 'bind-address': '127.0.0.1',
         'mode': 'rule', 'log-level': 'silent', 'ipv6': False,
@@ -440,8 +578,8 @@ def _guest_policy(nodes):
                 'direct-nameserver': [], 'fallback': []},
         'proxies': nodes,
         'proxy-groups': [{'name': 'PROXY', 'type': 'select',
-                          'proxies': [node['name'] for node in nodes]}],
-        'rules': ['MATCH,PROXY'],
+                          'proxies': [node['name'] for node in exit_nodes]}],
+        'rules': rules,
     }
 
 
@@ -486,17 +624,42 @@ def _parse_submission(payload, resolver):
             if key != 'proxies':
                 if type(value) is not _IGNORED_TYPES[key]:
                     _fail('Uploaded Clash settings have invalid types')
+                if key == 'proxy-groups':
+                    for group in value:
+                        if type(group) is not dict:
+                            continue
+                        if 'type' in group:
+                            gtype = group['type']
+                            if type(gtype) is not str:
+                                _fail('Uploaded Clash settings have invalid types')
+                            if gtype.strip().lower() == 'relay':
+                                _fail('Relay proxy-groups are not supported; use node-level dialer-proxy instead')
                 warnings.add(_WARNINGS.get(key, _POLICY_WARNING))
         raw_nodes = profile.get('proxies')
     else:
         _fail('VPN submission must choose fields or yaml input mode')
     if type(raw_nodes) is not list or not 1 <= len(raw_nodes) <= MAX_NODES:
         _fail('VPN submission requires one to sixteen explicit proxy nodes')
+    upstream = _plan_chain(raw_nodes, warnings)
     nodes, endpoints, cache = [], set(), {}
+    root_addrs, chained_addrs = set(), set()
+    has_chain = False
     for index, raw in enumerate(raw_nodes, 1):
-        node, node_endpoints = _node(raw, index, resolver, cache, warnings)
+        up = upstream[index]
+        node, node_endpoints, addr = _node(raw, index, up, resolver, cache, warnings)
         nodes.append(node)
-        endpoints.update(node_endpoints)
+        if up is None:
+            endpoints.update(node_endpoints)
+            root_addrs.add(addr)
+        else:
+            has_chain = True
+            chained_addrs.add(addr)
+    if root_addrs & chained_addrs:
+        _fail('Chained proxy nodes must not share an endpoint address and port with an entry node')
+    if not endpoints:
+        _fail('VPN submission requires at least one entry proxy node')
+    if has_chain:
+        warnings.add(_CHAIN_WARNING)
     summary = {'node_count': len(nodes), 'endpoint_count': len(endpoints),
                'protocols': sorted({node['type'] for node in nodes}),
                'warnings': sorted(warnings),

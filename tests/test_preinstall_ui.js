@@ -1024,3 +1024,74 @@ test('defaultSave prefers native saveYamlTemplate bridge and falls back to Blob 
   assert.equal(clickedDownload, 'preinstall-node-example.yaml');
   assert.deepEqual(revoked, ['blob:test-yaml-url']);
 });
+
+test('chained proxy summary accepts socks5/http protocols and translates chain warnings while manual form keeps encrypted-only choices', async () => {
+  const f = fixture();
+  const chainWarning = 'Chained proxy dependencies were preserved; only entry nodes are allowed through the guest fence and only exit nodes appear in PROXY.';
+  const plainWarning = 'Chained SOCKS5/HTTP exit nodes without TLS send credentials and target hosts unencrypted from the upstream proxy to the exit server.';
+  f.handlers['/api/preinstall/vpn/validate'] = () => ({
+    ok: true,
+    configuration_id: ID,
+    configuration_stored_privately: true,
+    vpn_connected: false,
+    expires_in_seconds: 3600,
+    summary: {
+      node_count: 2,
+      endpoint_count: 1,
+      protocols: ['socks5', 'vless'],
+      warnings: [chainWarning, plainWarning],
+      normalization_required: true,
+    },
+  });
+  await f.controller.open();
+  const formProtocols = f.n('protocol').children.map(o => o.value);
+  assert.deepEqual(formProtocols, ['tuic', 'vless', 'trojan', 'ss', 'hysteria2']);
+  assert.equal(formProtocols.includes('socks5'), false);
+  assert.equal(formProtocols.includes('http'), false);
+
+  await f.set('yamlPath', YAML_PATH);
+  await f.controller.validate();
+  assert.match(f.n('summary').textContent, /2 个节点 \/ 1 个端点 · socks5、vless/);
+  assert.match(f.n('summary').textContent, /已保留链式代理跳转关系/);
+  assert.match(f.n('summary').textContent, /明文传输节点凭据与访问目标/);
+
+  // http summary protocol is also accepted; unknown protocols remain rejected.
+  f.handlers['/api/preinstall/vpn/validate'] = () => ({
+    ok: true,
+    configuration_id: ID,
+    configuration_stored_privately: true,
+    vpn_connected: false,
+    expires_in_seconds: 3600,
+    summary: {
+      node_count: 2,
+      endpoint_count: 1,
+      protocols: ['http', 'trojan'],
+      warnings: [chainWarning],
+      normalization_required: true,
+    },
+  });
+  await f.controller.validate();
+  assert.match(f.n('summary').textContent, /2 个节点 \/ 1 个端点 · http、trojan/);
+
+  f.handlers['/api/preinstall/vpn/validate'] = () => ({
+    ok: true,
+    configuration_id: ID,
+    configuration_stored_privately: true,
+    vpn_connected: false,
+    expires_in_seconds: 3600,
+    summary: {
+      node_count: 1,
+      endpoint_count: 1,
+      protocols: ['vmess'],
+      warnings: [],
+      normalization_required: false,
+    },
+  });
+  await f.controller.validate();
+  assert.match(f.n('error').textContent, /节点校验失败/);
+  assert.equal(f.n('submit').disabled, true);
+  assert.throws(() => ui.validateResponse({
+    ok: true, configuration_id: ID, configuration_stored_privately: true, vpn_connected: false, expires_in_seconds: 3600,
+    summary: { node_count: 1, endpoint_count: 1, protocols: ['vmess'], warnings: [], normalization_required: false },
+  }, 0), /本机服务未返回有效的私有节点校验凭据/);
+});
