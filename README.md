@@ -57,9 +57,9 @@ Debian 桌面使用 TigerVNC。首次使用请将 TigerVNC.app 安装到“应�
 1. **方式 1 · 开源底座内一键升级（已有底座推荐，零命令行）：**
    打开 **Gold VM Manager v1.7.9+** → 点击左侧栏 **「✨ 升级信箱版」**（不需要时可点右侧 `×` 一键隐藏，随时可恢复）→ 完成付款后自动检测状态并执行 Ed25519 验签安装 → 在界面内勾选写入 AI 总控 Skill，并一键为已有 Debian / macOS 虚拟机挂载只读 `agent-in` 与读写 `agent-out`（也支持导入本地 `.gvmlic` 或凭订单号 + 邮箱一键找回）。
 2. **方式 2 · 图形化一键安装器 `.dmg`（新手小白免敲命令）：**
-   在 [goldvmmanager.com](https://goldvmmanager.com) 获取许可证后，下载原生 Swift 图形安装器 [`GoldVMManager-Mailbox-Installer-v1.0.2-arm64.dmg`](https://goldvmmanager.com/downloads/installer/GoldVMManager-Mailbox-Installer-v1.0.2-arm64.dmg)（Preview 未公证版，首次打开右键选「打开」；校验和见 [`SHA256SUMS.txt`](https://goldvmmanager.com/SHA256SUMS.txt)）。向导会自动检测/引导安装 Xcode Command Line Tools、按固定 SHA-256 自动补装开源底座 `v1.7.11`（若本机未安装）、导入 `.gvmlic` 或凭订单号找回并完成安装。
+   在 [goldvmmanager.com](https://goldvmmanager.com) 获取许可证后，下载原生 Swift 图形安装器 [`GoldVMManager-Mailbox-Installer-v1.0.3-arm64.dmg`](https://goldvmmanager.com/downloads/installer/GoldVMManager-Mailbox-Installer-v1.0.3-arm64.dmg)（Preview 未公证版，首次打开右键选「打开」；校验和见 [`SHA256SUMS.txt`](https://goldvmmanager.com/SHA256SUMS.txt)）。向导会自动检测/引导安装 Xcode Command Line Tools、按固定 SHA-256 自动补装开源底座 `v1.7.13`（若本机未安装）、导入 `.gvmlic` 或凭订单号找回并完成安装，并内置「导出诊断日志」排错入口。
 3. **方式 3 · 一条命令全包安装（开发者 / 支持两步离线验签审计）：**
-   未安装开源底座时会自动从官网 CDN / GitHub 双镜像下载并强校验 SHA-256 补装 `Gold VM 管理器 v1.7.11`，并完成信箱版验签安装：
+   未安装开源底座时会自动从官网 CDN / GitHub 双镜像下载并强校验 SHA-256 补装 `Gold VM 管理器 v1.7.13`，并完成信箱版验签安装：
 
    ```bash
    curl -fsSL https://goldvmmanager.com/install-mailbox.sh | bash -s -- --license ~/Downloads
