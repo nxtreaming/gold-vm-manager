@@ -587,7 +587,9 @@ def store_saved(state_dir, private_config, endpoints, *, now=None):
     private environment. Nothing is read from the host here and no name is
     resolved. It is accepted only if reparsing it without DNS changes nothing,
     so the ticket carries exactly the nodes and endpoints already in use. With
-    nothing replaced, there is no normalization to report or to consent to.
+    nothing replaced, warnings (including chain and plaintext-hop notices
+    previously acknowledged when the source VM was configured) are intentionally
+    cleared so there is no redundant normalization consent prompt.
     """
     if now is not None:
         _timestamp(now)

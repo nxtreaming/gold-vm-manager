@@ -950,6 +950,32 @@ class ProxyChainTests(unittest.TestCase):
         for bad in bad_exits:
             with self.subTest(bad=bad), self.assertRaises(vpn.VPNConfigurationError):
                 fields(entry, bad, resolver=resolver)
+        # Positive boundary: HTTP password MAY contain ':'; ss(udp=True)->trojan(udp=True) and vless->ss(udp=False) allowed.
+        ok_http_colon_pw = fields(entry, self._http('Entry', server='1.1.1.5', username='okuser', password='p:w'))
+        self.assertEqual(ok_http_colon_pw.private_config['proxies'][1]['password'], 'p:w')
+        ok_ss_over_trojan = fields(node('trojan', name='T', server='8.8.8.1', udp=True),
+                                   node('ss', name='S', server='1.1.1.2', udp=True, **{'dialer-proxy': 'T'}))
+        self.assertEqual(ok_ss_over_trojan.endpoints, (('tcp', '8.8.8.1', 443),))
+        ok_vless_over_tcp_ss = fields(node('ss', name='S', server='8.8.8.1', udp=False),
+                                      node('vless', name='V', server='1.1.1.2', **{'dialer-proxy': 'S'}))
+        self.assertEqual(ok_vless_over_tcp_ss.endpoints, (('tcp', '8.8.8.1', 443),))
+
+        # P2-1: chain-only static errors on later nodes must reject in Phase 1 BEFORE any earlier node invokes resolver.
+        never = Mock(side_effect=AssertionError('resolver must not run before chain-only static validation'))
+        domain_entry = node('vless', name='Entry', server='entry.example.com', port=443)
+        static_bad_exits = [
+            self._socks5('Entry', username='only-user'),
+            self._socks5('Entry', username='a' * 256, password='ok'),
+            self._http('Entry', username='bad:user', password='ok'),
+            self._socks5('Entry', tls=True, server='exit.example.com'),
+            self._socks5('Entry', **{'skip-cert-verify': True}),
+            self._http('Entry', tls=False, sni='x.example.com'),
+        ]
+        for bad in static_bad_exits:
+            with self.subTest(static_bad=bad), self.assertRaises(vpn.VPNConfigurationError):
+                fields(domain_entry, bad, resolver=never)
+        never.assert_not_called()
+
         # Positive boundary: 255 UTF-8 bytes (85 Chinese chars = 255 bytes) accepted for socks5.
         ok_255 = fields(entry, self._socks5('Entry', username='中' * 85, password='a' * 255))
         self.assertEqual(len(ok_255.private_config['proxies'][1]['username'].encode('utf-8')), 255)
@@ -1090,6 +1116,31 @@ class ProxyChainTests(unittest.TestCase):
             cfg = vpn.parse_submission({'input_mode': 'yaml', 'yaml_text': sample})
             self.assertEqual(cfg.endpoints, (('tcp', '8.8.8.8', 443),))
             self.assertEqual(cfg.private_config['proxies'][1]['dialer-proxy'], 'proxy-1')
+        # Non-string dialer-proxy YAML scalars (123 / yes) fail closed on both parsers without leaking secrets.
+        for bad_dp in ('123', 'yes'):
+            bad_yaml = (
+                'proxies:\n'
+                '  - name: "entry"\n'
+                '    type: trojan\n'
+                '    server: 8.8.8.8\n'
+                '    port: 443\n'
+                f'    password: "{DUMMY_PASSWORD}"\n'
+                '    sni: entry.example.com\n'
+                '  - name: "exit"\n'
+                '    type: socks5\n'
+                '    server: 1.1.1.2\n'
+                '    port: 1080\n'
+                f'    dialer-proxy: {bad_dp}\n'
+            )
+            with self.subTest(bad_dp=bad_dp, parser='win32'), patch.object(vpn.sys, 'platform', 'win32'):
+                with self.assertRaises(vpn.VPNConfigurationError) as err:
+                    vpn.parse_submission({'input_mode': 'yaml', 'yaml_text': bad_yaml})
+                self.assertNotIn(DUMMY_PASSWORD, str(err.exception))
+            if os.path.isfile('/usr/bin/ruby'):
+                with self.subTest(bad_dp=bad_dp, parser='ruby'):
+                    with self.assertRaises(vpn.VPNConfigurationError) as err:
+                        vpn.parse_submission({'input_mode': 'yaml', 'yaml_text': bad_yaml})
+                    self.assertNotIn(DUMMY_PASSWORD, str(err.exception))
 
     def test_t33_optional_local_mihomo_validates_generated_chain_configs(self):
         candidates = [

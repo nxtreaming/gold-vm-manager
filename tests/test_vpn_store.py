@@ -686,9 +686,117 @@ class StoreTests(unittest.TestCase):
 
         mutate_and_resign(lambda r: r['private_config']['proxies'][0].__setitem__('dialer-proxy', 'DIRECT'))
         mutate_and_resign(lambda r: r['private_config']['proxies'][0].__setitem__('dialer-proxy', 'PROXY'))
+        mutate_and_resign(lambda r: r['private_config']['proxies'][0].__setitem__('dialer-proxy', 'proxy-1'))
+        mutate_and_resign(lambda r: r['private_config']['proxies'][0].__setitem__('dialer-proxy', 'proxy-9'))
+        mutate_and_resign(lambda r: r['private_config']['proxies'][0].__setitem__('udp', True))
+        mutate_and_resign(lambda r: r['private_config']['proxies'][0].__setitem__('tls', True))
+        mutate_and_resign(lambda r: r['private_config']['proxies'][0].__setitem__('skip-cert-verify', True))
         mutate_and_resign(lambda r: r['private_config']['proxy-groups'][0]['proxies'].append('proxy-2'))
+        mutate_and_resign(lambda r: r['private_config']['proxy-groups'][0].__setitem__('proxies', ['proxy-2']))
+        mutate_and_resign(lambda r: r['private_config'].__setitem__('rules', ['MATCH,PROXY']))
+        mutate_and_resign(lambda r: r['private_config']['proxies'].reverse())
         mutate_and_resign(lambda r: r['endpoints'].append(['tcp', '1.1.1.2', 1080]))
         mutate_and_resign(lambda r: r['private_config']['proxies'][0].pop('dialer-proxy'))
+
+    def test_p2_5_and_p2_6_runtime_debian_fence_and_legacy_golden_bytes(self):
+        import socket as sockmod
+        import struct
+        import debian_policy
+        import debian_registry
+        import packet_policy
+        import preinstall_runtime
+
+        # P2-6: frozen v1.7.11 multi-node non-chained golden JSON bytes remain byte-for-byte identical.
+        golden_config = {
+            'allow-lan': False, 'bind-address': '127.0.0.1',
+            'dns': {
+                'default-nameserver': ['https://1.1.1.1/dns-query#PROXY'],
+                'direct-nameserver': [], 'enable': True, 'enhanced-mode': 'fake-ip',
+                'fake-ip-filter': [], 'fake-ip-range': '198.18.0.1/16', 'fallback': [],
+                'ipv6': False, 'listen': '127.0.0.1:1053',
+                'nameserver': ['https://1.1.1.1/dns-query#PROXY'],
+                'proxy-server-nameserver': ['https://1.1.1.1/dns-query#PROXY'],
+                'respect-rules': True, 'use-hosts': False, 'use-system-hosts': False,
+            },
+            'external-controller': '', 'ipv6': False, 'log-level': 'silent',
+            'mixed-port': 7890, 'mode': 'rule',
+            'profile': {'store-fake-ip': False, 'store-selected': False},
+            'proxies': [
+                {'name': 'proxy-1', 'network': 'tcp', 'password': SECRET, 'port': 443,
+                 'server': IP, 'skip-cert-verify': False, 'sni': HOST, 'type': 'trojan', 'udp': True},
+                {'cipher': 'aes-256-gcm', 'name': 'proxy-2', 'password': SECRET, 'port': 8388,
+                 'server': '1.1.1.1', 'type': 'ss', 'udp': False},
+            ],
+            'proxy-groups': [{'name': 'PROXY', 'proxies': ['proxy-1', 'proxy-2'], 'type': 'select'}],
+            'rules': ['MATCH,PROXY'],
+            'tun': {
+                'auto-detect-interface': True, 'auto-route': True,
+                'dns-hijack': ['any:53', 'tcp://any:53'], 'enable': True,
+                'mtu': 1500, 'stack': 'gvisor', 'strict-route': True,
+            },
+        }
+        golden_endpoints = (('tcp', '1.1.1.1', 8388), ('tcp', IP, 443))
+        golden_bytes = json.dumps(golden_config, sort_keys=True, separators=(',', ':'), ensure_ascii=True).encode('ascii')
+        checked_legacy = store.parse_submission({'input_mode': 'fields', 'nodes': golden_config['proxies']})
+        self.assertEqual(checked_legacy.private_json.encode('ascii'), golden_bytes)
+        self.assertEqual(checked_legacy.endpoints, golden_endpoints)
+
+        # P2-5: preinstall_runtime._private_config, debian_registry._write_vpn_bundle, and L2/L3/L4 fence assertions.
+        chained = store.parse_submission({
+            'input_mode': 'fields',
+            'nodes': [
+                {'name': 'HK', 'type': 'vless', 'server': IP, 'port': 443,
+                 'uuid': '11111111-2222-4333-8444-555555555555', 'network': 'tcp', 'tls': True,
+                 'servername': HOST},
+                {'name': 'US', 'type': 'socks5', 'server': '1.1.1.2', 'port': 1080,
+                 'username': 'u', 'password': SECRET, 'dialer-proxy': 'HK'},
+            ],
+        })
+        sha1 = preinstall_runtime._private_config(chained.private_config, chained.endpoints)
+        sha2 = preinstall_runtime._private_config(chained.private_config, chained.endpoints)
+        self.assertEqual(sha1, sha2)
+        with self.assertRaises(preinstall_runtime.RuntimePreparationError) as err_ep:
+            preinstall_runtime._private_config(chained.private_config, list(chained.endpoints) + [('tcp', '1.1.1.2', 1080)])
+        self.assertEqual(str(err_ep.exception), 'endpoint-config-mismatch')
+        bad_rule = copy.deepcopy(chained.private_config)
+        bad_rule['rules'] = ['MATCH,PROXY']
+        with self.assertRaises(preinstall_runtime.RuntimePreparationError) as err_cfg:
+            preinstall_runtime._private_config(bad_rule, chained.endpoints)
+        self.assertEqual(str(err_cfg.exception), 'private-config-changed')
+
+        # debian_registry._write_vpn_bundle preserves dialer-proxy, MATCH,REJECT, and entry-only endpoints.
+        ticket = self.submit({
+            'input_mode': 'fields',
+            'nodes': chained.private_config['proxies'],
+        })
+        stored = store.load_configuration(self.state, ticket['configuration_id'], now=NOW)
+        vdir = self.root / 'debian-vm'
+        vdir.mkdir(mode=0o700)
+        bundle = debian_registry._write_vpn_bundle(vdir, stored)
+        self.assertEqual(bundle['endpoints'], [['tcp', IP, 443]])
+        self.assertEqual(bundle['mihomo_config']['proxies'][1]['dialer-proxy'], 'proxy-1')
+        self.assertEqual(bundle['mihomo_config']['rules'], ['MATCH,PROXY', 'MATCH,REJECT'])
+        self.assertEqual(bundle['mihomo_config']['tun']['route-exclude-address'], ['192.168.127.0/24'])
+
+        # Real PacketPolicy & DebianPacketPolicy allow entry (IP:443) and drop exit (1.1.1.2:1080).
+        guest_mac = '02:00:00:00:00:02'
+        gw_mac = '5a:94:ef:e4:0c:dd'
+
+        def tcp_syn_frame(dst_ip, dst_port, src_port=40000):
+            eth = bytes.fromhex(gw_mac.replace(':', '')) + bytes.fromhex(guest_mac.replace(':', '')) + struct.pack('!H', 0x0800)
+            src_b = sockmod.inet_aton('192.168.127.2')
+            dst_b = sockmod.inet_aton(dst_ip)
+            ip_hdr = struct.pack('!BBHHHBBH4s4s', 0x45, 0, 40, 1, 0, 64, 6, 0, src_b, dst_b)
+            ip_hdr = ip_hdr[:10] + struct.pack('!H', packet_policy._checksum(ip_hdr)) + ip_hdr[12:]
+            tcp_hdr = struct.pack('!HHIIBBHHH', src_port, dst_port, 1000, 0, 0x50, 0x02, 65535, 0, 0)
+            pseudo = struct.pack('!4s4sBBH', src_b, dst_b, 0, 6, len(tcp_hdr))
+            tcp_hdr = tcp_hdr[:16] + struct.pack('!H', packet_policy._checksum(pseudo + tcp_hdr)) + tcp_hdr[18:]
+            return eth + ip_hdr + tcp_hdr
+
+        for pol in (packet_policy.PacketPolicy(guest_mac, chained.endpoints),
+                    debian_policy.DebianPacketPolicy(guest_mac, chained.endpoints)):
+            self.assertTrue(pol.allow_outbound(tcp_syn_frame(IP, 443, 40001)))
+            self.assertFalse(pol.allow_outbound(tcp_syn_frame('1.1.1.2', 1080, 40002)))
 
 
 if __name__ == '__main__':

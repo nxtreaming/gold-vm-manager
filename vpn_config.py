@@ -21,7 +21,7 @@ MAX_DEPTH = 16
 MAX_OUTPUT_BYTES = MAX_INPUT_BYTES * 8
 ENCRYPTED_TYPES = ('hysteria2', 'ss', 'trojan', 'tuic', 'vless')
 CHAIN_ONLY_TYPES = ('http', 'socks5')
-SUPPORTED_TYPES = ('http', 'hysteria2', 'socks5', 'ss', 'trojan', 'tuic', 'vless')
+SUPPORTED_TYPES = tuple(sorted(ENCRYPTED_TYPES + CHAIN_ONLY_TYPES))
 SUPPORTED_SS_CIPHERS = ('aes-128-gcm', 'aes-256-gcm', 'chacha20-ietf-poly1305')
 _RESERVED_OUTBOUNDS = frozenset({'direct', 'reject', 'reject-drop', 'pass', 'compatible', 'proxy', 'global'})
 
@@ -202,7 +202,8 @@ _PIN_WARNING = 'Domain endpoints were pinned to validated public IPv4 addresses.
 _NAME_WARNING = 'Submitted node names were replaced by generated private identifiers.'
 _CHAIN_WARNING = (
     'Chained proxy dependencies were preserved; only entry nodes are allowed '
-    'through the guest fence and only exit nodes appear in PROXY.'
+    'through the guest fence, PROXY selects chained exits first, and UDP is '
+    'rejected when a chained exit disables UDP.'
 )
 _CHAIN_PLAINTEXT_HOP_WARNING = (
     'Chained SOCKS5/HTTP exit nodes without TLS send credentials and target '
@@ -350,11 +351,42 @@ _OPTIONS = {
 }
 
 
+def _chain_only_static(raw):
+    """Static validation for exit-only SOCKS5/HTTP nodes (runs in Phase 1 before any DNS)."""
+    kind = raw['type']
+    tls_enabled = _boolean(raw, 'tls', False)
+    if _boolean(raw, 'skip-cert-verify', False):
+        _fail('Insecure TLS or disabled SNI is not supported')
+    has_user = 'username' in raw
+    has_pass = 'password' in raw
+    if has_user != has_pass:
+        _fail('SOCKS5 and HTTP authentication requires both username and password')
+    username = password = None
+    if has_user:
+        username = _text(raw['username'])
+        password = _text(raw['password'])
+        if kind == 'socks5':
+            if len(username.encode('utf-8')) > 255 or len(password.encode('utf-8')) > 255:
+                _fail('SOCKS5 username and password must be at most 255 UTF-8 bytes')
+        elif ':' in username:
+            _fail('HTTP proxy username must not contain a colon')
+    if kind == 'http' and not tls_enabled and 'sni' in raw:
+        _fail('HTTP proxy SNI requires TLS to be enabled')
+    if kind == 'socks5' and tls_enabled:
+        raw_server = _text(raw.get('server'), 253)
+        try:
+            ipaddress.IPv4Address(raw_server)
+        except ValueError:
+            _fail('SOCKS5 TLS requires a literal public IPv4 server address')
+    return tls_enabled, username, password
+
+
 def _plan_chain(raw_nodes, warnings):
-    """Phase 1: validate node skeletons and dialer-proxy DAG before any DNS lookup."""
+    """Phase 1: validate node skeletons, chain-only static options, and dialer-proxy DAG before any DNS lookup."""
     count = len(raw_nodes)
     types = {}
     udps = {}
+    chain_only_specs = {}
     name_counts = {}
     name_to_index = {}
     raw_dialers = {}
@@ -368,6 +400,7 @@ def _plan_chain(raw_nodes, warnings):
             udp = _boolean(raw, 'udp', False)
             if udp:
                 _fail('UDP is not supported for chained SOCKS5 or HTTP exit nodes')
+            chain_only_specs[index] = _chain_only_static(raw)
         else:
             udp = _boolean(raw, 'udp', True)
         types[index] = kind
@@ -402,7 +435,7 @@ def _plan_chain(raw_nodes, warnings):
         parent = upstream[index]
         if kind in CHAIN_ONLY_TYPES and parent is None:
             _fail('SOCKS5 and HTTP proxies must specify dialer-proxy and cannot be used as entry nodes')
-        if parent is not None and types[parent] in CHAIN_ONLY_TYPES:
+        if parent is not None and (types[parent] in CHAIN_ONLY_TYPES or types[parent] not in ENCRYPTED_TYPES):
             _fail('SOCKS5 and HTTP proxies can only be used as exit nodes, not as dialer-proxy upstreams')
         seen = {index}
         curr = parent
@@ -428,45 +461,19 @@ def _plan_chain(raw_nodes, warnings):
     roots = [i for i in range(1, count + 1) if upstream[i] is None]
     transits = {u for u in upstream.values() if u is not None}
     exits = [i for i in range(1, count + 1) if i not in transits]
-    if not roots or not exits:
+    if not roots or not exits:  # Unreachable after DAG check; defense-in-depth against regressions.
         _fail('Proxy dialer-proxy chain must have at least one entry and one exit node')
-    return upstream
+    return upstream, udps, chain_only_specs
 
 
-def _node(raw, index, upstream_index, resolver, cache, warnings):
+def _node(raw, index, upstream_index, udp, chain_only_spec, resolver, cache, warnings):
     kind = raw['type']
-    tls_enabled = False
-    username = password = None
-    if kind in CHAIN_ONLY_TYPES:
-        tls_enabled = _boolean(raw, 'tls', False)
-        if _boolean(raw, 'skip-cert-verify', False):
-            _fail('Insecure TLS or disabled SNI is not supported')
-        has_user = 'username' in raw
-        has_pass = 'password' in raw
-        if has_user != has_pass:
-            _fail('SOCKS5 and HTTP authentication requires both username and password')
-        if has_user:
-            username = _text(raw['username'])
-            password = _text(raw['password'])
-            if kind == 'socks5':
-                if len(username.encode('utf-8')) > 255 or len(password.encode('utf-8')) > 255:
-                    _fail('SOCKS5 username and password must be at most 255 UTF-8 bytes')
-            elif ':' in username:
-                _fail('HTTP proxy username must not contain a colon')
-        if kind == 'http' and not tls_enabled and 'sni' in raw:
-            _fail('HTTP proxy SNI requires TLS to be enabled')
-        if kind == 'socks5' and tls_enabled:
-            raw_server = _text(raw.get('server'), 253)
-            try:
-                ipaddress.IPv4Address(raw_server)
-            except ValueError:
-                _fail('SOCKS5 TLS requires a literal public IPv4 server address')
     server, port, default_name = _endpoint(raw, resolver, cache, warnings)
-    udp = _boolean(raw, 'udp', False) if kind in CHAIN_ONLY_TYPES else _boolean(raw, 'udp', True)
     node = {'name': 'proxy-' + str(index), 'type': kind, 'server': server,
             'port': port, 'udp': udp}
     transports = ['udp'] if kind in ('tuic', 'hysteria2') else ['tcp']
     if kind in CHAIN_ONLY_TYPES:
+        tls_enabled, username, password = chain_only_spec
         node['tls'] = tls_enabled
         if username is not None:
             node['username'] = username
@@ -554,7 +561,7 @@ def _guest_policy(nodes):
     chained_exits = [node for node in nodes if node['name'] not in transit and 'dialer-proxy' in node]
     direct_exits = [node for node in nodes if node['name'] not in transit and 'dialer-proxy' not in node]
     exit_nodes = chained_exits + direct_exits
-    if not exit_nodes:
+    if not exit_nodes:  # Unreachable after DAG check; defense-in-depth against regressions.
         _fail('Proxy configuration must contain at least one exit node')
     rules = ['MATCH,PROXY', 'MATCH,REJECT'] if any(not node['udp'] for node in chained_exits) else ['MATCH,PROXY']
     return {
@@ -640,13 +647,15 @@ def _parse_submission(payload, resolver):
         _fail('VPN submission must choose fields or yaml input mode')
     if type(raw_nodes) is not list or not 1 <= len(raw_nodes) <= MAX_NODES:
         _fail('VPN submission requires one to sixteen explicit proxy nodes')
-    upstream = _plan_chain(raw_nodes, warnings)
+    upstream, udps, chain_only_specs = _plan_chain(raw_nodes, warnings)
     nodes, endpoints, cache = [], set(), {}
     root_addrs, chained_addrs = set(), set()
     has_chain = False
     for index, raw in enumerate(raw_nodes, 1):
         up = upstream[index]
-        node, node_endpoints, addr = _node(raw, index, up, resolver, cache, warnings)
+        node, node_endpoints, addr = _node(
+            raw, index, up, udps[index], chain_only_specs.get(index), resolver, cache, warnings,
+        )
         nodes.append(node)
         if up is None:
             endpoints.update(node_endpoints)
@@ -656,7 +665,7 @@ def _parse_submission(payload, resolver):
             chained_addrs.add(addr)
     if root_addrs & chained_addrs:
         _fail('Chained proxy nodes must not share an endpoint address and port with an entry node')
-    if not endpoints:
+    if not endpoints:  # Unreachable after DAG check; defense-in-depth against regressions.
         _fail('VPN submission requires at least one entry proxy node')
     if has_chain:
         warnings.add(_CHAIN_WARNING)

@@ -111,7 +111,7 @@
     'Uploaded general settings were replaced by owned guest policy.': '原通用设置将替换为固定保护策略。',
     'Domain endpoints were pinned to validated public IPv4 addresses.': '域名已显式解析并固定为经过校验的公网 IPv4。',
     'Submitted node names were replaced by generated private identifiers.': '节点名称将替换为中性私有编号。',
-    'Chained proxy dependencies were preserved; only entry nodes are allowed through the guest fence and only exit nodes appear in PROXY.': '已保留链式代理跳转关系：网络围栏仅放行入口节点，PROXY 选择器仅列出末端出口节点。',
+    'Chained proxy dependencies were preserved; only entry nodes are allowed through the guest fence, PROXY selects chained exits first, and UDP is rejected when a chained exit disables UDP.': '已保留链式代理跳转关系：网络围栏仅放行入口节点，PROXY 选择器仅列出出口节点且优先使用首个链式出口；若落地节点不支持 UDP，客机内 UDP 流量将被直接拒绝。',
     'Chained SOCKS5/HTTP exit nodes without TLS send credentials and target hosts unencrypted from the upstream proxy to the exit server.': '未启用 TLS 的 SOCKS5/HTTP 落地节点将在中转服务器到落地服务器之间明文传输节点凭据与访问目标（客机到中转仍走加密隧道）。',
   };
 
@@ -1082,7 +1082,7 @@
     const resolveLabel = el('label', 'checkbox-label');
     const resolveInput = el('input', '');
     resolveInput.type = 'checkbox';
-    resolveLabel.append(resolveInput, el('span', '', '配置里的节点地址是域名（不是 IP）时勾选：在本机解析一次，把它固定成 IP'));
+    resolveLabel.append(resolveInput, el('span', '', '配置里的节点地址是域名（含链式代理的入口与落地节点）时勾选：在本机解析一次并固定成公网 IP'));
 
     const warnBox = el('div', 'write-warning');
     warnBox.hidden = true;
