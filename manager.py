@@ -243,7 +243,7 @@ class Controller:
             if self.operations:
                 raise AppError('请先等待当前 VM 操作完成', 'busy', 409)
             try:
-                return lifecycle.start(payload, set(self.bases()) - set(ISOLATED_VMS))
+                return lifecycle.start(payload, {k for k in self.bases() if not _is_isolated_vm(k)})
             except (ValueError, OSError) as e:
                 raise AppError(str(e) if isinstance(e, ValueError) else '创建任务前置检查失败', 'build_rejected', 409) from None
 
@@ -443,7 +443,7 @@ class Controller:
         return pid, command
 
     def _active(self, vm, state):
-        if vm in ISOLATED_VMS:
+        if _is_isolated_vm(vm):
             return []
         if state not in ('running', 'suspended') or self._runtime(vm).get('recovery_mode') is True:
             return []
@@ -527,7 +527,7 @@ class Controller:
     def _disk_capacity(self, vm, base, item, meta, config, config_pin):
         # base is from registered_bases(), never from a client. Legacy VMs and
         # partial/unpublished environments have no disk-growth capability.
-        if (base.parent != STATE_DIR / 'environments' or vm in managed_registry.LEGACY_NAMES or vm in ISOLATED_VMS
+        if (base.parent != STATE_DIR / 'environments' or vm in managed_registry.LEGACY_NAMES or _is_isolated_vm(vm)
                 or item.get('Name') != vm or item.get('Source') != 'local'
                 or type(meta.get('version')) is not int or meta['version'] not in PROTECTED_VERSIONS
                 or meta.get('vm_name') != vm or meta.get('vm_config') != str(VM_ROOT / vm / 'config.json')
@@ -685,9 +685,11 @@ class Controller:
                 isolated = _is_isolated_vm(vm)
                 pause_supported = not isolated and not managed_environment and not effective_shares(active)
                 protected_ready = (base / 'launcher.py').is_file()
+                running_cmd = None
                 if vm_state == 'running':
                     try:
                         _, command = self._pid(vm)
+                        running_cmd = command
                         protected_ready = '--net-fd=' in command and runtime.get('state') in ('starting', 'running')
                         if isolated:
                             protected_ready = protected_ready and '--no-clipboard' in command and not any(flag in command for flag in ('--dir', '--disk', '--rosetta', '--vnc'))
@@ -707,7 +709,9 @@ class Controller:
                 elif isolated:
                     clip_pol = {'enabled': False, 'state': 'disabled', 'locked': True, 'locked_reason': 'isolated', 'warning': None}
                 else:
-                    clip_pol = {'enabled': True, 'state': 'shared', 'locked': False, 'locked_reason': None, 'warning': None}
+                    on = True if running_cmd is None else '--no-clipboard' not in running_cmd
+                    clip_pol = {'enabled': on, 'state': 'shared' if on else 'disabled',
+                                'locked': True, 'locked_reason': 'unmanaged', 'warning': None}
                 vms.append({
                     'id': vm, 'name': vm, 'state': vm_state,
                     'cpu': settings.get('cpuCount'),
@@ -789,13 +793,15 @@ class Controller:
             isolated = _is_isolated_vm(vm)
             if isolated and enabled:
                 raise AppError('此隔离虚拟机已锁定禁用剪贴板共享', 'clipboard_locked', 409)
+            if vm in self.operations or self.build_busy(vm):
+                raise AppError('此 VM 正在执行操作，请稍后再修改剪贴板设置', 'busy', 409)
+            self.operations[vm] = {'action': 'clipboard', 'started_at': now()}
+        try:
             item = self.inventory(fresh=True).get(vm)
             if not item:
                 raise AppError('VM 不存在', 'missing_vm', 404)
             if item['State'] != 'stopped':
                 raise AppError('请先关闭这台虚拟机，再修改剪贴板共享设置', 'wrong_state', 409)
-            if vm in self.operations or self.build_busy(vm):
-                raise AppError('此 VM 正在执行操作，请稍后再修改剪贴板设置', 'busy', 409)
             environment = self._environment(vm) if (base / 'environment.json').is_file() else {}
             if environment.get('version') not in PROTECTED_VERSIONS:
                 raise AppError('这台虚拟机未由受保护预装环境管理；宿主机通道默认已开启，请在客机内安装剪贴板组件', 'clipboard_unmanaged', 409)
@@ -807,17 +813,20 @@ class Controller:
                     raise AppError('虚拟机正在运行或被占用，请先停机再修改', 'wrong_state', 409) from None
                 if exc.code == 'isolated-clipboard-locked':
                     raise AppError('此隔离虚拟机已锁定禁用剪贴板共享', 'clipboard_locked', 409) from None
-                raise AppError('保存剪贴板设置失败（' + exc.code + '）', exc.code, 409) from None
-            msg = '已开启双向剪贴板通道，下次正常启动后自动生效' if enabled else '已关闭剪贴板共享，下次启动将传入 --no-clipboard'
-            self.event(vm, 'clipboard', msg)
-            return {
-                'ok': True,
-                'clipboard_shared': bool(pol['enabled']),
-                'clipboard_state': pol['state'],
-                'clipboard_locked': bool(pol['locked']),
-                'clipboard_locked_reason': pol['locked_reason'],
-                'message': msg,
-            }
+                raise AppError('保存剪贴板设置失败（' + exc.code + '）', exc.code, 500) from None
+        finally:
+            with self.lock:
+                self.operations.pop(vm, None)
+        msg = '已开启双向剪贴板通道，下次正常启动后自动生效' if enabled else '已关闭剪贴板共享，下次启动将传入 --no-clipboard'
+        self.event(vm, 'clipboard', msg)
+        return {
+            'ok': True,
+            'clipboard_shared': bool(pol['enabled']),
+            'clipboard_state': pol['state'],
+            'clipboard_locked': bool(pol['locked']),
+            'clipboard_locked_reason': pol['locked_reason'],
+            'message': msg,
+        }
 
     def debian_vpn(self, vm, payload):
         return self._debian_call(self.debian.bind_vpn, vm, payload)
@@ -827,7 +836,7 @@ class Controller:
 
     def save_shares(self, vm, payload):
         self._vm(vm)
-        if vm in ISOLATED_VMS:
+        if _is_isolated_vm(vm):
             raise AppError('Purge 测试虚拟机禁止共享宿主目录', 'shares_disabled', 403)
         if not isinstance(payload, dict) or set(payload) - {'shares', 'acknowledge_write'}:
             raise AppError('共享目录请求格式错误')
@@ -859,7 +868,7 @@ class Controller:
             raise AppError('请选择目标 VM')
         vm = payload['vm']
         self._vm(vm)
-        if vm in ISOLATED_VMS:
+        if _is_isolated_vm(vm):
             raise AppError('Purge 测试虚拟机禁止共享宿主目录', 'shares_disabled', 403)
         if not self.picker_lock.acquire(blocking=False):
             raise AppError('已有目录选择窗口，请先完成或取消', 'picker_busy', 409)
@@ -965,11 +974,17 @@ class Controller:
                 raise AppError('只有已暂停 VM 才有可丢弃的状态', 'wrong_state', 409)
             if action == 'force-stop' and state != 'running':
                 raise AppError('强制停止仅用于运行中的 VM；暂停状态请单独选择丢弃', 'wrong_state', 409)
-            if action == 'start' and vm in ISOLATED_VMS:
+            if action == 'start' and _is_isolated_vm(vm):
+                if environment.get('version') in PROTECTED_VERSIONS:
+                    import preinstall_runtime
+                    try:
+                        preinstall_runtime.mark_isolated(self.bases()[vm])
+                    except preinstall_runtime.RuntimePreparationError as exc:
+                        raise AppError('写入隔离标记失败（' + exc.code + '）', exc.code, 409) from None
                 code = (self.bases()[vm] / 'launcher.py').read_text()
                 if '# GOLD_VM_MANAGER_ISOLATED_V1' not in code or self._configured(vm):
                     raise AppError('专用隔离启动器或禁止共享配置未通过核对', 'integration_missing', 409)
-            if action == 'start' and vm not in ISOLATED_VMS:
+            if action == 'start' and not _is_isolated_vm(vm):
                 code = (self.bases()[vm] / 'launcher.py').read_text()
                 if '# GOLD_VM_MANAGER_SHARES_V1' not in code:
                     raise AppError('共享目录安全集成未安装，拒绝忽略配置启动', 'integration_missing', 409)

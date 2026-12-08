@@ -239,6 +239,21 @@
     else protection.append(el('span', `protection-chip${network.protected ? '' : ' warning'}`, network.protected ? (vm.state === 'running' ? '◇ 网络规则已附加 · 待实测' : '◇ 保护启动器已配置') : '◇ 网络保护未确认'));
     if (network.blocked) protection.append(el('span', 'protection-chip warning', '网络阻断中 · 保持现状'));
     protection.append(el('span', 'protection-chip', network.management_enabled ? '管理通道已启用' : '管理通道未启用'));
+    if (vm.clipboard_state !== undefined) {
+      if (vm.clipboard_warning === 'invalid-clipboard-record') {
+        protection.append(el('span', 'protection-chip warning', '剪贴板记录异常 · 已按关闭处理'));
+      } else if (vm.clipboard_warning === 'isolated-clipboard-conflict') {
+        protection.append(el('span', 'protection-chip warning', '隔离剪贴板配置冲突'));
+      } else if (vm.clipboard_shared) {
+        protection.append(el('span', 'protection-chip', '剪贴板已开启（客机可读写宿主机剪贴板）'));
+      } else if (vm.clipboard_locked_reason === 'recovery') {
+        protection.append(el('span', 'protection-chip', '恢复模式 · 剪贴板关闭'));
+      } else if (vm.clipboard_locked_reason === 'isolated') {
+        protection.append(el('span', 'protection-chip', '隔离机 · 剪贴板锁定关闭'));
+      } else {
+        protection.append(el('span', 'protection-chip', '剪贴板已关闭'));
+      }
+    }
     panel.append(protection);
     const actions = el('div', 'machine-actions');
     const starting = vm.preinstalled ? (firstSetup ? '首次设置启动…' : '受保护启动…') : vm.state === 'suspended' ? '继续运行' : '启动虚拟机';
@@ -255,6 +270,15 @@
     const maintenance = el('div', 'maintenance-actions');
     if (firstSetup) maintenance.append(actionButton('标记首次设置完成…', 'check', 'button button-secondary', () => openActionConfirm(vm.id, 'finish-first-setup'), locked(vm), `finish-setup-${vm.id}`));
     if (vm.recovery_supported) maintenance.append(actionButton('恢复模式…', 'recovery', 'button button-secondary', () => openActionConfirm(vm.id, 'recovery-start'), locked(vm) || vm.state !== 'stopped', `recovery-${vm.id}`));
+    if (vm.preinstalled && vm.clipboard_state !== undefined && (!vm.clipboard_locked || vm.clipboard_warning === 'isolated-clipboard-conflict')) {
+      const nextClip = vm.clipboard_warning === 'isolated-clipboard-conflict' ? false : !vm.clipboard_shared;
+      const clipLabel = vm.clipboard_state === 'corrupt'
+        ? '修复剪贴板记录'
+        : (vm.clipboard_warning === 'isolated-clipboard-conflict' ? '修复：关闭剪贴板' : (vm.clipboard_shared ? '关闭剪贴板同步' : '开启剪贴板同步'));
+      const clipBtn = actionButton(clipLabel, 'check', 'button button-secondary', () => toggleTartClipboard(vm.id, nextClip), locked(vm) || vm.state !== 'stopped', `clipboard-${vm.id}`);
+      clipBtn.title = vm.state !== 'stopped' ? '请先正常关机后再修改剪贴板共享设置。' : (nextClip ? '开启后客机内程序可读写宿主机剪贴板（下次正常启动生效）。' : '关闭后下次启动将传入 --no-clipboard。');
+      maintenance.append(clipBtn);
+    }
     if (canGrowDisk(vm)) maintenance.append(actionButton('扩容磁盘…', 'expand', 'button button-secondary', () => openGrowth(vm.id), false, `grow-${vm.id}`));
     if (vm.rebuild_supported) maintenance.append(actionButton('彻底重建…', 'rebuild', 'button button-secondary', () => openBuild(vm.id), locked(vm) || buildActive(), `rebuild-${vm.id}`));
     if (maintenance.childElementCount) panel.append(maintenance);
@@ -427,6 +451,28 @@
       } finally { $('refresh').disabled = false; pollFlight = null; }
     })();
     return pollFlight;
+  }
+
+  async function toggleTartClipboard(id, enabled) {
+    const vm = vmById(id);
+    if (!vm || locked(vm) || vm.state !== 'stopped') {
+      toast('请先正常关机后再修改剪贴板共享设置。', true);
+      return false;
+    }
+    inFlight.add(`clipboard-${id}`);
+    render();
+    try {
+      const result = await api(`/api/vms/${encodeURIComponent(id)}/clipboard`, { method: 'POST', body: { enabled: Boolean(enabled) } });
+      toast(result.message || (enabled ? '已开启双向剪贴板通道' : '已关闭剪贴板共享'));
+      await poll();
+      return true;
+    } catch (error) {
+      toast(error.message, true);
+      return false;
+    } finally {
+      inFlight.delete(`clipboard-${id}`);
+      render();
+    }
   }
 
   async function runAction(id, action, confirmName, backendAcknowledged = false, firstSetup = false) {

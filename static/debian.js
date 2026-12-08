@@ -1276,7 +1276,7 @@
     return JSON.stringify([
       vm.name, vm.state, Boolean(vm.vnc_ready), vm.cpu, vm.memory_gib, gib(vm.allocated_mib),
       Boolean(vm.vpn_configured), vm.network?.runtime_mode || null,
-      vm.clipboard_enabled !== false, vm.clipboard_effective ?? null,
+      vm.clipboard_enabled !== false, vm.clipboard_effective ?? null, vm.clipboard_guest_enforced ?? null,
       shares.map((s) => [s.id || null, s.name, s.path, Boolean(s.read_only), s.enabled !== false, Boolean(s.invalid)]),
       vm.last_error || null,
       revealedPasswords.get(vm.name) || '',
@@ -1297,10 +1297,15 @@
     card.append(head);
 
     const clipOn = vm.clipboard_enabled !== false;
-    const clipPending = vm.state === 'running' && vm.clipboard_effective !== null && vm.clipboard_effective !== undefined && vm.clipboard_effective !== clipOn;
-    const clipText = clipPending
-      ? `剪贴板：${clipOn ? '已设为开启' : '已设为关闭'}（重启后生效）`
-      : (clipOn ? '剪贴板：双向同步（默认自启）' : '剪贴板：已关闭');
+    const eff = vm.clipboard_effective;
+    const running = vm.state === 'running';
+    const clipText = running && (eff === null || eff === undefined)
+      ? `剪贴板：${clipOn ? '已设为开启' : '已设为关闭'}（本次启动状态未知，重启后生效）`
+      : running && eff !== clipOn
+        ? `剪贴板：${clipOn ? '已设为开启' : '已设为关闭'}（重启后生效）`
+        : running && !clipOn && vm.clipboard_guest_enforced === false
+          ? '剪贴板：已关闭（客机侧未能强制，仅宿主机查看器拦截）'
+          : (clipOn ? '剪贴板：已开启（客机可读写宿主机剪贴板）' : '剪贴板：已关闭');
     card.append(el('p', 'debian-card-facts', `${vm.cpu} 核 · ${vm.memory_gib} GiB 内存 · 已用 ${gib(vm.allocated_mib)} · ${clipText}`));
     card.append(networkLine(vm));
     const pl = passwordLine(vm);

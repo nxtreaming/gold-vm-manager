@@ -177,10 +177,20 @@ def _tigervnc_viewer() -> Path | None:
     return None
 
 
+def _effective_clipboard(status: dict, is_active: bool) -> bool | None:
+    if not is_active:
+        return None
+    val = status.get('clipboard_enabled')
+    return val if type(val) is bool else None
+
+
 def _open_tigervnc(viewer: Path, port: int, password: str, *, clipboard_enabled: bool = True) -> None:
     # TigerVNC's PasswordFile format is one obfuscated eight-byte DES block.
     # Pass it through an anonymous pipe, never a disk file, clipboard or argv.
     clip_flag = '1' if clipboard_enabled else '0'
+    clip_args = [f'-AcceptClipboard={clip_flag}', f'-SendClipboard={clip_flag}']
+    if clipboard_enabled:
+        clip_args.append('-MaxCutText=1048576')
     try:
         block = _vnc_des_obfuscate(password)
         read_fd, write_fd = os.pipe()
@@ -188,9 +198,7 @@ def _open_tigervnc(viewer: Path, port: int, password: str, *, clipboard_enabled:
             with os.fdopen(write_fd, 'wb') as writer:
                 writer.write(block)
             proc = subprocess.Popen(
-                [str(viewer), '-Shared',
-                 f'-AcceptClipboard={clip_flag}', f'-SendClipboard={clip_flag}',
-                 '-PasswordFile', '/dev/stdin', f'127.0.0.1::{port}'],
+                [str(viewer), '-Shared', *clip_args, '-PasswordFile', '/dev/stdin', f'127.0.0.1::{port}'],
                 stdin=reader, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 start_new_session=True,
             )
@@ -374,7 +382,11 @@ class DebianController:
                     last_err = '虚拟机运行锁或进程状态异常，已锁定删除与修改操作，请先核查进程'
 
                 clip_cfg = entry.get('clipboard_enabled', True) is not False
-                clip_eff = (status.get('clipboard_enabled', clip_cfg) is not False) if is_active else None
+                clip_eff = _effective_clipboard(status, is_active)
+                clip_guest_enforced = (
+                    status.get('clipboard_guest_enforced', True) is not False
+                    if is_active else None
+                )
                 vms.append({
                     'id': name,
                     'vm_id': vm_id,
@@ -392,6 +404,7 @@ class DebianController:
                     'vpn_summary': vpn_summary,
                     'clipboard_enabled': clip_cfg,
                     'clipboard_effective': clip_eff,
+                    'clipboard_guest_enforced': clip_guest_enforced,
                     'clipboard_locked': False,
                     'clipboard_locked_reason': None,
                     'network': {
@@ -829,7 +842,7 @@ class DebianController:
                 self.operations.pop(name, None)
         is_active = vm_state in ('starting', 'running', 'stopping')
         restart_required = is_active
-        clip_eff = (status.get('clipboard_enabled', True) is not False) if is_active else None
+        clip_eff = _effective_clipboard(status, is_active)
         msg = (
             '双向剪贴板已设为开机默认开启；当前运行中的虚拟机需重启后生效' if (enabled and restart_required)
             else '双向剪贴板已设为开机默认开启，下次启动自动生效' if enabled
@@ -1119,7 +1132,8 @@ class DebianController:
                     password = dreg.read_vnc_password(self.state_dir, vm_id)
                 except dreg.DebianRegistryError as exc:
                     raise DebianControllerError(str(exc), exc.code, exc.status) from None
-                eff_clip = status.get('clipboard_enabled', entry.get('clipboard_enabled', True)) is not False
+                clip_eff = _effective_clipboard(status, True)
+                eff_clip = clip_eff if clip_eff is not None else (entry.get('clipboard_enabled', True) is not False)
                 if eff_clip:
                     _open_tigervnc(viewer, vnc_port, password)
                 else:
@@ -1166,13 +1180,19 @@ class DebianController:
             'PYTHONNOUSERSITE': '1',
             'PYTHONDONTWRITEBYTECODE': '1',
         }
+        launcher_supports_no_clip = False
+        if not clipboard_enabled:
+            try:
+                launcher_supports_no_clip = '--no-clipboard' in launcher.read_text(encoding='utf-8', errors='ignore')
+            except OSError:
+                launcher_supports_no_clip = False
         status_reservation = {
             'version': 1,
             'vm_id': vm_id,
             'state': 'starting',
             'network_mode': network_mode,
             'network_protected': True,
-            'clipboard_enabled': bool(clipboard_enabled),
+            'clipboard_enabled': bool(clipboard_enabled) if (clipboard_enabled or launcher_supports_no_clip) else None,
             'launcher_pid': None,
             'vm_pid': None,
             'gvproxy_pid': None,
@@ -1189,8 +1209,8 @@ class DebianController:
             '--vm-id', vm_id,
             '--network-mode', network_mode,
         ]
-        # Default-on omits flag for backward compatibility with older launcher copies; only explicit off passes --no-clipboard.
-        if not clipboard_enabled:
+        # Default-on omits flag for backward compatibility with older launcher copies; only explicit off passes --no-clipboard if supported.
+        if not clipboard_enabled and launcher_supports_no_clip:
             argv.append('--no-clipboard')
         try:
             with logfile.open('x', encoding='utf-8') as log:

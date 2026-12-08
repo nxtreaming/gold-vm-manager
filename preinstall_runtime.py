@@ -655,6 +655,33 @@ def clipboard_policy(base, *, recovery=False, isolated=False):
         }
 
 
+def mark_isolated(base):
+    """Idempotently persist the host-only isolation.json marker; never removes it."""
+    staged = None
+    try:
+        base = _directory(base)
+        with _run_lock(base):
+            record = base / ISOLATION_NAME
+            if os.path.lexists(str(record)):
+                _need(is_isolated_environment(base), 'invalid-isolation-record')
+                return
+            staged = base / ('.' + ISOLATION_NAME + '-' + uuid.uuid4().hex)
+            _write(staged, _json(_ISOLATED_RECORD))
+            os.replace(str(staged), str(record))
+            staged = None
+            _sync(base)
+    except RuntimePreparationError:
+        raise
+    except Exception:
+        raise RuntimePreparationError('isolation-record-write-failed') from None
+    finally:
+        if staged is not None:
+            try:
+                os.unlink(str(staged))
+            except OSError:
+                pass
+
+
 def set_clipboard_shared(base, enabled, *, isolated=False):
     """Atomically toggle host-only clipboard.json while holding exclusive run.lock."""
     _need(type(enabled) is bool, 'invalid-clipboard-setting')
@@ -662,10 +689,21 @@ def set_clipboard_shared(base, enabled, *, isolated=False):
     try:
         base = _directory(base)
         with _run_lock(base):
+            for stale in base.glob('.' + CLIPBOARD_NAME + '-*'):
+                try:
+                    if not stale.is_symlink() and stale.is_file():
+                        stale.unlink()
+                except OSError:
+                    pass
             if enabled and (bool(isolated) or is_isolated_environment(base)):
                 raise RuntimePreparationError('isolated-clipboard-locked')
             record = base / CLIPBOARD_NAME
             _need(not os.path.islink(str(record)), 'symlink-path-refused')
+            if record.is_dir():
+                try:
+                    os.rmdir(str(record))
+                except OSError:
+                    raise RuntimePreparationError('clipboard-record-is-directory') from None
             staged = base / ('.' + CLIPBOARD_NAME + '-' + uuid.uuid4().hex)
             payload = _SHARED_CLIPBOARD if enabled else _DISABLED_CLIPBOARD
             _write(staged, _json(payload))
@@ -1010,17 +1048,16 @@ def authorize_backend_execution_bit(base, meta, *, acknowledged=False):
 
 
 def build_tart_command(base, meta, vm_name, network_fd, share_plan, no_graphics=False, recovery=False,
-                       *, first_setup=False):
+                       *, first_setup=False, isolated=False):
     _need(vm_name == meta['vm_name'], 'invalid-v2-launch-binding')
     # Tart's clipboard channel is a virtio console, not a network path; the
     # guest uses it only once the person has installed the agent there.
-    env_isolated = is_isolated_environment(base)
-    if env_isolated:
-        if clipboard_shared(base):
-            raise RuntimePreparationError('isolated-clipboard-conflict')
-        clipboard = ['--no-clipboard']
-    else:
-        clipboard = [] if not recovery and clipboard_shared(base) else ['--no-clipboard']
+    # Single source of truth: clipboard_policy() degrades corrupt non-isolated
+    # records safely to --no-clipboard (never bricking the VM), while still
+    # refusing explicit isolation conflicts.
+    policy = clipboard_policy(base, recovery=recovery, isolated=isolated)
+    _need(policy['warning'] != 'isolated-clipboard-conflict', 'isolated-clipboard-conflict')
+    clipboard = [] if policy['enabled'] else ['--no-clipboard']
     if first_setup:
         # Tart's own normal network for first setup only: no fenced NIC, no filter.
         _need(network_fd is None and not recovery, 'invalid-v2-launch-binding')

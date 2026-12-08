@@ -548,9 +548,10 @@ class RuntimeTests(unittest.TestCase):
                 record.write_bytes(raw)
                 with self.assertRaisesRegex(runtime.RuntimePreparationError, '^invalid-clipboard-record$'):
                     runtime.clipboard_shared(self.base)
-                with mock.patch.object(launcher, 'BASE', self.base), \
-                        self.assertRaisesRegex(runtime.RuntimePreparationError, '^invalid-clipboard-record$'):
-                    launcher.build_tart_command(self.name, 42, plan, environment=self.meta())
+                with mock.patch.object(launcher, 'BASE', self.base):
+                    # Corrupt non-isolated clipboard.json degrades safely to --no-clipboard instead of bricking launch.
+                    cmd = launcher.build_tart_command(self.name, 42, plan, environment=self.meta())
+                self.assertIn('--no-clipboard', cmd)
                 self.assertEqual(record.read_bytes(), raw)
         record.write_bytes(b'{"version":1,"clipboard":"shared"}')
         record.chmod(0o644)

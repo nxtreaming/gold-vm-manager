@@ -53,11 +53,11 @@ def checked_digest(path):
 
 
 def build_tart_command(vm_name, network_fd, share_plan, no_graphics=False, recovery=False, *, environment=None,
-                       first_setup=False):
+                       first_setup=False, isolated=False):
     if environment is not None and environment.get('version') in PROTECTED_VERSIONS:
         from preinstall_runtime import build_tart_command as build_v2
         return build_v2(BASE, environment, vm_name, network_fd, share_plan, no_graphics, recovery,
-                        first_setup=first_setup)
+                        first_setup=first_setup, isolated=isolated)
     if first_setup:
         raise RuntimeError('First-setup normal network is only for a preinstalled v2 environment')
     if share_plan is not None and any(s['name'].casefold() == 'setup' for s in share_plan.shares):

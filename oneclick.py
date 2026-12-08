@@ -164,7 +164,8 @@ mv -f "$TMP" "$DEST" || fail "复制 @AGENT@ 失败。"
   && /usr/bin/plutil -insert ProgramArguments.1 -string "--run-vdagent" "$PLIST.tmp" \
   && /usr/bin/plutil -insert LimitLoadToSessionType -string "Aqua" "$PLIST.tmp" \
   && /usr/bin/plutil -insert RunAtLoad -bool true "$PLIST.tmp" \
-  && /usr/bin/plutil -insert KeepAlive -bool true "$PLIST.tmp" \
+  && /usr/bin/plutil -insert KeepAlive -dictionary "$PLIST.tmp" \
+  && /usr/bin/plutil -insert KeepAlive.SuccessfulExit -bool false "$PLIST.tmp" \
   && /usr/bin/plutil -insert ThrottleInterval -integer 10 "$PLIST.tmp" \
   && /usr/bin/plutil -insert StandardOutPath -string "$LOG_DIR/agent.log" "$PLIST.tmp" \
   && /usr/bin/plutil -insert StandardErrorPath -string "$LOG_DIR/agent.log" "$PLIST.tmp" \

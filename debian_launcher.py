@@ -254,6 +254,25 @@ def _scan_serial_for_mihomo_failure(serial_log: Path, offset: int) -> tuple[int,
     return new_offset, None
 
 
+def _scan_serial_for_clipboard_unenforced(serial_log: Path, offset: int) -> tuple[int, bool]:
+    """Incrementally scan serial.log for GOLD_CLIPBOARD_UNENFORCED markers."""
+    try:
+        fd = os.open(str(serial_log), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return offset, False
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size <= offset:
+            return offset, False
+        os.lseek(fd, offset, os.SEEK_SET)
+        chunk = os.read(fd, 65536)
+        new_offset = offset + len(chunk)
+    finally:
+        os.close(fd)
+    text = chunk.decode('utf-8', errors='replace')
+    return new_offset, ('GOLD_CLIPBOARD_UNENFORCED' in text)
+
+
 def _probe_rfb(port: int, timeout: float = 0.8) -> str | None:
     try:
         with socket.create_connection(('127.0.0.1', port), timeout=timeout) as sock:
@@ -476,6 +495,14 @@ CONFIG
   mkdir -p "$CLIP_DIR" 2>/dev/null || CLIP_DIR="$HOME/.cache/gold-clipboard"
   mkdir -p "$CLIP_DIR" 2>/dev/null || true
   chmod 0700 "$CLIP_DIR" 2>/dev/null || true
+  clip_state() {{
+    printf "{{\\"mode\\":\\"%s\\",\\"reason\\":\\"%s\\",\\"daemon\\":\\"%s\\"}}\\n" "$1" "$2" "$3" \
+      > "$CLIP_DIR/state.json.tmp" 2>/dev/null \
+      && mv -f "$CLIP_DIR/state.json.tmp" "$CLIP_DIR/state.json" 2>/dev/null || true
+  }}
+  has_param() {{
+    printf "%s" "$1" | grep -Eqi "(^|[^A-Za-z])$2([^A-Za-z]|\\$)"
+  }}
   pkill -x -u "$(id -u)" vncconfig 2>/dev/null || true
   for _w in 1 2 3 4 5 6 7 8 9 10; do
     pgrep -x -u "$(id -u)" vncconfig >/dev/null 2>&1 || break
@@ -483,23 +510,42 @@ CONFIG
   done
   XVNC_HELP="$(Xtigervnc -help 2>&1 || true)"
   XVNC_CLIP_ARGS=""
-  if printf '%s' "$XVNC_HELP" | grep -q -- '-AcceptCutText'; then
+  XVNC_LOCK_ARGS=""
+  CLIP_DAEMON="none"
+  if has_param "$XVNC_HELP" AcceptCutText; then
     XVNC_CLIP_ARGS="$XVNC_CLIP_ARGS -AcceptCutText=$CLIP_ENABLED"
   fi
-  if printf '%s' "$XVNC_HELP" | grep -q -- '-SendCutText'; then
+  if has_param "$XVNC_HELP" SendCutText; then
     XVNC_CLIP_ARGS="$XVNC_CLIP_ARGS -SendCutText=$CLIP_ENABLED"
   fi
-  if [ "$CLIP_ENABLED" = "1" ] && printf '%s' "$XVNC_HELP" | grep -q -- '-MaxCutText'; then
-    XVNC_CLIP_ARGS="$XVNC_CLIP_ARGS -MaxCutText=1048576"
+  if [ "$CLIP_ENABLED" = "1" ]; then
+    if has_param "$XVNC_HELP" MaxCutText; then
+      XVNC_CLIP_ARGS="$XVNC_CLIP_ARGS -MaxCutText=1048576"
+    fi
+    if has_param "$XVNC_HELP" SendPrimary; then
+      XVNC_CLIP_ARGS="$XVNC_CLIP_ARGS -SetPrimary=1 -SendPrimary=0"
+      CLIP_DAEMON="server"
+    elif command -v vncconfig >/dev/null 2>&1 && has_param "$(vncconfig -help 2>&1 || true)" SendPrimary; then
+      CLIP_DAEMON="vncconfig"
+    fi
+  else
+    if has_param "$XVNC_HELP" AllowOverride; then
+      XVNC_LOCK_ARGS="-AllowOverride=desktop"
+    fi
   fi
   XVNC_DEGRADED=0
   # shellcheck disable=SC2086
-  Xtigervnc :1 -SecurityTypes VncAuth -PasswordFile "$HOME/.vnc/passwd" -BlacklistThreshold=0 -localhost no -geometry 1440x900 -dpi 96 $XVNC_CLIP_ARGS >/tmp/vnc.log 2>&1 &
+  Xtigervnc :1 -SecurityTypes VncAuth -PasswordFile "$HOME/.vnc/passwd" -BlacklistThreshold=0 -localhost no -geometry 1440x900 -dpi 96 $XVNC_CLIP_ARGS $XVNC_LOCK_ARGS >/tmp/vnc.log 2>&1 &
   XVNC_PID=$!
   sleep 1.2
-  if ! kill -0 "$XVNC_PID" 2>/dev/null && [ -n "$XVNC_CLIP_ARGS" ]; then
+  if ! kill -0 "$XVNC_PID" 2>/dev/null && [ -n "$XVNC_CLIP_ARGS$XVNC_LOCK_ARGS" ]; then
     XVNC_DEGRADED=1
-    printf '{{"mode":"degraded","reason":"clipboard_args_rejected"}}\n' > "$CLIP_DIR/state.json" 2>/dev/null || true
+    if [ "$CLIP_ENABLED" = "0" ]; then
+      clip_state disabled_unenforced clipboard_args_rejected none
+      echo "GOLD_CLIPBOARD_UNENFORCED" > /dev/hvc0 2>/dev/null || true
+    else
+      clip_state degraded clipboard_args_rejected "$CLIP_DAEMON"
+    fi
     Xtigervnc :1 -SecurityTypes VncAuth -PasswordFile "$HOME/.vnc/passwd" -BlacklistThreshold=0 -localhost no -geometry 1440x900 -dpi 96 >/tmp/vnc.log 2>&1 &
     XVNC_PID=$!
     sleep 1.2
@@ -510,32 +556,48 @@ CONFIG
   openbox >/tmp/openbox.log 2>&1 &
   sleep 0.8
   if [ "$CLIP_ENABLED" = "1" ]; then
-    if command -v vncconfig >/dev/null 2>&1; then
+    if [ "$CLIP_DAEMON" = "vncconfig" ]; then
       (
         for _x in $(seq 1 30); do
           xset q >/dev/null 2>&1 && break
           sleep 0.5
         done
         if [ "$XVNC_DEGRADED" = "1" ]; then
-          printf '{{"mode":"degraded","reason":"clipboard_args_rejected","daemon":"vncconfig"}}\n' > "$CLIP_DIR/state.json" 2>/dev/null || true
+          clip_state degraded clipboard_args_rejected vncconfig
         else
-          printf '{{"mode":"enabled","daemon":"vncconfig"}}\n' > "$CLIP_DIR/state.json" 2>/dev/null || true
+          clip_state enabled "" vncconfig
         fi
         _restarts=0
         while kill -0 "$XVNC_PID" 2>/dev/null && [ "$_restarts" -lt 10 ]; do
-          vncconfig -nowin -SetPrimary=1 -SendPrimary=0 >>"$CLIP_DIR/vncconfig.log" 2>&1 || true
-          _restarts=$((_restarts + 1))
-          if [ -f "$CLIP_DIR/vncconfig.log" ] && [ "$(wc -c < "$CLIP_DIR/vncconfig.log" 2>/dev/null || echo 0)" -gt 65536 ]; then
-            tail -c 16384 "$CLIP_DIR/vncconfig.log" > "$CLIP_DIR/vncconfig.log.tmp" 2>/dev/null && mv -f "$CLIP_DIR/vncconfig.log.tmp" "$CLIP_DIR/vncconfig.log" 2>/dev/null || true
+          _t0=$(date +%s 2>/dev/null || echo 0)
+          vncconfig -nowin -SetPrimary=1 -SendPrimary=0 2>&1 | tail -c 16384 > "$CLIP_DIR/vncconfig.log.new" || true
+          mv -f "$CLIP_DIR/vncconfig.log.new" "$CLIP_DIR/vncconfig.log" 2>/dev/null || true
+          _t1=$(date +%s 2>/dev/null || echo 0)
+          if [ $((_t1 - _t0)) -ge 60 ]; then
+            _restarts=0
+          else
+            _restarts=$((_restarts + 1))
           fi
           sleep 2
         done
+        if kill -0 "$XVNC_PID" 2>/dev/null; then
+          clip_state daemon_gave_up vncconfig_exited vncconfig
+        fi
       ) >/dev/null 2>&1 &
     elif [ "$XVNC_DEGRADED" != "1" ]; then
-      printf '{{"mode":"enabled_no_daemon","daemon":null}}\n' > "$CLIP_DIR/state.json" 2>/dev/null || true
+      if [ -z "$XVNC_CLIP_ARGS" ]; then
+        clip_state enabled_unprobed clipboard_args_unprobed "$CLIP_DAEMON"
+      else
+        clip_state enabled "" "$CLIP_DAEMON"
+      fi
     fi
   elif [ "$XVNC_DEGRADED" != "1" ]; then
-    printf '{{"mode":"disabled","daemon":null}}\n' > "$CLIP_DIR/state.json" 2>/dev/null || true
+    if [ -z "$XVNC_CLIP_ARGS" ]; then
+      clip_state disabled_unenforced clipboard_args_unprobed none
+      echo "GOLD_CLIPBOARD_UNENFORCED" > /dev/hvc0 2>/dev/null || true
+    else
+      clip_state disabled "" none
+    fi
   fi
   tint2 >/tmp/tint2.log 2>&1 &
   ime_wait=0
@@ -936,7 +998,9 @@ def run_vm(
         t_start = last_status_flush
         last_port_check = t_start
         last_serial_check = t_start
+        last_clip_serial_check = t_start
         serial_offset = 0
+        clip_serial_offset = 0
         vm_ready = False
         backend_dead = False
         backend_error: str | None = None
@@ -1029,6 +1093,19 @@ def run_vm(
                 if mihomo_err is not None:
                     status['mihomo_failed'] = True
                     status['mihomo_error'] = mihomo_err
+                    status['packet_stats'] = policy.snapshot()
+                    _write_status(vdir, status)
+                    last_status_flush = now
+
+            if (
+                not eff_clip
+                and status.get('clipboard_guest_enforced', True)
+                and (now - last_clip_serial_check >= 2.0)
+            ):
+                last_clip_serial_check = now
+                clip_serial_offset, clip_unenforced = _scan_serial_for_clipboard_unenforced(serial_log, clip_serial_offset)
+                if clip_unenforced:
+                    status['clipboard_guest_enforced'] = False
                     status['packet_stats'] = policy.snapshot()
                     _write_status(vdir, status)
                     last_status_flush = now
