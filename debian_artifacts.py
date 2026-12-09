@@ -29,7 +29,7 @@ import urllib.request
 import uuid
 
 _HEX_RE = re.compile(r'^[0-9a-f]+$')
-USER_AGENT = 'GoldVMManager/1.7.13'
+USER_AGENT = 'GoldVMManager/1.7.14'
 
 import diagnostics as diag
 import managed_registry as registry
@@ -563,8 +563,35 @@ def helper_receipt_path(build_dir: Path) -> Path:
     return build_dir / (HELPER_NAME + '.receipt.json')
 
 
-def ensure_helper_binary(source_dir: Path, build_dir: Path) -> Path:
-    """Compile and ad-hoc sign GoldDebianVM.swift with Virtualization entitlement."""
+_HELPER_COMPILE_FLAGS = ('-swift-version', '5', '-O', '-target', 'arm64-apple-macos14.0', '-framework', 'Foundation', '-framework', 'Virtualization')
+_HELPER_COMPILE_ARGS_SHA256 = hashlib.sha256(' '.join(_HELPER_COMPILE_FLAGS).encode('utf-8')).hexdigest()
+
+
+def resolve_disk_cache_override() -> str | None:
+    """Optional emergency rollback switch via GVM_DEBIAN_DISK_CACHE=cached|automatic."""
+    raw = os.environ.get('GVM_DEBIAN_DISK_CACHE', '').strip().lower()
+    if not raw:
+        return None
+    if raw in ('cached', 'automatic'):
+        return raw
+    raise DebianArtifactError('invalid_disk_cache_mode', f'无效的 GVM_DEBIAN_DISK_CACHE 取值：{raw}（仅支持 cached 或 automatic）')
+
+
+def ensure_helper_binary(
+    source_dir: Path,
+    build_dir: Path,
+    *,
+    allow_stale_fallback: bool = False,
+    fallback_notice: list[str] | None = None,
+) -> Path:
+    """Compile and ad-hoc sign GoldDebianVM.swift with Virtualization entitlement.
+
+    Uses a build directory file lock + atomic os.replace so concurrent VM launches
+    compile only once and never overwrite an in-use signed binary in place.
+    When `allow_stale_fallback=True` (existing VM start), a compile failure caused
+    by missing/broken Xcode CLT falls back to an intact previously-verified binary
+    with an explicit warning; golden image builds keep fail-closed (`False`).
+    """
     source_dir = registry.safe_path(Path(source_dir), must_exist=True)
     build_dir = Path(build_dir)
     registry.private_dir(build_dir.parent)
@@ -577,53 +604,99 @@ def ensure_helper_binary(source_dir: Path, build_dir: Path) -> Path:
 
     binary = build_dir / HELPER_NAME
     receipt_file = helper_receipt_path(build_dir)
-    if binary.is_file() and not binary.is_symlink() and receipt_file.is_file():
+
+    def _valid_existing(*, require_current: bool) -> bool:
+        if not (binary.is_file() and not binary.is_symlink() and receipt_file.is_file()):
+            return False
         try:
             receipt = registry.read_private(receipt_file)
-            if (isinstance(receipt, dict)
-                    and receipt.get('source_sha256') == src_sha
-                    and receipt.get('entitlements_sha256') == ent_sha
-                    and receipt.get('binary_sha256') == sha256_file(binary)):
-                _verify_regular_owned(binary, executable=True)
-                return binary
+            if not isinstance(receipt, dict):
+                return False
+            if receipt.get('entitlements_sha256') != ent_sha:
+                return False
+            if receipt.get('binary_sha256') != sha256_file(binary):
+                return False
+            if require_current:
+                if receipt.get('source_sha256') != src_sha:
+                    return False
+                if receipt.get('compile_args_sha256') != _HELPER_COMPILE_ARGS_SHA256:
+                    return False
+            _verify_regular_owned(binary, executable=True)
+            return True
         except (ValueError, OSError, DebianArtifactError):
-            pass
+            return False
 
-    fd, tmp_name = tempfile.mkstemp(prefix='.GoldDebianVM-', dir=str(build_dir))
-    os.close(fd)
-    tmp_bin = Path(tmp_name)
-    try:
-        compile_res = subprocess.run(
-            ['/usr/bin/swiftc', '-swift-version', '5', '-O', '-target', 'arm64-apple-macos14.0',
-             str(src), '-framework', 'Foundation', '-framework', 'Virtualization', '-o', str(tmp_bin)],
-            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=180, check=False,
-        )
-        if compile_res.returncode != 0:
-            raise DebianArtifactError('swift_compile_failed', '无法编译原生 Debian 虚拟化引擎 GoldDebianVM')
-        sign_res = subprocess.run(
-            ['/usr/bin/codesign', '--force', '--sign', '-', '--entitlements', str(ent), str(tmp_bin)],
-            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30, check=False,
-        )
-        if sign_res.returncode != 0:
-            raise DebianArtifactError('codesign_failed', '无法为 GoldDebianVM 签署 Virtualization 权限')
-        os.chmod(tmp_bin, 0o700)
-        os.replace(str(tmp_bin), str(binary))
-        registry.sync_directory(build_dir)
-        receipt_data = {
-            'version': 1,
-            'helper': HELPER_NAME,
-            'source_sha256': src_sha,
-            'entitlements_sha256': ent_sha,
-            'binary_sha256': sha256_file(binary),
-        }
-        registry.write_private(receipt_file, receipt_data)
+    if _valid_existing(require_current=True):
         return binary
-    finally:
-        if tmp_bin.exists():
+
+    lock_path = build_dir / f'.{HELPER_NAME}.build.lock'
+    with pcompat.file_lock(lock_path, blocking=True):
+        if _valid_existing(require_current=True):
+            return binary
+
+        fd, tmp_name = tempfile.mkstemp(prefix='.GoldDebianVM-', dir=str(build_dir))
+        os.close(fd)
+        tmp_bin = Path(tmp_name)
+        try:
             try:
-                tmp_bin.unlink()
-            except OSError:
-                pass
+                compile_res = subprocess.run(
+                    ['/usr/bin/swiftc', '-swift-version', '5', '-O', '-target', 'arm64-apple-macos14.0',
+                     str(src), '-framework', 'Foundation', '-framework', 'Virtualization', '-o', str(tmp_bin)],
+                    stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=180, check=False,
+                )
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                compile_res = None
+                compile_err = type(exc).__name__
+            else:
+                compile_err = f'exit={compile_res.returncode}' if compile_res.returncode != 0 else ''
+
+            if compile_res is None or compile_res.returncode != 0:
+                if allow_stale_fallback and _valid_existing(require_current=False):
+                    msg = f'stale_helper_binary_fallback: swiftc 不可用或失败（{compile_err}），已回退使用上一版已验签 GoldDebianVM 启动存量虚拟机；请运行 xcode-select --install 恢复自动更新'
+                    print(f'[debian_artifacts] WARNING: {msg}', file=sys.stderr, flush=True)
+                    if fallback_notice is not None:
+                        fallback_notice.append(msg)
+                    return binary
+                raise DebianArtifactError(
+                    'swift_compile_failed',
+                    '无法编译原生 Debian 虚拟化引擎 GoldDebianVM；若刚升级 macOS，请先在终端运行 xcode-select --install 后重试',
+                )
+
+            try:
+                sign_res = subprocess.run(
+                    ['/usr/bin/codesign', '--force', '--sign', '-', '--entitlements', str(ent), str(tmp_bin)],
+                    stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30, check=False,
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                sign_res = None
+            if sign_res is None or sign_res.returncode != 0:
+                if allow_stale_fallback and _valid_existing(require_current=False):
+                    msg = 'stale_helper_binary_fallback: codesign 失败，已回退使用上一版已验签 GoldDebianVM 启动存量虚拟机'
+                    print(f'[debian_artifacts] WARNING: {msg}', file=sys.stderr, flush=True)
+                    if fallback_notice is not None:
+                        fallback_notice.append(msg)
+                    return binary
+                raise DebianArtifactError('codesign_failed', '无法为 GoldDebianVM 签署 Virtualization 权限')
+
+            os.chmod(tmp_bin, 0o700)
+            os.replace(str(tmp_bin), str(binary))
+            registry.sync_directory(build_dir)
+            receipt_data = {
+                'version': 2,
+                'helper': HELPER_NAME,
+                'source_sha256': src_sha,
+                'entitlements_sha256': ent_sha,
+                'compile_args_sha256': _HELPER_COMPILE_ARGS_SHA256,
+                'binary_sha256': sha256_file(binary),
+            }
+            registry.write_private(receipt_file, receipt_data)
+            return binary
+        finally:
+            if tmp_bin.exists():
+                try:
+                    tmp_bin.unlink()
+                except OSError:
+                    pass
 
 
 _GVPROXY_VERIFY_CACHE_LOCK = threading.Lock()

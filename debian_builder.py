@@ -441,14 +441,25 @@ def _cleanup_stale_builder_dirs(work_base: Path, *, exclude: Path | None = None)
     return removed
 
 
+_ALLOWED_MIRROR_EFFECTIVE = frozenset(('official', 'active', 'inactive', 'fallback'))
+
+
+def _sanitize_mirror_effective(raw: str | None) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    val = raw.strip()
+    return val if val in _ALLOWED_MIRROR_EFFECTIVE else None
+
+
 def _preserve_failure_logs(state_dir: Path, work: Path, gvm_out: Path | None, job_id: str) -> list[Path]:
-    """Copy up to 1 MiB (tail) of build/serial/gvproxy logs to STATE_DIR/logs with private perms."""
+    """Copy up to 1 MiB (tail) of build/kernel/serial/gvproxy logs to STATE_DIR/logs with private perms."""
     logs_dir = Path(state_dir) / 'logs'
     registry.private_dir(logs_dir)
     safe_job = ''.join(c for c in str(job_id)[:24] if c.isalnum() or c in '-_') or 'build'
     sources: list[tuple[str, Path]] = []
     if gvm_out is not None:
         sources.append(('build.log', gvm_out / 'build.log'))
+        sources.append(('kernel.log', gvm_out / 'kernel.log'))
     sources.extend([
         ('serial.log', work / 'serial.log'),
         ('gvproxy.log', work / 'gvproxy.log'),
@@ -560,6 +571,7 @@ def _report_progress(
     error: str | None = None,
     packet_stats: dict | None = None,
     apt_mirror: str | None = None,
+    apt_mirror_effective: str | None = None,
     proxy_port_configured: bool | None = None,
 ) -> None:
     if status_file is None:
@@ -579,6 +591,9 @@ def _report_progress(
         payload['packet_stats'] = packet_stats
     if apt_mirror is not None:
         payload['apt_mirror'] = apt_mirror
+    eff = _sanitize_mirror_effective(apt_mirror_effective)
+    if eff is not None:
+        payload['apt_mirror_effective'] = eff
     if proxy_port_configured is not None:
         payload['proxy_port_configured'] = bool(proxy_port_configured)
     registry.write_private(status_file, payload)
@@ -862,6 +877,70 @@ def _build_builder_script(
         f"  {' '.join(artifacts.PINYIN_PACKAGES)}{extra_pkgs} chromium xdg-utils fonts-liberation fonts-dejavu-core fonts-noto-cjk \\\n"
         "  libnss3 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 libgbm1 libasound2t64 libgtk-3-0"
     )
+    dmesg_helper = (
+        '_gvm_format_dmesg() {\n'
+        '  local _raw _cnt _p="${1:-}"\n'
+        '  _raw="$(timeout -k 2 3 dmesg -T -l err,crit,alert,emerg 2>/dev/null || true)"\n'
+        '  [ -z "$_raw" ] && return 0\n'
+        '  printf \'%s--- guest kernel messages (err+), may be unrelated ---\\n\' "$_p"\n'
+        '  _cnt="$(printf \'%s\\n\' "$_raw" | wc -l | tr -d \'[:space:]\')"\n'
+        '  if [ "${_cnt:-0}" -le 30 ]; then\n'
+        '    printf \'%s\\n\' "$_raw" | cut -c 1-300 | sed "s/^/${_p}/"\n'
+        '  else\n'
+        '    printf \'%s\\n\' "$_raw" | head -n 10 | cut -c 1-300 | sed "s/^/${_p}/"\n'
+        '    printf \'%s... (%s lines omitted) ...\\n\' "$_p" "$((_cnt - 30))"\n'
+        '    printf \'%s\\n\' "$_raw" | tail -n 20 | cut -c 1-300 | sed "s/^/${_p}/"\n'
+        '  fi\n'
+        '}\n'
+        '_gvm_start_sysrq_watchdog() {\n'
+        '  local _wd_secs="${1:-15}"\n'
+        '  (\n'
+        '    set +eu\n'
+        '    if [ "${BASH_VERSINFO[0]:-0}" -ge 4 ]; then\n'
+        '      eval \'coproc _gvm_wd_p { read -r _ || true; }; read -t "$_wd_secs" -u "${_gvm_wd_p[0]}" || true\'\n'
+        '    else\n'
+        '      sleep "$_wd_secs" 2>/dev/null || true\n'
+        '    fi\n'
+        '    echo 1 > /proc/sys/kernel/sysrq 2>/dev/null || true\n'
+        '    echo o > /proc/sysrq-trigger 2>/dev/null || true\n'
+        '  ) </dev/null >/dev/null 2>&1 &\n'
+        '}\n'
+        '_gvm_rootfs_healthy() {\n'
+        '  local _dev _mnt _fs _opts _rest _rw_ok=0 _ec_found=0 _ec_f _ec_val\n'
+        '  while read -r _dev _mnt _fs _opts _rest; do\n'
+        '    if [ "$_mnt" = "/" ]; then\n'
+        '      case ",$_opts," in\n'
+        '        *,rw,*) _rw_ok=1 ;;\n'
+        '      esac\n'
+        '    fi\n'
+        '  done < /proc/mounts\n'
+        '  [ "$_rw_ok" -eq 1 ] || { echo "ERROR: root filesystem is not mounted rw" >&2; return 1; }\n'
+        '  for _ec_f in /sys/fs/ext4/*/errors_count; do\n'
+        '    [ -f "$_ec_f" ] || continue\n'
+        '    _ec_found=1\n'
+        '    _ec_val="$(cat "$_ec_f" 2>/dev/null | tr -d \'[:space:]\')"\n'
+        '    if [ "$_ec_val" != "0" ]; then\n'
+        '      echo "ERROR: ext4 errors_count non-zero ($_ec_f=$_ec_val)" >&2\n'
+        '      return 1\n'
+        '    fi\n'
+        '  done\n'
+        '  [ "$_ec_found" -eq 1 ] || { echo "ERROR: no /sys/fs/ext4/*/errors_count found" >&2; return 1; }\n'
+        '  return 0\n'
+        '}\n'
+        '_gvm_integrity_gate() {\n'
+        '  _gvm_rootfs_healthy || return 1\n'
+        '  local _dmesg_out\n'
+        '  if ! _dmesg_out="$(dmesg -l err,crit,alert,emerg 2>&1)"; then\n'
+        '    echo "ERROR: dmesg failed during build integrity gate" >&2\n'
+        '    return 1\n'
+        '  fi\n'
+        '  if printf \'%s\\n\' "$_dmesg_out" | grep -qE \'EXT4-fs error|Remounting filesystem read-only|Aborting journal|Buffer I/O error|critical medium error|critical target error|I/O error, dev\'; then\n'
+        '    echo "ERROR: kernel block/ext4 error detected during build integrity gate" >&2\n'
+        '    return 1\n'
+        '  fi\n'
+        '  return 0\n'
+        '}\n'
+    )
     if use_serial_markers:
         if not build_nonce or not re.fullmatch(r'[0-9a-f]{16,64}', build_nonce):
             raise ValueError('build_nonce must be a 16..64 char lowercase hex token for serial markers')
@@ -869,12 +948,31 @@ def _build_builder_script(
             f'BUILD_NONCE="{build_nonce}"\n'
             'exec > >(tee /dev/ttyS0) 2>&1\n'
             'stage=setup\n'
-            'trap \'rc=$?; set +e; if ((rc)); then printf "\\nGVM_FAILED=%s %s %s\\n" "$BUILD_NONCE" "$stage" "$rc" > /dev/ttyS0; sync; poweroff -ff 2>/dev/null || { echo 1 > /proc/sys/kernel/sysrq 2>/dev/null; echo o > /proc/sysrq-trigger 2>/dev/null; }; fi\' EXIT\n'
+            f'{dmesg_helper}'
+            'gvm_on_exit() {\n'
+            '  local rc=$?\n'
+            '  set +eu\n'
+            '  set +o pipefail\n'
+            '  if [ "$rc" -eq 0 ]; then\n'
+            '    return 0\n'
+            '  fi\n'
+            '  printf \'\\nGVM_FAILED=%s %s %s\\n\' "$BUILD_NONCE" "${stage:-unknown}" "$rc" >> /dev/ttyS0 2>/dev/null || true\n'
+            '  _gvm_start_sysrq_watchdog 15\n'
+            '  _gvm_format_dmesg "| " >> /dev/ttyS0 2>/dev/null || true\n'
+            '  exec >&- 2>&- || true\n'
+            '  sleep 1 2>/dev/null || true\n'
+            '  sync 2>/dev/null || true\n'
+            '  poweroff -ff 2>/dev/null || { echo 1 > /proc/sys/kernel/sysrq 2>/dev/null; echo o > /proc/sysrq-trigger 2>/dev/null; }\n'
+            '}\n'
+            'trap gvm_on_exit EXIT\n'
             'emit_step() { printf "\\nGVM_STEP=%s\\n" "$1" > /dev/ttyS0; }\n'
             'emit_apt() { printf "\\nGVM_APT=%s %s %s\\n" "$1" "$2" "$3" > /dev/ttyS0; }\n'
+            'emit_mirror_state() { printf "\\nGVM_MIRROR_STATE=%s %s\\n" "$BUILD_NONCE" "$1" > /dev/ttyS0; }\n'
         )
         emit_ok_final = (
+            'if timeout 60 fstrim -v / 2>&1; then echo "fstrim: ok"; else echo "fstrim: skipped/failed (non-fatal)"; fi\n'
             'sync\n'
+            '_gvm_integrity_gate\n'
             '_ok_tok="$(printf \'%s:BUILD_OK\' "$BUILD_NONCE" | sha256sum | awk \'{print $1}\')"\n'
             'printf "\\nGVM_BUILD_OK=%s\\n" "${_ok_tok}" > /dev/ttyS0\n'
             'sync\n'
@@ -891,17 +989,41 @@ def _build_builder_script(
     else:
         setup_io = (
             'stage=setup\n'
-            'trap \'rc=$?; set +e; if ((rc)); then echo "$stage $rc" > /mnt/gvm-out/failed.tmp 2>/dev/null && mv /mnt/gvm-out/failed.tmp /mnt/gvm-out/failed 2>/dev/null; sync; poweroff -ff 2>/dev/null || { echo 1 > /proc/sys/kernel/sysrq 2>/dev/null; echo o > /proc/sysrq-trigger 2>/dev/null; }; fi\' EXIT\n'
+            f'{dmesg_helper}'
+            'gvm_on_exit() {\n'
+            '  local rc=$?\n'
+            '  set +eu\n'
+            '  set +o pipefail\n'
+            '  if [ "$rc" -eq 0 ]; then\n'
+            '    return 0\n'
+            '  fi\n'
+            '  printf \'%s %s\\n\' "${stage:-unknown}" "$rc" > /mnt/gvm-out/failed 2>/dev/null || true\n'
+            '  _gvm_start_sysrq_watchdog 15\n'
+            '  _gvm_format_dmesg "" > /mnt/gvm-out/kernel.log 2>/dev/null || true\n'
+            '  _gvm_format_dmesg "" >> /dev/hvc0 2>/dev/null || true\n'
+            '  exec >&- 2>&- || true\n'
+            '  sleep 1 2>/dev/null || true\n'
+            '  sync 2>/dev/null || true\n'
+            '  poweroff -ff 2>/dev/null || { echo 1 > /proc/sys/kernel/sysrq 2>/dev/null; echo o > /proc/sysrq-trigger 2>/dev/null; }\n'
+            '}\n'
+            'trap gvm_on_exit EXIT\n'
             'mkdir -p /mnt/gvm-out\n'
             'mount -t virtiofs gvm-out /mnt/gvm-out\n'
             'exec > >(tee /mnt/gvm-out/build.log /dev/hvc0) 2>&1\n'
             'emit_step() { echo "STEP=$1" > /mnt/gvm-out/step.txt; }\n'
             'emit_apt() { echo "$1 $2 $3" > /mnt/gvm-out/apt.tmp 2>/dev/null && mv /mnt/gvm-out/apt.tmp /mnt/gvm-out/apt 2>/dev/null; }\n'
+            'emit_mirror_state() { printf \'%s\\n\' "$1" > /mnt/gvm-out/mirror-state.txt 2>/dev/null || true; }\n'
         )
-        emit_ok_final = 'sync\necho "OK" > /mnt/gvm-out/BUILD_OK\nsync\n'
+        emit_ok_final = (
+            'if timeout 60 fstrim -v / 2>&1; then echo "fstrim: ok"; else echo "fstrim: skipped/failed (non-fatal)"; fi\n'
+            'sync\n'
+            '_gvm_integrity_gate\n'
+            'echo "OK" > /mnt/gvm-out/BUILD_OK\n'
+            'sync\n'
+        )
         davfs_cleanup = ''
 
-    mirror_setup = ''
+    mirror_setup = 'emit_mirror_state official\n'
     mirror_restore = ''
     mirror_verify = ''
     gui_install_block = (
@@ -939,32 +1061,49 @@ def _build_builder_script(
             '  fi\n'
             '  rm -f /etc/apt/apt.conf.d/79gold-mirror-direct\n'
             '}\n'
-            'if [ -f /etc/apt/mirrors/debian.list ] && [ -f /etc/apt/mirrors/debian-security.list ] && grep -q "mirror+file:/etc/apt/mirrors/debian.list" /etc/apt/sources.list.d/debian.sources 2>/dev/null; then\n'
+            '_clean_sources="$(sed \'s/#.*//\' /etc/apt/sources.list.d/debian.sources 2>/dev/null || true)"\n'
+            '_has_main_mirror=0\n'
+            '_has_sec_mirror=0\n'
+            'if printf \'%s\\n\' "$_clean_sources" | grep -qE \'^[[:space:]]*URIs:[[:space:]]*mirror[+]file:(/|///)etc/apt/mirrors/debian[.]list([[:space:]]|$)\'; then _has_main_mirror=1; fi\n'
+            'if printf \'%s\\n\' "$_clean_sources" | grep -qE \'^[[:space:]]*URIs:[[:space:]]*mirror[+]file:(/|///)etc/apt/mirrors/debian-security[.]list([[:space:]]|$)\'; then _has_sec_mirror=1; fi\n'
+            'if [ -f /etc/apt/mirrors/debian.list ] && [ -f /etc/apt/mirrors/debian-security.list ] && [ "$_has_main_mirror" -eq 1 ] && [ "$_has_sec_mirror" -eq 1 ]; then\n'
             '  mkdir -p /root/.gold-apt-mirrors.orig\n'
-            '  cp -a /etc/apt/mirrors/debian.list /root/.gold-apt-mirrors.orig/debian.list\n'
-            '  cp -a /etc/apt/mirrors/debian-security.list /root/.gold-apt-mirrors.orig/debian-security.list\n'
+            '  [ -f /root/.gold-apt-mirrors.orig/debian.list ] || cp -a /etc/apt/mirrors/debian.list /root/.gold-apt-mirrors.orig/debian.list\n'
+            '  [ -f /root/.gold-apt-mirrors.orig/debian-security.list ] || cp -a /etc/apt/mirrors/debian-security.list /root/.gold-apt-mirrors.orig/debian-security.list\n'
             f"  printf 'https://{mirror_host}/debian\\tpriority:1\\nhttps://deb.debian.org/debian\\tpriority:2\\n' > /etc/apt/mirrors/debian.list\n"
             f"  printf 'https://{mirror_host}/debian-security\\tpriority:1\\nhttps://deb.debian.org/debian-security\\tpriority:2\\n' > /etc/apt/mirrors/debian-security.list\n"
             '  MIRROR_ACTIVE=1\n'
+            '  emit_mirror_state active\n'
             f'{direct_block}'
             'else\n'
-            '  echo "WARNING: /etc/apt/mirrors/*.list unavailable; continuing with official Debian mirrors" >&2\n'
+            '  _miss=""\n'
+            '  [ -f /etc/apt/mirrors/debian.list ] || _miss="${_miss} missing:/etc/apt/mirrors/debian.list"\n'
+            '  [ -f /etc/apt/mirrors/debian-security.list ] || _miss="${_miss} missing:/etc/apt/mirrors/debian-security.list"\n'
+            '  [ "$_has_main_mirror" -eq 1 ] || _miss="${_miss} debian.sources-no-main-mirror-uri"\n'
+            '  [ "$_has_sec_mirror" -eq 1 ] || _miss="${_miss} debian.sources-no-security-mirror-uri"\n'
+            '  echo "WARNING: APT mirror preconditions failed (${_miss# }); continuing with official Debian mirrors" >&2\n'
+            '  emit_mirror_state inactive\n'
             'fi\n\n'
         )
         gui_install_block = (
             'if [ "$MIRROR_ACTIVE" -eq 1 ]; then\n'
-            '  if ! (apt-get -o Acquire::Retries=2 update -y && install_packages -o Acquire::Retries=2 --no-install-recommends \\\n'
+            '  if ! ((for _i in 1 2 3; do apt-get -o Acquire::Retries=2 update -y && break || { rc=$?; [ "$_i" -eq 3 ] && exit "$rc"; sleep 3; }; done) && install_packages -o Acquire::Retries=2 --no-install-recommends \\\n'
             f'{gui_pkgs}); then\n'
+            '    if ! _gvm_rootfs_healthy; then\n'
+            '      echo "ERROR: root filesystem unhealthy after APT failure; aborting without official fallback" >&2\n'
+            '      exit 1\n'
+            '    fi\n'
             '    echo "Mirror APT failed, falling back to official Debian mirrors" >&2\n'
+            '    emit_mirror_state fallback\n'
             '    restore_official_mirrors\n'
             '    dpkg --configure -a || true\n'
             '    rm -rf /var/lib/apt/lists/*\n'
-            '    apt-get update -y\n'
+            '    for _i in 1 2 3; do apt-get update -y && break || { rc=$?; [ "$_i" -eq 3 ] && exit "$rc"; sleep 3; }; done\n'
             '    install_packages --no-install-recommends \\\n'
             f'{gui_pkgs}\n'
             '  fi\n'
             'else\n'
-            '  apt-get update -y\n'
+            '  for _i in 1 2 3; do apt-get update -y && break || { rc=$?; [ "$_i" -eq 3 ] && exit "$rc"; sleep 3; }; done\n'
             '  install_packages --no-install-recommends \\\n'
             f'{gui_pkgs}\n'
             'fi'
@@ -993,6 +1132,11 @@ set +x
 {setup_io}export DEBIAN_FRONTEND=noninteractive
 {proxy_lines}
 sysctl -w net.ipv6.conf.all.disable_ipv6=1 net.ipv6.conf.default.disable_ipv6=1 2>/dev/null || true
+if mount -o remount,nodiscard / 2>&1; then
+  echo "rootfs remount nodiscard: ok"
+else
+  echo "rootfs remount nodiscard: skipped/failed (non-fatal)"
+fi
 systemctl stop --now apt-daily.timer apt-daily-upgrade.timer unattended-upgrades.service 2>/dev/null || true
 if [ -f /etc/apt/sources.list.d/debian.sources ]; then
   sed -i 's/^Types: deb deb-src$/Types: deb/' /etc/apt/sources.list.d/debian.sources
@@ -1148,42 +1292,65 @@ def _make_builder_seed(
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-def _parse_serial_markers(serial_path: Path, expected_nonce: str) -> tuple[str, str | None, str | None, bool]:
-    """Parse structured GVM_* markers from builder serial log.
+def _parse_serial_markers_ex(
+    serial_path: Path,
+    expected_nonce: str,
+) -> tuple[str, str | None, str | None, bool, str | None]:
+    """Parse line-start anchored structured GVM_* markers from builder serial log.
 
-    Returns (last_step, last_apt, failed_marker, ok_matched).
-    `ok_matched` requires the runtime-computed SHA-256(nonce:BUILD_OK) token so
-    raw script echoes can never forge build success.
+    Splits on both `\\r` and `\\n` before matching `^GVM_*` so progress lines using
+    carriage returns never hide subsequent markers, while mid-line text (e.g. dmesg
+    lines prefixed with `| `) can never spoof a marker.
+    Returns (last_step, last_apt, failed_marker, ok_matched, mirror_state).
     """
     if not serial_path.is_file():
-        return '', None, None, False
+        return '', None, None, False, None
     last_step = ''
     last_apt: str | None = None
     failed_marker: str | None = None
     ok_matched = False
+    mirror_state: str | None = None
     ok_token = _build_ok_token(expected_nonce)
+    # GVM_BUILD_OK carries the 256-bit preimage SHA-256(nonce:BUILD_OK), so allow
+    # preceding kernel serial noise on the same line (P2-10); line-anchor all other
+    # markers after splitting on \r and \n (R-6) so dmesg lines cannot spoof markers.
     ok_re = re.compile(r'(?:^|\s)GVM_BUILD_OK=([0-9a-f]{64})(?:\s|$)')
-    step_re = re.compile(r'(?:^|\s)GVM_STEP=([A-Za-z0-9_.-]+)')
-    apt_re = re.compile(r'(?:^|\s)GVM_APT=([^\r\n]+)')
-    fail_re = re.compile(rf'(?:^|\s)GVM_FAILED={re.escape(expected_nonce)}\s+([^\r\n]+)')
+    step_re = re.compile(r'^GVM_STEP=([A-Za-z0-9_.-]+)(?:\s*$)')
+    apt_re = re.compile(r'^GVM_APT=([^\r\n]+)$')
+    fail_re = re.compile(rf'^GVM_FAILED={re.escape(expected_nonce)}\s+([^\r\n]+)$')
+    mirror_re = re.compile(rf'^GVM_MIRROR_STATE={re.escape(expected_nonce)}\s+([a-z]+)(?:\s*$)')
     try:
         with serial_path.open('r', encoding='utf-8', errors='replace') as fin:
             for raw in fin:
-                m_step = step_re.search(raw)
-                if m_step:
-                    last_step = 'STEP=' + m_step.group(1).strip()
-                m_apt = apt_re.search(raw)
-                if m_apt:
-                    last_apt = m_apt.group(1).strip()
-                m_fail = fail_re.search(raw)
-                if m_fail:
-                    failed_marker = m_fail.group(1).strip()
-                m_ok = ok_re.search(raw)
-                if m_ok and m_ok.group(1) == ok_token:
-                    ok_matched = True
+                for line in raw.replace('\r', '\n').splitlines():
+                    if line.startswith('| '):
+                        continue
+                    m_step = step_re.match(line)
+                    if m_step:
+                        last_step = 'STEP=' + m_step.group(1).strip()
+                    m_apt = apt_re.match(line)
+                    if m_apt:
+                        last_apt = m_apt.group(1).strip()
+                    m_fail = fail_re.match(line)
+                    if m_fail:
+                        failed_marker = m_fail.group(1).strip()
+                    m_ok = ok_re.search(line)
+                    if m_ok and m_ok.group(1) == ok_token:
+                        ok_matched = True
+                    m_mir = mirror_re.match(line)
+                    if m_mir:
+                        clean_m = _sanitize_mirror_effective(m_mir.group(1))
+                        if clean_m is not None:
+                            mirror_state = clean_m
     except OSError:
         pass
-    return last_step, last_apt, failed_marker, ok_matched
+    return last_step, last_apt, failed_marker, ok_matched, mirror_state
+
+
+def _parse_serial_markers(serial_path: Path, expected_nonce: str) -> tuple[str, str | None, str | None, bool]:
+    """Parse structured GVM_* markers from builder serial log (4-tuple compatibility wrapper)."""
+    step, apt, failed, ok, _mir = _parse_serial_markers_ex(serial_path, expected_nonce)
+    return step, apt, failed, ok
 
 
 def _qemu_escape(path: Path) -> str:
@@ -1238,6 +1405,7 @@ def _build_golden_windows_qemu(
     cancel_check,
     set_policy_cb,
     report,
+    set_mirror_effective_cb=None,
 ) -> dict:
     def _check_cancel() -> None:
         if callable(cancel_check) and cancel_check():
@@ -1410,7 +1578,9 @@ def _build_golden_windows_qemu(
                 now = time.monotonic()
                 if now - last_poll >= 1.0:
                     _check_cancel()
-                    cur, apt_line, failed_marker, _ok = _parse_serial_markers(serial_log, build_nonce)
+                    cur, apt_line, failed_marker, _ok, mir_eff = _parse_serial_markers_ex(serial_log, build_nonce)
+                    if mir_eff is not None and callable(set_mirror_effective_cb):
+                        set_mirror_effective_cb(mir_eff)
                     serial_size = _safe_regular_size(serial_log)
                     progress_sig = (cur, apt_line or '', serial_size)
                     if received >= 4096 or progress_sig != last_progress_sig:
@@ -1507,13 +1677,27 @@ def _build_golden_windows_qemu(
                     ),
                 )
 
-            _cur, _apt, failed_marker, ok_matched = _parse_serial_markers(serial_log, build_nonce)
+            _cur, _apt, failed_marker, ok_matched, mir_eff = _parse_serial_markers_ex(serial_log, build_nonce)
+            if mir_eff is not None and callable(set_mirror_effective_cb):
+                set_mirror_effective_cb(mir_eff)
             if failed_marker is not None:
                 raise _format_guest_failure(failed_marker)
             if child.returncode != 0 or not ok_matched:
                 raise _format_unmarked_failure(_cur)
 
             report('importing_golden', 95, '正在校验并发布新代际 Debian 13 AMD64 母镜像')
+            win_features = {
+                'claude_desktop': True,
+                'claude_cli': True,
+                'chromium': True,
+                'tint2': True,
+                'lxterminal': True,
+                'cjk_fonts': True,
+                'apt_mirror': mirror,
+                'cloud_image_source': cloud_source,
+            }
+            if mir_eff is not None:
+                win_features['apt_mirror_effective'] = mir_eff
             meta = artifacts.import_golden_template(
                 state_dir,
                 disk,
@@ -1522,16 +1706,7 @@ def _build_golden_windows_qemu(
                 guest_os='debian-13-amd64',
                 logical_gib_override=float(disk_gib),
                 qemu_img_bin=qemu_img,
-                features={
-                    'claude_desktop': True,
-                    'claude_cli': True,
-                    'chromium': True,
-                    'tint2': True,
-                    'lxterminal': True,
-                    'cjk_fonts': True,
-                    'apt_mirror': mirror,
-                    'cloud_image_source': cloud_source,
-                },
+                features=win_features,
             )
             build_succeeded = True
             report('completed', 100, f'Debian 13 AMD64 母镜像已构建完成（实占 {meta["allocated_mib"]} MiB）')
@@ -1622,6 +1797,14 @@ def build_golden_template(
         nonlocal build_policy
         build_policy = pol
 
+    mirror_effective: str | None = None
+
+    def _set_mirror_effective(state: str | None) -> None:
+        nonlocal mirror_effective
+        clean = _sanitize_mirror_effective(state)
+        if clean is not None:
+            mirror_effective = clean
+
     def report(phase: str, progress: int, message: str, error: str | None = None) -> None:
         _report_progress(
             status_file,
@@ -1633,6 +1816,7 @@ def build_golden_template(
             error=error,
             packet_stats=build_policy.snapshot() if build_policy is not None else None,
             apt_mirror=mirror_key,
+            apt_mirror_effective=mirror_effective,
             proxy_port_configured=proxy_port is not None,
         )
 
@@ -1668,8 +1852,10 @@ def build_golden_template(
                 cancel_check=is_cancelled,
                 set_policy_cb=_set_policy,
                 report=report,
+                set_mirror_effective_cb=_set_mirror_effective,
             )
         helper_bin = artifacts.ensure_helper_binary(source_dir, artifacts.debian_root(state_dir) / 'bin')
+        disk_cache_override = artifacts.resolve_disk_cache_override()
         _check_cancelled()
 
         report('preparing_tools', 12, '正在校验并准备 Red Hat 公证版 gvproxy 网络后端')
@@ -1782,6 +1968,7 @@ def build_golden_template(
                     [str(helper_bin), '--disk', str(disk), '--seed-iso', str(seed_iso),
                      '--efi-vars', str(efi), '--mac', GUEST_MAC, '--cpus', '4', '--memory-mib', '4096',
                      '--net-fd', str(vm_fd), '--serial-log', str(work / 'serial.log'),
+                     *(['--disk-cache', disk_cache_override] if disk_cache_override else []),
                      '--share', f'gvm-out:{gvm_out}:rw'],
                     pass_fds=(vm_fd, build_lock_fd), stdin=subprocess.DEVNULL, close_fds=True,
                 )
@@ -1806,14 +1993,18 @@ def build_golden_template(
                 blocked_since: float | None = None
                 failure_path = gvm_out / 'failed'
                 step_file = gvm_out / 'step.txt'
+                mirror_state_file = gvm_out / 'mirror-state.txt'
                 build_log_path = gvm_out / 'build.log'
                 while child.poll() is None and time.monotonic() < t_end and not is_cancelled():
                     if backend.poll() is not None:
                         raise artifacts.DebianArtifactError('gvproxy_exited', '构建网络后端 gvproxy 异常退出')
                     now = time.monotonic()
                     if now - last_poll >= 1:
+                        _set_mirror_effective(_guest_marker(mirror_state_file))
                         if failure_path.exists():
-                            raise _guest_failure(failure_path)
+                            fail_txt = _guest_marker(failure_path)
+                            if fail_txt:
+                                raise _format_guest_failure(fail_txt)
                         cur = _guest_marker(step_file)
                         apt_raw = _guest_marker(gvm_out / 'apt')
                         log_size = _safe_regular_size(build_log_path)
@@ -1939,26 +2130,30 @@ def build_golden_template(
                             proxy_port=proxy_port,
                         ),
                     )
+                _set_mirror_effective(_guest_marker(mirror_state_file))
                 if failure_path.exists():
                     raise _guest_failure(failure_path)
                 if child.returncode != 0 or not (gvm_out / 'BUILD_OK').is_file():
                     raise _format_unmarked_failure(_guest_marker(step_file))
 
                 report('importing_golden', 95, '正在发布新代际 Debian 13 母镜像并原子切换')
+                mac_features = {
+                    'claude_desktop': True,
+                    'claude_cli': True,
+                    'chromium': True,
+                    'tint2': True,
+                    'lxterminal': True,
+                    'cjk_fonts': True,
+                    'apt_mirror': mirror_key,
+                    'cloud_image_source': cloud_source,
+                }
+                if mirror_effective is not None:
+                    mac_features['apt_mirror_effective'] = mirror_effective
                 meta = artifacts.import_golden_template(
                     state_dir,
                     disk,
                     efi,
-                    features={
-                        'claude_desktop': True,
-                        'claude_cli': True,
-                        'chromium': True,
-                        'tint2': True,
-                        'lxterminal': True,
-                        'cjk_fonts': True,
-                        'apt_mirror': mirror_key,
-                        'cloud_image_source': cloud_source,
-                    },
+                    features=mac_features,
                 )
                 build_succeeded = True
                 report('completed', 100, f'Debian 13 母镜像已构建完成（实占 {meta["allocated_mib"]} MiB）')

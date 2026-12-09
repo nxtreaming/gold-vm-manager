@@ -1,0 +1,333 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+
+const ROOT = path.resolve(__dirname, '..');
+const STATIC_DIR = path.join(ROOT, 'static');
+const DEBIAN_JS = fs.readFileSync(path.join(STATIC_DIR, 'debian.js'), 'utf8');
+const INDEX_HTML = fs.readFileSync(path.join(STATIC_DIR, 'index.html'), 'utf8');
+
+test('static audit: zero hostLabel references, zero inline handlers in index.html, and no undefined template calls', () => {
+  const jsFiles = fs.readdirSync(STATIC_DIR).filter((f) => f.endsWith('.js')).sort();
+  assert.ok(jsFiles.length >= 5);
+  for (const fname of jsFiles) {
+    const src = fs.readFileSync(path.join(STATIC_DIR, fname), 'utf8');
+    assert.doesNotMatch(src, /\bhostLabel\b/, `Undefined hostLabel found in static/${fname}`);
+
+    // Collect declared identifiers in file
+    const defs = new Set();
+    for (const m of src.matchAll(/\bfunction\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*\(/g)) defs.add(m[1]);
+    for (const m of src.matchAll(/\b(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=/g)) defs.add(m[1]);
+    for (const m of src.matchAll(/\b(?:const|let|var)\s*\{([^}]+)\}\s*=/g)) {
+      for (const part of m[1].split(',')) {
+        const nm = part.split(':').pop().split('=')[0].trim();
+        if (/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(nm)) defs.add(nm);
+      }
+    }
+    const allowedGlobals = new Set([
+      'String', 'Number', 'Boolean', 'Math', 'Date', 'JSON', 'Array', 'Object', 'Set', 'Map',
+      'RegExp', 'Error', 'Promise', 'URL', 'URLSearchParams', 'AbortController',
+      'encodeURIComponent', 'decodeURIComponent', 'parseInt', 'parseFloat', 'isNaN', 'isFinite',
+      'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'requestAnimationFrame',
+      'fetch', 'confirm', 'alert', 'structuredClone', 'atob', 'btoa',
+    ]);
+    for (const m of src.matchAll(/\$\{\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\(/g)) {
+      const fn = m[1];
+      assert.ok(defs.has(fn) || allowedGlobals.has(fn), `Undefined template call \${${fn}()} in static/${fname}`);
+    }
+  }
+  assert.doesNotMatch(INDEX_HTML, /\bon[a-z]+\s*=/i, 'index.html must not contain inline on*= handlers');
+});
+
+function createFakeDomHarness({ hostPlatform = null, enginePlatform = 'macos', buildStatus = null, templateFeatures = null } = {}) {
+  class FakeClassList {
+    constructor(el) { this.el = el; this.set = new Set(); }
+    add(...xs) { xs.forEach((x) => x && this.set.add(x)); this.el.className = [...this.set].join(' '); }
+    remove(...xs) { xs.forEach((x) => this.set.delete(x)); this.el.className = [...this.set].join(' '); }
+    toggle(x, force) {
+      const on = force === undefined ? !this.set.has(x) : Boolean(force);
+      if (on) this.set.add(x); else this.set.delete(x);
+      this.el.className = [...this.set].join(' ');
+    }
+    contains(x) { return this.set.has(x); }
+  }
+
+  class FakeElement {
+    constructor(tag) {
+      this.tagName = String(tag || 'div').toUpperCase();
+      this.children = [];
+      this.parentNode = null;
+      this.attributes = {};
+      this.dataset = {};
+      this.listeners = {};
+      this.style = {};
+      this.className = '';
+      this.classList = new FakeClassList(this);
+      this.hidden = false;
+      this.disabled = false;
+      this.open = false;
+      this.value = '';
+      this.checked = false;
+      this.type = '';
+      this.name = '';
+      this._textContent = '';
+    }
+    get textContent() {
+      if (this.children.length === 0) return this._textContent;
+      return this._textContent + this.children.map((c) => (typeof c === 'string' ? c : c.textContent)).join(' ');
+    }
+    set textContent(v) { this._textContent = String(v ?? ''); this.children = []; }
+    append(...nodes) {
+      for (const n of nodes) {
+        if (n === null || n === undefined) continue;
+        if (typeof n === 'string') {
+          const span = new FakeElement('text');
+          span._textContent = n;
+          this.children.push(span);
+        } else {
+          n.parentNode = this;
+          this.children.push(n);
+        }
+      }
+    }
+    appendChild(n) { this.append(n); return n; }
+    prepend(...nodes) {
+      for (let i = nodes.length - 1; i >= 0; i--) {
+        const n = nodes[i];
+        if (!n) continue;
+        n.parentNode = this;
+        this.children.unshift(n);
+      }
+    }
+    replaceChildren(...nodes) { this.children = []; this.append(...nodes); }
+    remove() {
+      if (this.parentNode) {
+        const idx = this.parentNode.children.indexOf(this);
+        if (idx >= 0) this.parentNode.children.splice(idx, 1);
+      }
+    }
+    setAttribute(k, v) { this.attributes[k] = String(v); if (k === 'id') this.id = String(v); }
+    getAttribute(k) { return Object.hasOwn(this.attributes, k) ? this.attributes[k] : null; }
+    removeAttribute(k) { delete this.attributes[k]; }
+    addEventListener(ev, fn) { (this.listeners[ev] ||= []).push(fn); }
+    removeEventListener(ev, fn) {
+      if (!this.listeners[ev]) return;
+      this.listeners[ev] = this.listeners[ev].filter((f) => f !== fn);
+    }
+    click() {
+      for (const fn of (this.listeners.click || [])) fn({ preventDefault() {}, stopPropagation() {}, target: this, currentTarget: this });
+    }
+    focus() {}
+    scrollIntoView() {}
+    showModal() { this.open = true; }
+    close() { this.open = false; }
+    contains(node) {
+      if (node === this) return true;
+      return this.children.some((c) => (c instanceof FakeElement) && c.contains(node));
+    }
+    querySelectorAll(sel) {
+      const out = [];
+      const visit = (node) => {
+        for (const ch of node.children) {
+          if (matches(ch, sel)) out.push(ch);
+          visit(ch);
+        }
+      };
+      visit(this);
+      return out;
+    }
+    querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+    closest() { return null; }
+  }
+
+  function matches(el, sel) {
+    if (!(el instanceof FakeElement)) return false;
+    if (sel.startsWith('#')) return el.id === sel.slice(1);
+    if (sel.startsWith('.')) return el.className.split(/\s+/).includes(sel.slice(1));
+    if (sel === 'button') return el.tagName === 'BUTTON';
+    return el.tagName === sel.toUpperCase();
+  }
+
+  const byId = new Map();
+  const body = new FakeElement('body');
+  const reg = (id, tag = 'div') => {
+    const el = new FakeElement(tag);
+    el.id = id;
+    byId.set(id, el);
+    body.append(el);
+    return el;
+  };
+  for (const id of [
+    'debian-section', 'debian-engine-bar', 'debian-vm-list', 'debian-topbar-menu', 'debian-new-top',
+    'debian-navigation', 'debian-total', 'debian-section-title',
+    'toast', 'app-version', 'tart-group', 'vm-navigation', 'vm-total', 'running-count',
+    'build-job', 'initialization-job', 'token-input',
+  ]) reg(id);
+  byId.get('app-version').textContent = '1.7.14';
+
+  const document = {
+    body,
+    activeElement: null,
+    createElement: (tag) => new FakeElement(tag),
+    getElementById: (id) => byId.get(id) || null,
+    querySelector: (sel) => body.querySelector(sel),
+    querySelectorAll: (sel) => body.querySelectorAll(sel),
+    addEventListener: () => {},
+    removeEventListener: () => {},
+  };
+
+  const statePayload = {
+    ok: true,
+    capabilities: hostPlatform ? { host_platform: hostPlatform } : {},
+  };
+  const debianStatePayload = {
+    ok: true,
+    engine: {
+      platform: enginePlatform,
+      golden_ready: !buildStatus,
+      helper_ready: true,
+      gvproxy_ready: true,
+      mihomo_ready: true,
+      debian_version: '13',
+      mihomo_version: '1.19.34',
+      template: templateFeatures ? { features: templateFeatures } : { features: { apt_mirror: 'official' } },
+    },
+    golden_build: buildStatus,
+    vms: [{
+      id: 'vm_test_1',
+      name: 'demo-deb',
+      state: 'stopped',
+      cpus: 4,
+      memory_gib: 4,
+      vnc_port: 5910,
+      network_mode: 'offline',
+      clipboard_enabled: true,
+      shares: [],
+    }],
+  };
+
+  const storage = new Map([['gold-vm-manager-token', 'test-token-123']]);
+  const winListeners = {};
+  const windowObj = {
+    document,
+    localStorage: {
+      getItem: (k) => (storage.has(k) ? storage.get(k) : null),
+      setItem: (k, v) => storage.set(k, String(v)),
+      removeItem: (k) => storage.delete(k),
+    },
+    sessionStorage: {
+      getItem: (k) => (storage.has(k) ? storage.get(k) : null),
+      setItem: (k, v) => storage.set(k, String(v)),
+      removeItem: (k) => storage.delete(k),
+    },
+    addEventListener: (ev, fn) => { (winListeners[ev] ||= []).push(fn); },
+    removeEventListener: () => {},
+    matchMedia: () => ({ matches: false }),
+    location: { origin: 'http://127.0.0.1:18765', href: 'http://127.0.0.1:18765/' },
+    GoldDiagnostics: { exportNow: () => {}, isExporting: () => false },
+    fetch: async (url) => {
+      const u = String(url);
+      let bodyObj = { ok: true };
+      if (u.endsWith('/api/state')) bodyObj = statePayload;
+      else if (u.endsWith('/api/debian/state')) bodyObj = debianStatePayload;
+      return {
+        ok: true,
+        status: 200,
+        json: async () => bodyObj,
+        text: async () => JSON.stringify(bodyObj),
+      };
+    },
+  };
+
+  const sandbox = {
+    window: windowObj,
+    document,
+    localStorage: windowObj.localStorage,
+    sessionStorage: windowObj.sessionStorage,
+    fetch: windowObj.fetch,
+    console: { log() {}, warn() {}, error() {} },
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    setInterval: () => 1,
+    clearInterval: () => {},
+    requestAnimationFrame: (fn) => fn(),
+    MutationObserver: class MutationObserver { constructor() {} observe() {} disconnect() {} },
+    URL,
+    URLSearchParams,
+    AbortController,
+    CustomEvent: class CustomEvent { constructor(t, d) { this.type = t; this.detail = d?.detail; } },
+    Event: class Event { constructor(t) { this.type = t; } },
+    HTMLElement: FakeElement,
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(DEBIAN_JS, sandbox, { filename: 'static/debian.js' });
+  for (const fn of (winListeners.DOMContentLoaded || [])) fn();
+  return { sandbox, document, body, byId };
+}
+
+async function flushMicrotasks(n = 8) {
+  for (let i = 0; i < n; i++) await Promise.resolve();
+}
+
+test('dynamic UI: clicking Prepare Debian & Delete Debian modals work without ReferenceError on macOS, Windows, engine.platform, and unknown platform', async () => {
+  const cases = [
+    { label: 'macOS via capabilities', hostPlatform: 'macos', enginePlatform: 'macos', expectedHost: 'Mac' },
+    { label: 'Windows via capabilities', hostPlatform: 'windows', enginePlatform: 'windows', expectedHost: 'Windows 电脑' },
+    { label: 'Windows via engine.platform fallback', hostPlatform: null, enginePlatform: 'windows', expectedHost: 'Windows 电脑' },
+    { label: 'Unknown platform defaults to Mac', hostPlatform: null, enginePlatform: '', expectedHost: 'Mac' },
+  ];
+
+  for (const c of cases) {
+    // 1. Trigger Prepare Debian modal from real button ("重新准备运行环境" in advanced menu)
+    const h = createFakeDomHarness({ hostPlatform: c.hostPlatform, enginePlatform: c.enginePlatform });
+    await flushMicrotasks(12);
+    const allButtons = h.body.querySelectorAll('button');
+    const prepBtn = allButtons.find((b) => b.textContent.includes('重新准备运行环境') || b.textContent.includes('开始准备'));
+    assert.ok(prepBtn, `${c.label}: expected Prepare Debian button to be rendered`);
+    assert.doesNotThrow(() => prepBtn.click(), `${c.label}: clicking Prepare button must not throw`);
+    const prepModal = h.body.querySelector('.debian-modal');
+    assert.ok(prepModal, `${c.label}: Prepare modal must open`);
+    assert.ok(prepModal.textContent.includes(c.expectedHost), `${c.label}: expected "${c.expectedHost}" in prepare modal, got: ${prepModal.textContent}`);
+
+    // Close modal and trigger Delete Debian VM modal from real VM card delete button
+    const h2 = createFakeDomHarness({ hostPlatform: c.hostPlatform, enginePlatform: c.enginePlatform });
+    await flushMicrotasks(12);
+    const delBtn = h2.body.querySelectorAll('button').find((b) => b.textContent.trim() === '删除');
+    assert.ok(delBtn, `${c.label}: expected Delete VM button to be rendered`);
+    assert.doesNotThrow(() => delBtn.click(), `${c.label}: clicking Delete VM button must not throw`);
+    const delModal = h2.body.querySelector('.debian-modal');
+    assert.ok(delModal, `${c.label}: Delete modal must open`);
+    assert.ok(delModal.textContent.includes(`共享进去的 ${c.expectedHost} 文件夹不会被删除`), `${c.label}: expected host label in delete modal`);
+  }
+});
+
+test('dynamic UI (R-11): apt_mirror_effective notice renders only on inactive/fallback and stays silent when missing or active', async () => {
+  // Missing apt_mirror_effective (legacy template.json) -> NO false warning
+  const hLegacy = createFakeDomHarness({
+    hostPlatform: 'macos',
+    enginePlatform: 'macos',
+    templateFeatures: { apt_mirror: 'nju' },
+  });
+  await flushMicrotasks(12);
+  assert.doesNotMatch(hLegacy.body.textContent, /所选国内镜像未生效/);
+
+  // Active domestic mirror -> NO warning
+  const hActive = createFakeDomHarness({
+    hostPlatform: 'macos',
+    enginePlatform: 'macos',
+    templateFeatures: { apt_mirror: 'nju', apt_mirror_effective: 'active' },
+  });
+  await flushMicrotasks(12);
+  assert.doesNotMatch(hActive.body.textContent, /所选国内镜像未生效/);
+
+  // Inactive domestic mirror -> shows gentle notice
+  const hInactive = createFakeDomHarness({
+    hostPlatform: 'macos',
+    enginePlatform: 'macos',
+    templateFeatures: { apt_mirror: 'nju', apt_mirror_effective: 'inactive' },
+  });
+  await flushMicrotasks(12);
+  assert.match(hInactive.body.textContent, /上次构建所选国内镜像未生效，已自动回退官方源完成/);
+});

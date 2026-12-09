@@ -1614,7 +1614,15 @@ def run_vm(
         status['vnc_port'] = vnc_port
         vnc_password = dreg.read_vnc_password(state_dir, vm_id)
 
-        helper_bin = artifacts.ensure_helper_binary(source_dir, artifacts.debian_root(state_dir) / 'bin')
+        stale_helper_warnings: list[str] = []
+        helper_bin = artifacts.ensure_helper_binary(
+            source_dir,
+            artifacts.debian_root(state_dir) / 'bin',
+            allow_stale_fallback=True,
+            fallback_notice=stale_helper_warnings,
+        )
+        status['stale_helper_binary'] = bool(stale_helper_warnings)
+        disk_cache_override = artifacts.resolve_disk_cache_override()
         if force_stop or graceful_requested:
             status['state'] = 'stopped'
             return 0
@@ -1783,6 +1791,7 @@ def run_vm(
             '--memory-mib', str(memory_mib),
             '--net-fd', str(vm_fd),
             '--serial-log', str(serial_log),
+            *(['--disk-cache', disk_cache_override] if (disk_cache_override and not stale_helper_warnings) else []),
             *share_args,
         ]
         child = subprocess.Popen(cmd, pass_fds=(vm_fd, lock_fd), stdin=subprocess.DEVNULL, close_fds=True)

@@ -80,7 +80,7 @@ _MIRROR_KEY_RE = re.compile(r'^[a-z0-9_-]{1,32}$')
 _ARTIFACT_KEY_RE = re.compile(r'^[A-Za-z0-9._-]{1,64}$')
 _HOST_RE = re.compile(r'^[A-Za-z0-9.-]{1,253}$')
 
-_BUILD_LOG_TAGGED_RE = re.compile(r'^debian-golden-([0-9A-Za-z_-]{1,24})-(build|serial|gvproxy)\.log$')
+_BUILD_LOG_TAGGED_RE = re.compile(r'^debian-golden-([0-9A-Za-z_-]{1,24})-(build|serial|gvproxy|kernel)\.log$')
 _BUILD_LOG_STDERR_RE = re.compile(r'^debian-golden-([0-9a-f]{8})-[0-9a-f]{6}\.log$')
 _RUNTIME_LOG_RE = re.compile(r'^debian-[0-9a-f]{8}-\d{8}-\d{6}-[0-9a-f]{6}\.log$')
 _EXPORT_ZIP_NAME_RE = re.compile(r'^GoldVMManager-Diagnostics-\d{8}-\d{6}-[0-9a-f]{4}\.zip$')
@@ -141,6 +141,7 @@ _ISO_TS_RE = re.compile(r'^[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9:.+-Z]{5,30}$')
 _ACTION_RE = re.compile(r'^[A-Za-z0-9_.:-]{1,64}$')
 _COUNTER_KEY_RE = re.compile(r'^[a-z0-9_.]{1,64}$')
 _ALLOWED_EVENT_LEVELS = frozenset(('debug', 'info', 'warn', 'warning', 'error'))
+_ALLOWED_MIRROR_EFFECTIVE = frozenset(('official', 'active', 'inactive', 'fallback'))
 
 _USERNAME_STOPWORDS = frozenset((
     'root', 'admin', 'administrator', 'user', 'users', 'home', 'local', 'gold', 'golduser',
@@ -863,6 +864,8 @@ def _read_golden_build_summary(state_dir: Path) -> tuple[dict | None, str | None
     phase_clean = raw_phase if (isinstance(raw_phase, str) and _ERROR_CODE_RE.fullmatch(raw_phase)) else None
     raw_mirror = data.get('apt_mirror')
     mirror_clean = raw_mirror if (isinstance(raw_mirror, str) and _MIRROR_KEY_RE.fullmatch(raw_mirror)) else None
+    raw_mirror_eff = data.get('apt_mirror_effective')
+    mirror_eff_clean = raw_mirror_eff if (isinstance(raw_mirror_eff, str) and raw_mirror_eff in _ALLOWED_MIRROR_EFFECTIVE) else None
 
     summary = {
         'job_id_prefix': job_prefix[:8] if job_prefix else None,
@@ -870,6 +873,7 @@ def _read_golden_build_summary(state_dir: Path) -> tuple[dict | None, str | None
         'error': err_clean,
         'progress': data.get('progress') if isinstance(data.get('progress'), (int, float)) else None,
         'apt_mirror': mirror_clean,
+        'apt_mirror_effective': mirror_eff_clean,
         'proxy_port_configured': data.get('proxy_port_configured') if type(data.get('proxy_port_configured')) is bool else None,
         'packet_stats_counters': counters_clean,
     }
@@ -960,7 +964,7 @@ def _select_log_files(
                         best_group_mtime = gm
                         tagged_group = kinds
         if tagged_group:
-            for kind in ('build', 'serial', 'gvproxy'):
+            for kind in ('build', 'kernel', 'serial', 'gvproxy'):
                 item = tagged_group.get(kind)
                 if item is not None:
                     selected.append((f'logs/{item[1].name}', item[1], 'build'))

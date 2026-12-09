@@ -24,6 +24,7 @@ struct Options {
     var memoryMiB: Int = 4096
     var netFd: Int32 = -1
     var serialLogPath: String = ""
+    var diskCacheMode: VZDiskImageCachingMode = .cached
     var shares: [ShareSpec] = []
 }
 
@@ -82,6 +83,15 @@ func parseArgs() -> Options {
             }
             opts.netFd = v
         case "--serial-log": opts.serialLogPath = nextVal()
+        case "--disk-cache":
+            let mode = nextVal()
+            switch mode {
+            case "cached": opts.diskCacheMode = .cached
+            case "automatic": opts.diskCacheMode = .automatic
+            default:
+                fputs("[GoldDebianVM] Invalid --disk-cache (expected cached|automatic)\n", stderr)
+                exit(2)
+            }
         case "--share":
             let raw = nextVal()
             guard let spec = parseShare(raw) else {
@@ -156,11 +166,23 @@ do {
     config.bootLoader = bootLoader
 
     // Storage: main raw disk + optional read-only cloud-init seed ISO.
+    // Explicit .cached + .full mitigates macOS 15.x Sequoia virtio-blk/ext4 EIO
+    // on sparse APFS images while preserving full F_FULLFSYNC durability barriers.
     var storages: [VZStorageDeviceConfiguration] = []
-    let mainDisk = try VZDiskImageStorageDeviceAttachment(url: URL(fileURLWithPath: opts.diskPath), readOnly: false)
+    let mainDisk = try VZDiskImageStorageDeviceAttachment(
+        url: URL(fileURLWithPath: opts.diskPath),
+        readOnly: false,
+        cachingMode: opts.diskCacheMode,
+        synchronizationMode: .full
+    )
     storages.append(VZVirtioBlockDeviceConfiguration(attachment: mainDisk))
     if !opts.seedISOPath.isEmpty {
-        let seedAtt = try VZDiskImageStorageDeviceAttachment(url: URL(fileURLWithPath: opts.seedISOPath), readOnly: true)
+        let seedAtt = try VZDiskImageStorageDeviceAttachment(
+            url: URL(fileURLWithPath: opts.seedISOPath),
+            readOnly: true,
+            cachingMode: .cached,
+            synchronizationMode: .none
+        )
         storages.append(VZVirtioBlockDeviceConfiguration(attachment: seedAtt))
     }
     config.storageDevices = storages

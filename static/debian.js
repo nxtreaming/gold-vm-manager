@@ -498,7 +498,7 @@
           options: DEBIAN_MIRROR_OPTIONS,
           hint: '国内网络推荐选「中科大」或「南京大学」加速；仅影响 Debian 系统与软件包下载（所有文件均严格核验官方 GPG 签名或 SHA-256；所选镜像站——选清华/阿里云时系统镜像还包括中科大——会看到本次构建的下载请求，失败自动回退官方源；Claude 始终从官方源下载）。',
         },
-        { name: 'proxy_port', label: '下载时用的本机代理端口（可选，国内或开了 Clash/Surge 时推荐填写）', type: 'number', value: savedBuildProxyPort(), min: 1024, max: 65535, required: false, placeholder: '例如 7897 或 7890', hint: `填写你 ${hostLabel()} 上代理软件的 HTTP/混合端口（不要填 SOCKS 端口）。只在准备时用，不影响电脑运行时的网络。` },
+        { name: 'proxy_port', label: '下载时用的本机代理端口（可选，国内或开了 Clash/Surge 时推荐填写）', type: 'number', value: savedBuildProxyPort(), min: 1024, max: 65535, required: false, placeholder: '例如 7897 或 7890', hint: `填写你 ${hostName()} 上代理软件的 HTTP/混合端口（不要填 SOCKS 端口）。只在准备时用，不影响电脑运行时的网络。` },
       ],
       advanced: [
         { name: 'disk_gib', label: '系统模板磁盘容量（GiB）', type: 'number', value: 16, min: 12, max: 64, hint: '默认 16。实际只占用写进去的部分（通常 3–4 GiB）。' },
@@ -866,7 +866,7 @@
   function handleDelete(vm) {
     openModal({
       title: `删除「${vm.name}」？`,
-      description: `会永久删除这台电脑里的所有内容，不能恢复。共享进去的 ${hostLabel()} 文件夹不会被删除。`,
+      description: `会永久删除这台电脑里的所有内容，不能恢复。共享进去的 ${hostName()} 文件夹不会被删除。`,
       submitLabel: '永久删除',
       danger: true,
       onSubmit: async () => {
@@ -1744,6 +1744,10 @@
     prog.value = pct;
     wrap.append(prog);
     if (f.build.message) wrap.append(el('p', 'debian-step-progress-label', f.build.message));
+    if (f.build.apt_mirror && f.build.apt_mirror !== 'official'
+        && (f.build.apt_mirror_effective === 'inactive' || f.build.apt_mirror_effective === 'fallback')) {
+      wrap.append(el('p', 'debian-step-progress-label', '提示：所选国内镜像未生效或已回退，当前改用 Debian 官方源继续构建。'));
+    }
     wrap.append(btn('取消构建', 'button button-secondary', handleCancelGoldenBuild, { disabled: busy || Boolean(pollError), key: 'engine:cancel-build' }));
     return wrap;
   }
@@ -1805,6 +1809,11 @@
       f?.eng.mihomo_version ? `代理组件 ${f.eng.mihomo_version}` : '',
     ].filter(Boolean).join(' · ');
     if (versions) panel.append(el('p', 'debian-menu-status muted', versions));
+    const tplFeat = f?.eng?.template?.features;
+    if (tplFeat && tplFeat.apt_mirror && tplFeat.apt_mirror !== 'official'
+        && (tplFeat.apt_mirror_effective === 'inactive' || tplFeat.apt_mirror_effective === 'fallback')) {
+      panel.append(el('p', 'debian-menu-status muted', '上次构建所选国内镜像未生效，已自动回退官方源完成'));
+    }
     const dis = busy || Boolean(f?.building);
     const items = [];
     if (f?.goldenReady) items.push(['重新准备运行环境', handleBuildGolden]);
