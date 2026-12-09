@@ -258,3 +258,11 @@ test('manual dismiss is persisted in localStorage to suppress repeat autoOpen wh
   await second.ctrl.open();
   assert.equal(second.n('dialog').open, true);
 });
+
+test('T-005-8 (L-6a): app.js passes autoOpen: false so first paint stays clear while Star button works', () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const appJs = fs.readFileSync(path.join(__dirname, '..', 'static', 'app.js'), 'utf8');
+  assert.match(appJs, /GoldProjectStar\?\.mount\(\{[^}]*autoOpen:\s*false/);
+  assert.doesNotMatch(appJs, /GoldProjectStar\?\.mount\(\{[^}]*autoOpen:\s*true/);
+});

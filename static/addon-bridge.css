@@ -167,3 +167,8 @@
   font-size: 12.5px;
   color: #1e3a8a;
 }
+.addon-orphan-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}

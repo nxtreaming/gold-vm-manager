@@ -1373,5 +1373,64 @@ class GoldDebianVMSwiftSerialDrainTests(unittest.TestCase):
         self.assertNotRegex(loop_body, r'capReached\s*=\s*true[\s\S]{0,120}\bbreak\b')
 
 
+class TestBuildTimeoutCliAndPrecedence(unittest.TestCase):
+    """T-005-2 (H-3): --build-timeout CLI validation, precedence matrix, and _report_progress timeout_seconds."""
+
+    def test_precedence_matrix_and_cli_validation(self):
+        from unittest import mock
+        # 1. Platform default: 3600 on TCG-dev, 1800 otherwise
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop('GOLD_DEBIAN_BUILD_TIMEOUT_SECONDS', None)
+            self.assertEqual(debian_builder._resolve_build_timeout_seconds(None, tcg_dev=False), 1800.0)
+            self.assertEqual(debian_builder._resolve_build_timeout_seconds(None, tcg_dev=True), 3600.0)
+
+        # 2. Env overrides platform default (including TCG-dev) and clamps to [300, 7200]
+        with mock.patch.dict(os.environ, {'GOLD_DEBIAN_BUILD_TIMEOUT_SECONDS': '4200'}):
+            self.assertEqual(debian_builder._resolve_build_timeout_seconds(None, tcg_dev=True), 4200.0)
+            self.assertEqual(debian_builder._resolve_build_timeout_seconds(None, tcg_dev=False), 4200.0)
+        with mock.patch.dict(os.environ, {'GOLD_DEBIAN_BUILD_TIMEOUT_SECONDS': '10'}):
+            self.assertEqual(debian_builder._resolve_build_timeout_seconds(None, tcg_dev=False), 300.0)
+        with mock.patch.dict(os.environ, {'GOLD_DEBIAN_BUILD_TIMEOUT_SECONDS': '99999'}):
+            self.assertEqual(debian_builder._resolve_build_timeout_seconds(None, tcg_dev=False), 7200.0)
+
+        # 3. Explicit request > env > platform default
+        with mock.patch.dict(os.environ, {'GOLD_DEBIAN_BUILD_TIMEOUT_SECONDS': '4200'}):
+            self.assertEqual(debian_builder._resolve_build_timeout_seconds(5400, tcg_dev=True), 5400.0)
+
+        # 4. Out-of-range explicit raises ValueError (no silent clamping)
+        for bad in (299, 7201, True, False):
+            with self.assertRaises(ValueError):
+                debian_builder._resolve_build_timeout_seconds(bad)
+
+        # 5. CLI main() rejects out-of-range --build-timeout non-zero without invoking build_golden_template
+        with mock.patch.object(debian_builder, 'build_golden_template', side_effect=AssertionError('must not build')):
+            self.assertNotEqual(debian_builder.main(['--build-timeout', '299']), 0)
+            self.assertNotEqual(debian_builder.main(['--build-timeout', '7201']), 0)
+
+        # 6. CLI main() forwards valid --build-timeout int
+        with mock.patch.object(debian_builder, 'build_golden_template', return_value={'ok': True}) as bg:
+            rc = debian_builder.main(['--build-timeout', '5400'])
+        self.assertEqual(rc, 0)
+        self.assertEqual(bg.call_args.kwargs['build_timeout_seconds'], 5400)
+
+    def test_report_progress_persists_timeout_seconds(self):
+        tmp = Path(tempfile.mkdtemp(prefix='gvm-timeout-prog-')).resolve()
+        try:
+            sf = tmp / 'golden-build.json'
+            debian_builder._report_progress(
+                sf,
+                job_id='job123',
+                phase='downloading_debian',
+                progress=20,
+                message='downloading',
+                started_at='2026-12-09T00:00:00Z',
+                timeout_seconds=5400,
+            )
+            doc = managed_registry.read_private(sf)
+            self.assertEqual(doc['timeout_seconds'], 5400)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
 if __name__ == '__main__':
     unittest.main()

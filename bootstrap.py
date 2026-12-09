@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import socket
 import subprocess
 import sys
@@ -18,8 +19,22 @@ HERE=Path(__file__).resolve().parent
 HOME=Path.home()
 STATE=pcompat.default_state_dir(HOME)
 PORT=18765
-CONTROLLER_VERSION='1.7.14'
+CONTROLLER_VERSION='1.7.15'
 OPENER=build_opener(ProxyHandler({}))
+_VERSION_RE = re.compile(r'^[0-9]{1,3}(?:\.[0-9]{1,3}){2}$')
+
+
+def _has_symlink_ancestor(path):
+    p = Path(path)
+    return any(pcompat.is_reparse_or_symlink(parent) for parent in (p,) + tuple(p.parents))
+
+
+def _emit_bootstrap_error(code_key, *, version=None, message=''):
+    line = f'GVM_BOOTSTRAP_ERROR={code_key}'
+    if isinstance(version, str) and _VERSION_RE.fullmatch(version):
+        line += f';version={version}'
+    print(line, file=sys.stderr, flush=True)
+    raise SystemExit(message or line)
 
 
 def _matches_required_source(argv, required_source):
@@ -69,34 +84,43 @@ def running_info(*, required_version=None, required_star=False, required_debian=
     except (OSError,ValueError,URLError):return None
 
 
-def _port_conflict_message():
+def _port_conflict_error():
     base='http://127.0.0.1:'+str(PORT)
     try:
         req=Request(base+'/api/health',headers={'Origin':base})
         with OPENER.open(req,timeout=2) as response:data=json.load(response)
         if isinstance(data,dict) and data.get('app')=='gold-vm-manager':
-            old_ver=data.get('version') or 'unknown'
-            return (
+            old_ver=data.get('version') if isinstance(data.get('version'), str) else None
+            msg = (
                 f'Port {PORT} is already in use by an older or mismatched Gold VM Manager controller '
-                f'(version {old_ver}, expected {CONTROLLER_VERSION}); close it normally before using this version'
+                f'(version {old_ver or "unknown"}, expected {CONTROLLER_VERSION}); close it normally before using this version'
             )
+            return 'port_conflict_gvm', old_ver, msg
     except (OSError,ValueError,URLError):
         pass
     return (
+        'port_conflict_other',
+        None,
         f'Port {PORT} is already in use by another program (not Gold VM Manager); '
-        'stop the conflicting local service before launching Gold VM Manager'
+        'stop the conflicting local service before launching Gold VM Manager',
     )
+
+
+def _port_conflict_message():
+    return _port_conflict_error()[2]
 
 
 def main():
     if not pcompat.IS_WINDOWS:
         os.umask(0o077)
-    if pcompat.is_reparse_or_symlink(STATE):raise SystemExit('Refusing symlinked application state')
+    if _has_symlink_ancestor(HOME) or _has_symlink_ancestor(STATE):
+        _emit_bootstrap_error('symlink_state', message='Refusing symlinked home or application state')
     STATE.mkdir(parents=True,mode=0o700,exist_ok=True)
     if pcompat.IS_WINDOWS:
         pcompat.harden_private_path(STATE, is_dir=True)
     s=STATE.stat()
-    if not pcompat.is_owned_private_stat(s, is_dir=True, path=STATE):raise SystemExit('Application state must be private')
+    if not pcompat.is_owned_private_stat(s, is_dir=True, path=STATE):
+        _emit_bootstrap_error('state_not_private', message='Application state must be private')
     info=running_info(required_version=CONTROLLER_VERSION,required_star=True,required_debian=True,required_source=HERE)
     if info is None:
         test=socket.socket()
@@ -104,10 +128,12 @@ def main():
         try:
             test.bind(('127.0.0.1',PORT))
         except OSError:
-            raise SystemExit(_port_conflict_message())
+            code_key, old_ver, msg = _port_conflict_error()
+            _emit_bootstrap_error(code_key, version=old_ver, message=msg)
         finally:test.close()
         logpath=STATE/'controller.log'
-        if pcompat.is_reparse_or_symlink(logpath):raise SystemExit('Unsafe controller log path')
+        if pcompat.is_reparse_or_symlink(logpath):
+            _emit_bootstrap_error('symlink_state', message='Unsafe controller log path')
         if pcompat.IS_WINDOWS:
             if not logpath.exists():
                 lfd = pcompat.open_nofollow(logpath, os.O_WRONLY | os.O_CREAT, 0o600)
@@ -125,7 +151,8 @@ def main():
             info=running_info(required_version=CONTROLLER_VERSION,required_star=True,required_debian=True,required_source=HERE)
             if info:break
             time.sleep(.2)
-        if info is None:raise SystemExit('Controller did not become ready; see private controller.log')
+        if info is None:
+            _emit_bootstrap_error('controller_not_ready', message='Controller did not become ready; see private controller.log')
     url='http://127.0.0.1:'+str(PORT)+'/#token='+info['token']
     if '--emit-url' in sys.argv[1:]:
         # Only the native wrapper consumes this captured pipe; never write it to logs.

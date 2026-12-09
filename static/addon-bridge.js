@@ -24,6 +24,7 @@
     let statusReqSeq = 0;
     let activeTab = 'online';
     let lastConflict = null;
+    let pendingForceOp = null;
     let pendingUpdateVersion = null;
     let vmChoices = [];
 
@@ -82,8 +83,13 @@
 
     function clearBindTransientUI() {
       lastConflict = null;
+      pendingForceOp = null;
       const cbox = $('conflict-box');
       if (cbox) cbox.hidden = true;
+      const fbox = $('unbind-force-box');
+      if (fbox) fbox.hidden = true;
+      const obox = $('orphan-box');
+      if (obox) obox.hidden = true;
       const rbox = $('bind-result');
       if (rbox) rbox.hidden = true;
     }
@@ -421,9 +427,129 @@
         } else {
           errEl.textContent = err.message || '绑定虚拟机失败';
           errEl.hidden = false;
+          if (err.code === 'guest_limit_exceeded' && Array.isArray(err.details?.orphaned_guests) && err.details.orphaned_guests.length) {
+            renderOrphanGuests(err.details.orphaned_guests);
+          }
         }
       } finally {
         updateBindConsentState();
+      }
+    }
+
+    function showForceConfirm(op, message) {
+      pendingForceOp = op;
+      const fbox = $('unbind-force-box');
+      const ftxt = $('unbind-force-text');
+      if (ftxt) ftxt.textContent = message;
+      if (fbox) fbox.hidden = false;
+    }
+
+    function renderOrphanGuests(aliases) {
+      const obox = $('orphan-box');
+      const otxt = $('orphan-text');
+      const olist = $('orphan-list');
+      if (!obox || !olist) return;
+      if (otxt) {
+        otxt.textContent = '检测到以下已解绑但仍占用槽位的客机，可先释放其占用后再绑定：';
+      }
+      olist.textContent = '';
+      aliases.forEach((alias) => {
+        const row = document.createElement('div');
+        row.className = 'addon-orphan-row';
+        row.dataset.alias = alias;
+        const lbl = document.createElement('code');
+        lbl.textContent = alias;
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'button button-secondary';
+        btn.textContent = '释放此占用';
+        btn.addEventListener('click', () => releaseOrphan(alias, false));
+        row.appendChild(lbl);
+        row.appendChild(btn);
+        olist.appendChild(row);
+      });
+      obox.hidden = false;
+    }
+
+    async function doUnbindVm(vmType, vmName, force = false) {
+      const errEl = $('error-box');
+      if (errEl) errEl.hidden = true;
+      const fbox = $('unbind-force-box');
+      if (fbox) fbox.hidden = true;
+      pendingForceOp = null;
+      const body = { vm_type: vmType, vm_name: vmName };
+      if (force) body.force = true;
+      try {
+        const res = await api('/api/addon/unbind-alias', { method: 'POST', body });
+        clearBindTransientUI();
+        if (res.warning_code === 'slot_still_occupied' || res.still_occupies_slot === true) {
+          toast(`已解除「${vmName}」的本机别名；当前仍有进行中任务，槽位将在任务完成后释放，或稍后通过孤立槽位列表强制停用。`);
+        } else if (res.warning_code === 'legacy_extension_manual_slot_release') {
+          toast(`已解除「${vmName}」的本机别名；当前扩展版本较旧，如需释放槽位请升级扩展或手动停用该客机。`);
+        } else if (res.warning_code === 'addon_not_installed') {
+          toast(`已解除「${vmName}」的本机别名（未检测到信箱扩展）`);
+        } else if (res.unbound) {
+          toast(`已解除「${vmName}」的本机别名并释放槽位（原共享目录未被删除）`);
+        } else {
+          toast(`「${vmName}」尚未登记本机别名`);
+        }
+        await refreshStatus(false);
+      } catch (err) {
+        if (!force && (err.code === 'guest_has_uncollected' || err.code === 'guest_has_inflight')) {
+          showForceConfirm(
+            { kind: 'unbind', vm_type: vmType, vm_name: vmName },
+            `该客机${err.code === 'guest_has_inflight' ? '有正在执行的任务' : '有未收卷的任务结果'}。若继续强制操作：停用该客机以释放槽位；未收卷结果仍保留在宿主机，之后仍可收卷；绝不删除宿主目录或文件。是否确认强制停用？`,
+          );
+          return;
+        }
+        if (errEl) {
+          errEl.textContent = err.message || '解除别名失败';
+          errEl.hidden = false;
+        }
+        toast(err.message || '解除别名失败');
+      }
+    }
+
+    async function releaseOrphan(alias, force = false) {
+      const errEl = $('error-box');
+      if (errEl) errEl.hidden = true;
+      const fbox = $('unbind-force-box');
+      if (fbox) fbox.hidden = true;
+      pendingForceOp = null;
+      const body = force ? { alias, force: true } : { alias };
+      try {
+        const res = await api('/api/addon/release-orphan', { method: 'POST', body });
+        if (res.still_occupies_slot === true || res.warning_code === 'slot_still_occupied') {
+          toast(`客机「${alias}」仍有进行中任务，槽位暂未释放；任务完成后将释放，或可再次确认强制停用。`);
+        } else {
+          const olist = $('orphan-list');
+          if (olist && Array.isArray(olist.children)) {
+            const remaining = [];
+            for (const ch of olist.children) {
+              if (ch?.dataset?.alias !== alias) remaining.push(ch);
+            }
+            olist.children = remaining;
+            if (typeof olist.textContent === 'string' && !remaining.length) {
+              const obox = $('orphan-box');
+              if (obox) obox.hidden = true;
+            }
+          }
+          toast(`已停用孤立客机「${alias}」并释放槽位，现在可以重新绑定。`);
+        }
+        await refreshStatus(false);
+      } catch (err) {
+        if (!force && (err.code === 'guest_still_occupied' || err.code === 'guest_has_uncollected' || err.code === 'guest_has_inflight')) {
+          showForceConfirm(
+            { kind: 'orphan', alias },
+            `孤立客机「${alias}」仍有未完成或未收卷任务。若继续强制操作：停用该客机以释放槽位；扩展会将进行中任务移至旁路目录，未收卷结果仍保留在宿主机，之后仍可收卷；绝不删除宿主目录或文件。是否确认强制停用？`,
+          );
+          return;
+        }
+        if (errEl) {
+          errEl.textContent = err.message || '释放孤立客机槽位失败';
+          errEl.hidden = false;
+        }
+        toast(err.message || '释放孤立客机槽位失败');
       }
     }
 
@@ -571,16 +697,27 @@
         const idx = Number($('vm-select').value);
         const vm = vmChoices[idx];
         if (!vm) return;
-        try {
-          const res = await api('/api/addon/unbind-alias', {
-            method: 'POST',
-            body: { vm_type: vm.type, vm_name: vm.name },
-          });
-          clearBindTransientUI();
-          toast(res.unbound ? `已解除「${vm.name}」的本机别名占用（原共享目录未被删除）` : `「${vm.name}」尚未登记本机别名`);
-        } catch (err) {
-          toast(err.message || '解除别名失败');
+        await doUnbindVm(vm.type, vm.name, false);
+      });
+    }
+
+    if ($('unbind-force-confirm-btn')) {
+      $('unbind-force-confirm-btn').addEventListener('click', async () => {
+        const op = pendingForceOp;
+        if (!op) return;
+        pendingForceOp = null;
+        if ($('unbind-force-box')) $('unbind-force-box').hidden = true;
+        if (op.kind === 'unbind') {
+          await doUnbindVm(op.vm_type, op.vm_name, true);
+        } else if (op.kind === 'orphan') {
+          await releaseOrphan(op.alias, true);
         }
+      });
+    }
+    if ($('unbind-force-cancel-btn')) {
+      $('unbind-force-cancel-btn').addEventListener('click', () => {
+        pendingForceOp = null;
+        if ($('unbind-force-box')) $('unbind-force-box').hidden = true;
       });
     }
 

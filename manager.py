@@ -49,7 +49,7 @@ else:
     oneclick = None
 
 APP = 'gold-vm-manager'
-VERSION = '1.7.14'
+VERSION = '1.7.15'
 VPN_VALIDATE_PATH = '/api/preinstall/vpn/validate'
 # Cover JSON escaping for the 256 KiB input limit without raising other routes' caps.
 VPN_VALIDATE_MAX_WIRE = 6 * 256 * 1024 + 16384
@@ -258,16 +258,19 @@ class Controller:
                 dstate = self.debian.state()
                 if isinstance(dstate, dict):
                     eng = dstate.get('engine') if isinstance(dstate.get('engine'), dict) else {}
-                    gold = dstate.get('golden') if isinstance(dstate.get('golden'), dict) else {}
                     readiness = {
-                        'engine_ready': bool(eng.get('ready')),
-                        'golden_ready': bool(gold.get('ready')),
+                        # macOS: GoldDebianVM helper ready; Windows: full QEMU/OVMF/WHPX/gvproxy helper chain ready.
+                        'engine_ready': bool(eng.get('helper_ready')),
+                        'golden_ready': bool(eng.get('golden_ready')),
                         'mihomo_ready': bool(eng.get('mihomo_ready')),
                         'gvproxy_ready': bool(eng.get('gvproxy_ready')),
-                        'qemu_ready': bool(eng.get('qemu_ready')) if 'qemu_ready' in eng else False,
-                        'ovmf_ready': bool(eng.get('ovmf_ready')) if 'ovmf_ready' in eng else False,
-                        'whpx_available': bool(eng.get('whpx_available')) if 'whpx_available' in eng else False,
                     }
+                    if pcompat.IS_WINDOWS:
+                        readiness.update({
+                            'qemu_ready': bool(eng.get('qemu_ready')),
+                            'ovmf_ready': bool(eng.get('ovmf_ready')),
+                            'whpx_available': bool(eng.get('whpx_available')),
+                        })
             except Exception:  # noqa: BLE001
                 readiness = {}
             try:
@@ -420,12 +423,15 @@ class Controller:
                     raise AppError('请先检查更新并确认目标版本')
                 return self.addon.apply_update(payload['target_version'])
             if op == 'unbind-alias':
-                if set(payload) != {'vm_type', 'vm_name'}:
+                if type(payload) is not dict or not ({'vm_type', 'vm_name'} <= set(payload) <= {'vm_type', 'vm_name', 'force'}):
                     raise AppError('参数格式错误')
                 vm_type = payload.get('vm_type')
                 vm_name = payload.get('vm_name')
+                force = payload.get('force', False)
                 if type(vm_name) is not str or not vm_name:
                     raise AppError('请选择虚拟机')
+                if type(force) is not bool:
+                    raise AppError('force 参数必须是布尔值')
                 if vm_type == 'debian':
                     try:
                         reg = dreg.load_debian_registry(STATE_DIR)
@@ -439,7 +445,17 @@ class Controller:
                     vm_id = self._macos_vm_stable_id(vm_name)
                 else:
                     raise AppError('虚拟机类型必须是 debian 或 macos', 'invalid_vm_type', 400)
-                return self.addon.unbind_vm_alias(vm_type, vm_name, vm_id)
+                return self.addon.unbind_vm_alias(vm_type, vm_name, vm_id, force=force)
+            if op == 'release-orphan':
+                if type(payload) is not dict or not ({'alias'} <= set(payload) <= {'alias', 'force'}):
+                    raise AppError('参数格式错误')
+                alias = payload.get('alias')
+                force = payload.get('force', False)
+                if type(alias) is not str or not alias:
+                    raise AppError('请提供要释放的客机别名')
+                if type(force) is not bool:
+                    raise AppError('force 参数必须是布尔值')
+                return self.addon.release_orphan_guest(alias, force=force)
             if op == 'bind-vm':
                 allowed_keys = {'vm_type', 'vm_name', 'acknowledge_write', 'resolution', 'conflict_token'}
                 if set(payload) - allowed_keys:
@@ -517,6 +533,13 @@ class Controller:
     def bases(self):
         try:
             return managed_registry.registered_bases(VM_BASES, state_dir=STATE_DIR)
+        except managed_registry.SymlinkPathError:
+            canon = os.path.realpath(str(STATE_DIR))
+            raise AppError(
+                f'路径包含符号链接（主目录、状态目录或工具路径），出于安全限制已拒绝访问；请从真实规范路径运行（参考：{canon}）',
+                'symlink_home_unsupported',
+                409,
+            ) from None
         except ValueError as e:
             raise AppError(str(e), 'invalid_registry', 500) from None
 
@@ -545,7 +568,9 @@ class Controller:
             except (ValueError, OSError) as error:
                 raise AppError(str(error) if isinstance(error, ValueError) else '删除前置检查失败，未删除 VM', 'delete_rejected', 409) from None
         if self.addon is not None:
-            self.addon.remove_vm_alias('macos:' + stable_id)
+            cleanup = self.addon.remove_vm_alias('macos:' + stable_id)
+            if isinstance(cleanup, dict) and cleanup.get('addon_warning_code') and isinstance(res, dict):
+                res = {**res, 'addon_warning_code': cleanup['addon_warning_code']}
         return res
 
     def create_build(self, payload):
@@ -682,6 +707,13 @@ class Controller:
     def _inventory_tart(self):
         try:
             return lifecycle.inventory_tool(state_dir=STATE_DIR, legacy=TART)
+        except managed_registry.SymlinkPathError:
+            canon = os.path.realpath(str(STATE_DIR))
+            raise AppError(
+                f'路径包含符号链接（主目录、状态目录或工具路径），出于安全限制已拒绝访问；请从真实规范路径运行（参考：{canon}）',
+                'symlink_home_unsupported',
+                409,
+            ) from None
         except (OSError, ValueError, RuntimeError, TypeError):
             raise AppError('受审查的 Tart 工具记录未通过核对', 'tart_unavailable', 409) from None
 
@@ -974,12 +1006,27 @@ class Controller:
             build['terminal'] = build_terminal
         with self.events_lock:
             events_snapshot = list(self.events)
+        try:
+            config_vms = self._load_config().get('vms', {})
+        except AppError:
+            config_vms = None
         vms = []
         with self.lock:
             for child_vm, process in list(self.children.items()):
                 if process.poll() is not None:
                     self.children.pop(child_vm, None)
             for vm, base in self.bases().items():
+                if (config_vms is not None
+                        and vm in managed_registry.LEGACY_NAMES
+                        and vm not in inventory
+                        and not os.path.lexists(base)
+                        and not os.path.lexists(VM_ROOT / vm)
+                        and vm not in config_vms
+                        and vm not in self.children
+                        and vm not in self.operations
+                        and vm not in self.errors
+                        and not self.build_busy(vm)):
+                    continue
                 item = inventory.get(vm, {})
                 vm_state = item.get('State', 'missing')
                 error = self.errors.get(vm)
@@ -1236,7 +1283,9 @@ class Controller:
             vm_id = None
         res = self._debian_call(self.debian.delete_vm, vm, payload)
         if vm_id and self.addon is not None:
-            self.addon.remove_vm_alias('debian:' + vm_id)
+            cleanup = self.addon.remove_vm_alias('debian:' + vm_id)
+            if isinstance(cleanup, dict) and cleanup.get('addon_warning_code') and isinstance(res, dict):
+                res = {**res, 'addon_warning_code': cleanup['addon_warning_code']}
         return res
 
     def save_shares(self, vm, payload):

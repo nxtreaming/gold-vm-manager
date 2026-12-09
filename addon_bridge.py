@@ -63,6 +63,26 @@ SEMVER_RE = re.compile(r'^([0-9]+)\.([0-9]+)\.([0-9]+)$')
 SAFE_ALIAS_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$')
 SAFE_ERROR_CODE_RE = re.compile(r'^[a-z0-9_]{1,64}$')
 SAFE_HOST_RE = re.compile(r'^[a-z0-9_-]{1,32}$')
+SAFE_CAPABILITY_RE = re.compile(r'^[a-z0-9_-]{1,32}$')
+
+POLICY_409_CODES = frozenset((
+    'guest_limit_exceeded',
+    'guest_lock_timeout',
+    'guest_alias_case_conflict',
+    'duplicate_mailbox',
+    'guest_has_uncollected',
+    'guest_has_inflight',
+    'guest_still_occupied',
+))
+
+POLICY_409_MESSAGES = {
+    'guest_has_uncollected': '该客机仍有未收卷的信箱任务结果；请先收卷，或确认二次强制停用（未收卷结果仍保留在宿主机，之后仍可收卷）',
+    'guest_has_inflight': '该客机当前有正在执行的信箱任务；请等待完成，或确认二次强制停用（进行中任务将被移至旁路目录保留）',
+    'guest_still_occupied': '该孤立客机仍有未完成或未收卷任务占用槽位；可确认强制停用释放槽位（未收卷结果仍保留在宿主机）',
+    'guest_lock_timeout': '信箱扩展状态锁忙，请稍后重试',
+    'guest_alias_case_conflict': '信箱客机别名存在大小写冲突，请检查已占用列表或更换虚拟机名称',
+    'duplicate_mailbox': '信箱目录与扩展已有客机重复，请先解除旧占用或更换别名后重试',
+}
 
 FLOW_TTL_SECONDS = 30 * 60
 FAST_POLL_WINDOW_SECONDS = 120
@@ -740,6 +760,13 @@ def _sanitize_status_payload(doc):
                 'label': str(item.get('label') or '')[:160],
                 'done': bool(item.get('done')),
             })
+    caps_pub = []
+    if isinstance(doc.get('capabilities'), list):
+        for cap in doc['capabilities']:
+            if type(cap) is str and SAFE_CAPABILITY_RE.fullmatch(cap):
+                caps_pub.append(cap)
+                if len(caps_pub) >= 32:
+                    break
     return {
         'version': str(doc.get('version') or '')[:32],
         'build_date': str(doc.get('build_date') or '')[:32],
@@ -748,6 +775,31 @@ def _sanitize_status_payload(doc):
         'skills': skills_pub,
         'guests': guests_pub,
         'checklist': checklist_pub,
+        'capabilities': caps_pub,
+    }
+
+
+def _validate_guest_release_result(res, alias):
+    if (not isinstance(res, dict)
+            or res.get('ok') is not True
+            or type(res.get('protocol')) is not int
+            or res.get('protocol') != 1
+            or res.get('guest') != alias
+            or res.get('action') not in ('disabled', 'already_disabled', 'removed', 'not_registered')
+            or type(res.get('still_occupies_slot')) is not bool
+            or type(res.get('occupied_count')) is not int
+            or not (0 <= res['occupied_count'] <= 1024)
+            or type(res.get('max_enabled_guests')) is not int
+            or not (1 <= res['max_enabled_guests'] <= 64)):
+        raise AddonError('guest_release_failed', '扩展释放客机槽位返回格式异常', 502)
+    return {
+        'ok': True,
+        'protocol': 1,
+        'guest': alias,
+        'action': res['action'],
+        'still_occupies_slot': res['still_occupies_slot'],
+        'occupied_count': res['occupied_count'],
+        'max_enabled_guests': res['max_enabled_guests'],
     }
 
 
@@ -796,6 +848,8 @@ class AddonUpgradeService:
 
         self.lock = threading.RLock()
         self._install_lock = threading.Lock()
+        self._alias_ops = set()
+        self._alias_cond = threading.Condition(self.lock)
         self._status_fetch_lock = threading.Lock()
         self._status_cache = None
         self._status_cache_at = 0.0
@@ -875,7 +929,9 @@ class AddonUpgradeService:
     def _run_entry(self, args, entry_path=None, timeout=45):
         custom = entry_path is not None
         ep = Path(entry_path) if custom else self._entry_path()
-        if not ep.is_file() or ep.is_symlink():
+        if ep.is_symlink():
+            raise AddonError('unsafe_entry_permissions', '扩展入口文件权限或属主不安全，已拒绝执行', 500)
+        if not ep.is_file():
             raise AddonError('addon_not_installed', '尚未安装信箱扩展', 404)
         stop_dir = ep.parent.parent if custom else self._install_root()
         if not _check_owned_non_writable(ep, stop_at=stop_dir):
@@ -885,7 +941,7 @@ class AddonUpgradeService:
                 ['/usr/bin/python3', '-I', str(ep)] + list(args),
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
                 env=minimal_env(home=self.home_dir),
                 timeout=timeout,
             )
@@ -919,6 +975,22 @@ class AddonUpgradeService:
             'warnings': list(self._flow.get('warnings') or []),
             'version': self._flow.get('version'),
         }
+
+    def _probe_entry_status_strict(self):
+        """Fresh 12s status probe that never swallows errors or reads cached negative status."""
+        try:
+            rc, doc = self._run_entry(['status', '--protocol', '1', '--json'], timeout=12)
+        except AddonError as exc:
+            if exc.code in ('addon_not_installed', 'unsafe_entry_permissions', 'entry_timeout'):
+                raise
+            raise AddonError('addon_status_unavailable', '扩展状态探针不可用，已拒绝操作', 502) from None
+        if rc != 0 or not isinstance(doc, dict) or doc.get('ok') is not True:
+            raise AddonError('addon_status_unavailable', '扩展状态探针返回异常，已拒绝操作', 502)
+        entry_info = _sanitize_status_payload(doc)
+        with self.lock:
+            self._status_cache = (True, entry_info)
+            self._status_cache_at = self._clock()
+        return entry_info
 
     def _get_entry_status(self, force=False):
         now = self._clock()
@@ -978,6 +1050,7 @@ class AddonUpgradeService:
             'skills': entry_info.get('skills', []),
             'guests': entry_info.get('guests', []),
             'checklist': entry_info.get('checklist', []),
+            'capabilities': entry_info.get('capabilities', []),
             'hidden': self._read_visibility(),
             'pending_order': self._pending_order(),
             'flow': flow_pub,
@@ -1527,29 +1600,248 @@ class AddonUpgradeService:
         t.start()
         return {'ok': True, 'flow': self._public_flow()}
 
-    def remove_vm_alias(self, vm_key):
-        """Remove a VM's alias record when the VM is deleted or explicitly unbound."""
+    def remove_vm_alias(self, vm_key, *, wait_timeout=20.0):
+        """Wait boundedly for concurrent alias ops, release extension slot with --force, and always remove local alias."""
+        bounded_wait = max(0.0, min(float(wait_timeout), 20.0))
+        deadline = time.monotonic() + bounded_wait
         with self.lock:
+            while vm_key in self._alias_ops or self._install_lock.locked():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return {'removed': False, 'alias': None, 'addon_warning_code': 'alias_cleanup_deferred'}
+                self._alias_cond.wait(timeout=min(remaining, 0.25))
             try:
                 aliases = self._read_aliases()
-            except AddonError:
-                return False
-            if vm_key in aliases:
-                aliases.pop(vm_key, None)
-                self._save_aliases(aliases)
-                return True
-            return False
+            except AddonError as exc:
+                return {'removed': False, 'alias': None, 'addon_warning_code': exc.code}
+            alias = aliases.get(vm_key)
+            if alias is None:
+                return {'removed': False, 'alias': None, 'addon_warning_code': None}
+            self._alias_ops.add(vm_key)
 
-    def unbind_vm_alias(self, vm_type, vm_name, vm_id):
-        if vm_type not in ('debian', 'macos'):
-            raise AddonError('invalid_vm_type', '虚拟机类型必须是 debian 或 macos', 400)
-        vm_key = '%s:%s' % (vm_type, vm_id or vm_name)
+        warning_code = None
+        removed = False
+        try:
+            try:
+                entry_info = self._probe_entry_status_strict()
+                if 'guest_release_v1' in (entry_info.get('capabilities') or ()):
+                    rc, doc = self._run_entry(
+                        ['guest-release', '--protocol', '1', '--guest', alias, '--reason', 'delete', '--force', '--json'],
+                        timeout=15,
+                    )
+                    if rc != 0 or not isinstance(doc, dict) or doc.get('ok') is not True:
+                        raw_code = doc.get('error_code') if isinstance(doc, dict) else None
+                        warning_code = _sanitize_error_code(raw_code, 'guest_release_failed')
+                    else:
+                        validated = _validate_guest_release_result(doc, alias)
+                        if validated['still_occupies_slot']:
+                            warning_code = 'slot_still_occupied'
+                else:
+                    warning_code = 'legacy_extension_manual_slot_release'
+            except AddonError as exc:
+                warning_code = exc.code
+            except OSError:
+                warning_code = 'guest_release_failed'
+            finally:
+                self._invalidate_status_cache()
+        finally:
+            with self.lock:
+                try:
+                    aliases = self._read_aliases()
+                    if vm_key in aliases:
+                        aliases.pop(vm_key, None)
+                        self._save_aliases(aliases)
+                        removed = True
+                except AddonError as exc:
+                    if warning_code is None:
+                        warning_code = exc.code
+                finally:
+                    self._alias_ops.discard(vm_key)
+                    self._alias_cond.notify_all()
+        return {'removed': removed, 'alias': alias, 'addon_warning_code': warning_code}
+
+    def _rebuild_limit_details(self, doc):
+        def _safe_alias_list(raw):
+            if not isinstance(raw, list):
+                return []
+            out = []
+            for item in raw:
+                if type(item) is str and SAFE_ALIAS_RE.fullmatch(item):
+                    out.append(item)
+                    if len(out) >= 16:
+                        break
+            return out
+
+        def _safe_bounded_int(val, lo, hi):
+            return val if (type(val) is int and lo <= val <= hi) else None
+
+        enabled_guests = _safe_alias_list(doc.get('enabled_guests'))
+        occupied_guests = _safe_alias_list(doc.get('occupied_guests'))
+        enabled_count = _safe_bounded_int(doc.get('enabled_count'), 0, 1024)
+        occupied_count = _safe_bounded_int(doc.get('occupied_count'), 0, 1024)
+        max_enabled_guests = _safe_bounded_int(doc.get('max_enabled_guests'), 1, 64)
+
         with self.lock:
             aliases = self._read_aliases()
-            removed = aliases.pop(vm_key, None)
-            if removed is not None:
-                self._save_aliases(aliases)
-        return {'ok': True, 'unbound': removed is not None, 'alias': removed}
+        local_alias_set_cf = {v.casefold() for v in aliases.values()}
+        orphaned_guests = [g for g in occupied_guests if g.casefold() not in local_alias_set_cf]
+
+        details = {
+            'enabled_guests': enabled_guests,
+            'occupied_guests': occupied_guests,
+            'orphaned_guests': orphaned_guests,
+        }
+        if enabled_count is not None:
+            details['enabled_count'] = enabled_count
+        if occupied_count is not None:
+            details['occupied_count'] = occupied_count
+        if max_enabled_guests is not None:
+            details['max_enabled_guests'] = max_enabled_guests
+        return details, occupied_count, max_enabled_guests
+
+    def _raise_extension_error(self, doc, *, default_code, default_msg):
+        raw_code = doc.get('error_code') if isinstance(doc, dict) else None
+        code = _sanitize_error_code(raw_code, default_code)
+        if code in POLICY_409_CODES:
+            if code == 'guest_limit_exceeded':
+                details, occ, max_g = self._rebuild_limit_details(doc if isinstance(doc, dict) else {})
+                if occ is not None and max_g is not None:
+                    msg = f'信箱扩展已占用槽位达上限（{occ}/{max_g}），请先释放已解绑或不再使用的客机槽位'
+                else:
+                    msg = '信箱扩展已占用槽位达上限，请先释放不再使用的客机槽位后重试'
+                raise AddonError('guest_limit_exceeded', msg, 409, details)
+            raise AddonError(code, POLICY_409_MESSAGES[code], 409)
+        raise AddonError(default_code, default_msg, 502)
+
+    def unbind_vm_alias(self, vm_type, vm_name, vm_id, *, force=False):
+        if vm_type not in ('debian', 'macos'):
+            raise AddonError('invalid_vm_type', '虚拟机类型必须是 debian 或 macos', 400)
+        if type(force) is not bool:
+            raise AddonError('invalid_request', 'force 参数必须是布尔值', 400)
+        vm_key = '%s:%s' % (vm_type, vm_id or vm_name)
+        with self.lock:
+            if self._install_lock.locked() or vm_key in self._alias_ops:
+                raise AddonError('alias_operation_in_progress', '该虚拟机正在执行信箱绑定或解绑操作，请稍后重试', 409)
+            aliases = self._read_aliases()
+            alias = aliases.get(vm_key)
+            if alias is None:
+                return {'ok': True, 'unbound': False, 'alias': None}
+            self._alias_ops.add(vm_key)
+
+        try:
+            try:
+                entry_info = self._probe_entry_status_strict()
+            except AddonError as probe_err:
+                if probe_err.code == 'addon_not_installed':
+                    with self.lock:
+                        aliases = self._read_aliases()
+                        removed = aliases.pop(vm_key, None)
+                        if removed is not None:
+                            self._save_aliases(aliases)
+                    return {
+                        'ok': True,
+                        'unbound': removed is not None,
+                        'alias': removed,
+                        'warning_code': 'addon_not_installed',
+                    }
+                raise
+
+            if 'guest_release_v1' not in (entry_info.get('capabilities') or ()):
+                with self.lock:
+                    aliases = self._read_aliases()
+                    removed = aliases.pop(vm_key, None)
+                    if removed is not None:
+                        self._save_aliases(aliases)
+                return {
+                    'ok': True,
+                    'unbound': removed is not None,
+                    'alias': removed,
+                    'warning_code': 'legacy_extension_manual_slot_release',
+                }
+
+            argv = ['guest-release', '--protocol', '1', '--guest', alias, '--reason', 'unbind']
+            if force:
+                argv.append('--force')
+            argv.append('--json')
+            try:
+                rc, doc = self._run_entry(argv, timeout=15)
+            finally:
+                self._invalidate_status_cache()
+            if rc != 0 or not isinstance(doc, dict) or doc.get('ok') is not True:
+                self._raise_extension_error(doc, default_code='guest_release_failed', default_msg='扩展释放客机槽位失败')
+            validated = _validate_guest_release_result(doc, alias)
+
+            with self.lock:
+                aliases = self._read_aliases()
+                removed = aliases.pop(vm_key, None)
+                if removed is not None:
+                    self._save_aliases(aliases)
+
+            out = {
+                'ok': True,
+                'unbound': removed is not None,
+                'alias': removed if removed is not None else alias,
+                'action': validated['action'],
+                'still_occupies_slot': validated['still_occupies_slot'],
+                'occupied_count': validated['occupied_count'],
+                'max_enabled_guests': validated['max_enabled_guests'],
+            }
+            if validated['still_occupies_slot']:
+                out['warning_code'] = 'slot_still_occupied'
+            return out
+        finally:
+            with self.lock:
+                self._alias_ops.discard(vm_key)
+                self._alias_cond.notify_all()
+
+    def release_orphan_guest(self, alias, *, force=False):
+        if type(alias) is not str or not SAFE_ALIAS_RE.fullmatch(alias):
+            raise AddonError('invalid_alias', '客机别名格式无效', 400)
+        if type(force) is not bool:
+            raise AddonError('invalid_request', 'force 参数必须是布尔值', 400)
+        guard_key = 'orphan:' + alias.casefold()
+        with self.lock:
+            if self._install_lock.locked() or guard_key in self._alias_ops:
+                raise AddonError('alias_operation_in_progress', '该客机槽位正在执行释放操作，请稍后重试', 409)
+            aliases = self._read_aliases()
+            if any(v.casefold() == alias.casefold() for v in aliases.values()):
+                raise AddonError('alias_is_bound', '该别名仍绑定于本机虚拟机，请直接在上方选择该虚拟机后解绑', 409)
+            self._alias_ops.add(guard_key)
+
+        try:
+            entry_info = self._probe_entry_status_strict()
+            if 'guest_release_v1' not in (entry_info.get('capabilities') or ()):
+                raise AddonError(
+                    'legacy_extension_manual_slot_release',
+                    '当前已安装的信箱扩展版本不支持自动释放孤立槽位，请升级扩展或手动停用该客机',
+                    409,
+                )
+            argv = ['guest-release', '--protocol', '1', '--guest', alias, '--reason', 'orphan']
+            if force:
+                argv.append('--force')
+            argv.append('--json')
+            try:
+                rc, doc = self._run_entry(argv, timeout=15)
+            finally:
+                self._invalidate_status_cache()
+            if rc != 0 or not isinstance(doc, dict) or doc.get('ok') is not True:
+                self._raise_extension_error(doc, default_code='guest_release_failed', default_msg='释放孤立客机槽位失败')
+            validated = _validate_guest_release_result(doc, alias)
+            out = {
+                'ok': True,
+                'alias': alias,
+                'action': validated['action'],
+                'still_occupies_slot': validated['still_occupies_slot'],
+                'occupied_count': validated['occupied_count'],
+                'max_enabled_guests': validated['max_enabled_guests'],
+            }
+            if validated['still_occupies_slot']:
+                out['warning_code'] = 'slot_still_occupied'
+            return out
+        finally:
+            with self.lock:
+                self._alias_ops.discard(guard_key)
+                self._alias_cond.notify_all()
 
     def _compute_alias_candidate(self, vm_type, vm_name, vm_id, known_guests=()):
         """Compute alias in memory without writing to disk; verify uniqueness fail-closed."""
@@ -1662,118 +1954,163 @@ class AddonUpgradeService:
         if resolution is not None and resolution not in ('fix_ro', 'replace', 'reenable'):
             raise AddonError('invalid_resolution', '冲突处理方式无效', 400)
 
-        _installed, entry_info = self._get_entry_status(force=False)
+        entry_info = self._probe_entry_status_strict()
         known_guests = entry_info.get('guests') or ()
-        with self.lock:
-            vm_key, alias = self._compute_alias_candidate(vm_type, vm_name, vm_id, known_guests=known_guests)
-
         snapshot_digest = _shares_snapshot_digest(existing_shares)
-        if resolution is not None:
-            self._consume_conflict_token(conflict_token, vm_key, snapshot_digest)
+        vm_key = '%s:%s' % (vm_type, vm_id or vm_name)
+        with self.lock:
+            if self._install_lock.locked() or vm_key in self._alias_ops:
+                raise AddonError('alias_operation_in_progress', '该虚拟机正在执行信箱绑定或解绑操作，请稍后重试', 409)
+            aliases_before = self._read_aliases()
+            had_alias_before = vm_key in aliases_before
+            vm_key, alias = self._compute_alias_candidate(vm_type, vm_name, vm_id, known_guests=known_guests)
+            if resolution is not None:
+                self._consume_conflict_token(conflict_token, vm_key, snapshot_digest)
+            self._alias_ops.add(vm_key)
 
-        # 1. Dry-run FIRST: learn target host dirs without touching disk or alias table
-        rc_dry, dry = self._run_entry([
-            'bind-prepare', '--protocol', '1',
-            '--guest', alias, '--os', vm_type, '--dry-run', '--json',
-        ])
-        if rc_dry != 0 or not dry.get('ok'):
-            raise AddonError(_sanitize_error_code(dry.get('error_code'), 'bind_prepare_failed'), '信箱路径预检失败', 500)
+        try:
+            # 1. Dry-run FIRST: learn target host dirs without touching disk or alias table
+            rc_dry, dry = self._run_entry([
+                'bind-prepare', '--protocol', '1',
+                '--guest', alias, '--os', vm_type, '--dry-run', '--json',
+            ])
+            if rc_dry != 0 or not isinstance(dry, dict) or dry.get('ok') is not True:
+                self._raise_extension_error(dry, default_code='bind_prepare_failed', default_msg='信箱路径预检失败')
 
-        in_dir, out_dir = self._validate_bind_dirs(dry)
-        guest_cmd = _validate_guest_command(dry.get('guest_install_command', ''))
-        _, in_parts = _norm_path_parts(in_dir)
-        _, out_parts = _norm_path_parts(out_dir)
+            in_dir, out_dir = self._validate_bind_dirs(dry)
+            guest_cmd = _validate_guest_command(dry.get('guest_install_command', ''))
+            _, in_parts = _norm_path_parts(in_dir)
+            _, out_parts = _norm_path_parts(out_dir)
 
-        # 2. Cross-VM ground-truth uniqueness check across ALL other Debian & macOS VMs
-        for other_key, other_shares in (other_vms_shares or {}).items():
-            if other_key == vm_key:
-                continue
-            for sh in (other_shares or ()):
-                if not isinstance(sh, dict) or not sh.get('path'):
+            # 2. Cross-VM ground-truth uniqueness check across ALL other Debian & macOS VMs
+            for other_key, other_shares in (other_vms_shares or {}).items():
+                if other_key == vm_key:
                     continue
-                _, sp = _norm_path_parts(sh['path'])
-                if _paths_overlap(sp, in_parts) or _paths_overlap(sp, out_parts):
-                    raise AddonError(
-                        'mailbox_used_by_other_vm',
-                        '目标信箱目录已被另一台虚拟机挂载，已拒绝共用信箱目录',
-                        409,
-                        {'owner': other_key, 'path': str(sh.get('path'))},
-                    )
+                for sh in (other_shares or ()):
+                    if not isinstance(sh, dict) or not sh.get('path'):
+                        continue
+                    _, sp = _norm_path_parts(sh['path'])
+                    if _paths_overlap(sp, in_parts) or _paths_overlap(sp, out_parts):
+                        raise AddonError(
+                            'mailbox_used_by_other_vm',
+                            '目标信箱目录已被另一台虚拟机挂载，已拒绝共用信箱目录',
+                            409,
+                            {'owner': other_key, 'path': str(sh.get('path'))},
+                        )
 
-        # 3. Evaluate conflict decision table BEFORE touching disk
-        action, merged_shares, details = evaluate_share_binding(existing_shares, in_dir, out_dir, resolution=resolution)
-        if action == 'conflict':
-            ctok = self._mint_conflict_token(vm_key, snapshot_digest, details.get('reason', ''))
-            details['conflict_token'] = ctok
-            raise AddonError('share_conflict', '检测到已有同名或冲突的共享目录配置，请选择处理方式', 409, details)
+            # 3. Evaluate conflict decision table BEFORE touching disk
+            action, merged_shares, details = evaluate_share_binding(existing_shares, in_dir, out_dir, resolution=resolution)
+            if action == 'conflict':
+                ctok = self._mint_conflict_token(vm_key, snapshot_digest, details.get('reason', ''))
+                details['conflict_token'] = ctok
+                raise AddonError('share_conflict', '检测到已有同名或冲突的共享目录配置，请选择处理方式', 409, details)
 
-        # 4. Pre-save CAS check before live bind-prepare so we don't create dirs on stale state
-        if read_current_shares_fn is not None:
-            fresh_shares = read_current_shares_fn()
-            if _shares_snapshot_digest(fresh_shares) != snapshot_digest:
-                raise AddonError('shares_changed_concurrently', '虚拟机共享目录刚被其他操作修改，请刷新后重试', 409)
+            # 4. Pre-save CAS check before live bind-prepare so we don't create dirs on stale state
+            if read_current_shares_fn is not None:
+                fresh_shares = read_current_shares_fn()
+                if _shares_snapshot_digest(fresh_shares) != snapshot_digest:
+                    raise AddonError('shares_changed_concurrently', '虚拟机共享目录刚被其他操作修改，请刷新后重试', 409)
 
-        # 5. Conflict-free -> live bind-prepare (creates in/out/private + atomic guest staging)
-        rc_live, live = self._run_entry([
-            'bind-prepare', '--protocol', '1',
-            '--guest', alias, '--os', vm_type, '--json',
-        ])
-        if rc_live != 0 or not live.get('ok'):
-            raise AddonError(_sanitize_error_code(live.get('error_code'), 'bind_prepare_failed'), '初始化信箱目录失败', 500)
-        self._validate_bind_dirs(dry, live)
-        final_cmd = _validate_guest_command(live.get('guest_install_command') or guest_cmd)
+            # 5. Conflict-free -> live bind-prepare (creates in/out/private + atomic guest staging)
+            rc_live, live = self._run_entry([
+                'bind-prepare', '--protocol', '1',
+                '--guest', alias, '--os', vm_type, '--json',
+            ])
+            if rc_live != 0 or not isinstance(live, dict) or live.get('ok') is not True:
+                self._raise_extension_error(live, default_code='bind_prepare_failed', default_msg='初始化信箱目录失败')
 
-        if action == 'already_bound':
-            with self.lock:
-                aliases = self._read_aliases()
-                aliases[vm_key] = alias
-                self._save_aliases(aliases)
-            self._invalidate_status_cache()
+            try:
+                self._validate_bind_dirs(dry, live)
+                final_cmd = _validate_guest_command(live.get('guest_install_command') or guest_cmd)
+
+                if action == 'already_bound':
+                    with self.lock:
+                        aliases = self._read_aliases()
+                        for other_key, other_alias in aliases.items():
+                            if other_key != vm_key and other_alias.casefold() == alias.casefold():
+                                raise AddonError('alias_conflict', '信箱别名已被另一台虚拟机占用，请先解绑或更换名称', 409)
+                        aliases[vm_key] = alias
+                        self._save_aliases(aliases)
+                    self._invalidate_status_cache()
+                    return {
+                        'ok': True,
+                        'status': 'already_bound',
+                        'alias': alias,
+                        'in_dir': in_dir,
+                        'out_dir': out_dir,
+                        'guest_install_command': final_cmd,
+                        'restart_required': False,
+                    }
+
+                # 6. Final CAS + non-agent-out write-escalation guard right before real save_shares_fn
+                if read_current_shares_fn is not None:
+                    fresh_shares = read_current_shares_fn()
+                    if _shares_snapshot_digest(fresh_shares) != snapshot_digest:
+                        raise AddonError('shares_changed_concurrently', '虚拟机共享目录刚被其他操作修改，请刷新后重试', 409)
+                    old_rw_others = {
+                        (s.get('name'), s.get('path'))
+                        for s in (fresh_shares or ())
+                        if isinstance(s, dict) and str(s.get('name') or '').casefold() not in ('agent-in', 'agent-out')
+                        and s.get('enabled') is True and s.get('read_only') is False
+                    }
+                    new_rw_others = {
+                        (s.get('name'), s.get('path'))
+                        for s in merged_shares
+                        if str(s.get('name') or '').casefold() not in ('agent-in', 'agent-out')
+                        and s.get('enabled') is True and s.get('read_only') is False
+                    }
+                    if new_rw_others - old_rw_others:
+                        raise AddonError('unexpected_write_escalation', '检测到非信箱目录写权限变化，已中止保存', 409)
+
+                # 7. Persist shares via real controller save_shares_fn; only persist alias AFTER save succeeds!
+                save_res = save_shares_fn({'shares': merged_shares, 'acknowledge_write': True})
+                with self.lock:
+                    aliases = self._read_aliases()
+                    for other_key, other_alias in aliases.items():
+                        if other_key != vm_key and other_alias.casefold() == alias.casefold():
+                            raise AddonError('alias_conflict', '信箱别名已被另一台虚拟机占用，请先解绑或更换名称', 409)
+                    aliases[vm_key] = alias
+                    self._save_aliases(aliases)
+                self._invalidate_status_cache()
+            except Exception as exc:
+                if not had_alias_before:
+                    rollback_warn = None
+                    try:
+                        rb_rc, rb_doc = self._run_entry(
+                            ['guest-release', '--protocol', '1', '--guest', alias, '--reason', 'bind_rollback', '--json'],
+                            timeout=15,
+                        )
+                        if rb_rc != 0 or not isinstance(rb_doc, dict) or rb_doc.get('ok') is not True:
+                            raw_rb = rb_doc.get('error_code') if isinstance(rb_doc, dict) else None
+                            rollback_warn = _sanitize_error_code(raw_rb, 'bind_rollback_failed')
+                        else:
+                            rb_val = _validate_guest_release_result(rb_doc, alias)
+                            if rb_val['still_occupies_slot']:
+                                rollback_warn = 'slot_still_occupied'
+                    except AddonError as rb_err:
+                        rollback_warn = rb_err.code
+                    except OSError:
+                        rollback_warn = 'bind_rollback_failed'
+                    finally:
+                        self._invalidate_status_cache()
+                    if rollback_warn and hasattr(exc, 'details'):
+                        if exc.details is None:
+                            exc.details = {}
+                        if isinstance(exc.details, dict):
+                            exc.details['rollback_warning_code'] = rollback_warn
+                raise
+
+            restart_req = bool(save_res.get('pending_share_changes')) if isinstance(save_res, dict) and 'pending_share_changes' in save_res else bool(vm_running)
             return {
                 'ok': True,
-                'status': 'already_bound',
+                'status': 'bound_pending_restart' if restart_req else 'bound',
                 'alias': alias,
                 'in_dir': in_dir,
                 'out_dir': out_dir,
                 'guest_install_command': final_cmd,
-                'restart_required': False,
+                'restart_required': restart_req,
             }
-
-        # 6. Final CAS + non-agent-out write-escalation guard right before real save_shares_fn
-        if read_current_shares_fn is not None:
-            fresh_shares = read_current_shares_fn()
-            if _shares_snapshot_digest(fresh_shares) != snapshot_digest:
-                raise AddonError('shares_changed_concurrently', '虚拟机共享目录刚被其他操作修改，请刷新后重试', 409)
-            old_rw_others = {
-                (s.get('name'), s.get('path'))
-                for s in (fresh_shares or ())
-                if isinstance(s, dict) and str(s.get('name') or '').casefold() not in ('agent-in', 'agent-out')
-                and s.get('enabled') is True and s.get('read_only') is False
-            }
-            new_rw_others = {
-                (s.get('name'), s.get('path'))
-                for s in merged_shares
-                if str(s.get('name') or '').casefold() not in ('agent-in', 'agent-out')
-                and s.get('enabled') is True and s.get('read_only') is False
-            }
-            if new_rw_others - old_rw_others:
-                raise AddonError('unexpected_write_escalation', '检测到非信箱目录写权限变化，已中止保存', 409)
-
-        # 7. Persist shares via real controller save_shares_fn; only persist alias AFTER save succeeds!
-        save_res = save_shares_fn({'shares': merged_shares, 'acknowledge_write': True})
-        with self.lock:
-            aliases = self._read_aliases()
-            aliases[vm_key] = alias
-            self._save_aliases(aliases)
-        self._invalidate_status_cache()
-
-        restart_req = bool(save_res.get('pending_share_changes')) if isinstance(save_res, dict) and 'pending_share_changes' in save_res else bool(vm_running)
-        return {
-            'ok': True,
-            'status': 'bound_pending_restart' if restart_req else 'bound',
-            'alias': alias,
-            'in_dir': in_dir,
-            'out_dir': out_dir,
-            'guest_install_command': final_cmd,
-            'restart_required': restart_req,
-        }
+        finally:
+            with self.lock:
+                self._alias_ops.discard(vm_key)
+                self._alias_cond.notify_all()

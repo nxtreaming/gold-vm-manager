@@ -155,9 +155,13 @@
     }
   }
 
-  function openDialog() {
+  function openDialog(options = {}) {
     const dlg = $('diagnostics-dialog');
     if (!dlg) return;
+    if (options.resetCheckbox !== false) {
+      const cb = $('diag-include-runtime-logs');
+      if (cb) cb.checked = false;
+    }
     if (!dlg.open) {
       if (typeof dlg.showModal === 'function') dlg.showModal();
       else dlg.setAttribute('open', '');
@@ -175,9 +179,12 @@
     if (exporting) return lastExport;
     const destination = options.destination === 'private' ? 'private' : 'desktop';
     const reveal = options.reveal !== false;
-    const includeRuntimeLogs = options.includeRuntimeLogs === true;
+    const cb = $('diag-include-runtime-logs');
+    const includeRuntimeLogs = typeof options.includeRuntimeLogs === 'boolean'
+      ? options.includeRuntimeLogs
+      : Boolean(cb?.checked === true);
 
-    openDialog();
+    openDialog({ resetCheckbox: false });
     setBusyUI(true);
     const statusEl = $('diagnostics-status');
     if (statusEl) {
@@ -225,15 +232,23 @@
   function bindUI() {
     const sidebarBtn = $('export-diagnostics-btn');
     if (sidebarBtn) {
-      sidebarBtn.addEventListener('click', () => { exportNow({ destination: 'desktop', reveal: true }); });
+      sidebarBtn.addEventListener('click', () => { openDialog({ resetCheckbox: true }); });
     }
     const desktopBtn = $('diagnostics-export-desktop-btn');
     if (desktopBtn) {
-      desktopBtn.addEventListener('click', () => { exportNow({ destination: 'desktop', reveal: true }); });
+      desktopBtn.addEventListener('click', () => exportNow({
+        destination: 'desktop',
+        reveal: true,
+        includeRuntimeLogs: $('diag-include-runtime-logs')?.checked === true,
+      }));
     }
     const privateBtn = $('diagnostics-private-btn');
     if (privateBtn) {
-      privateBtn.addEventListener('click', () => { exportNow({ destination: 'private', reveal: true }); });
+      privateBtn.addEventListener('click', () => exportNow({
+        destination: 'private',
+        reveal: true,
+        includeRuntimeLogs: $('diag-include-runtime-logs')?.checked === true,
+      }));
     }
     const revealBtn = $('diagnostics-reveal-btn');
     if (revealBtn) {
@@ -249,7 +264,7 @@
     }
     const addonErrBtn = $('addon-export-diag-btn');
     if (addonErrBtn) {
-      addonErrBtn.addEventListener('click', () => { exportNow({ destination: 'desktop', reveal: true }); });
+      addonErrBtn.addEventListener('click', () => { openDialog({ resetCheckbox: true }); });
     }
   }
 

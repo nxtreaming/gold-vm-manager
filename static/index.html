@@ -182,6 +182,17 @@
             <button id="addon-conflict-replace-btn" class="button button-primary" type="button">替换为新信箱目录</button>
           </div>
         </div>
+        <div id="addon-orphan-box" class="addon-conflict-box" hidden>
+          <p id="addon-orphan-text"></p>
+          <div id="addon-orphan-list" class="addon-row-actions"></div>
+        </div>
+        <div id="addon-unbind-force-box" class="addon-conflict-box" hidden>
+          <p id="addon-unbind-force-text"></p>
+          <div class="addon-row-actions">
+            <button id="addon-unbind-force-confirm-btn" class="button button-danger" type="button">确认强制停用并释放槽位</button>
+            <button id="addon-unbind-force-cancel-btn" class="button button-secondary" type="button">取消</button>
+          </div>
+        </div>
         <div id="addon-bind-result" class="addon-bind-result" hidden>
           <p id="addon-bind-result-msg" class="form-note"></p>
           <div class="addon-cmd-box">
@@ -240,7 +251,7 @@
   <dialog id="delete-dialog" class="modal confirm-modal" aria-labelledby="delete-title" aria-describedby="delete-description">
     <form id="delete-form" novalidate>
       <div class="modal-heading"><h2 id="delete-title">永久删除 VM</h2><button class="icon-button dialog-close" type="button" aria-label="关闭">×</button></div>
-      <p id="delete-description" class="write-warning">不可撤销：永久删除选中 VM 的磁盘、配置与暂停状态，不提供撤销或备份。不会删除宿主共享目录原文件；不会撤销远端令牌或清除宿主备份。运行中的 VM 必须先正常关机；本操作不会自动关机或强制停止。</p>
+      <p id="delete-description" class="write-warning">不可撤销：永久删除选中 VM 的磁盘、配置与暂停状态，不提供撤销或备份。不会删除宿主共享目录原文件；若该 VM 已绑定信箱扩展，删除时扩展会自动解除其槽位并将进行中的信箱任务移至旁路目录保留，绝不删除宿主目录或任务结果。不会撤销远端令牌或清除宿主备份。运行中的 VM 必须先正常关机；本操作不会自动关机或强制停止。</p>
       <p id="delete-error" class="form-error" role="alert" hidden></p>
       <div class="modal-footer"><button class="button button-secondary dialog-close" type="button">取消</button><button id="delete-submit" class="button button-danger" type="submit" disabled>永久删除 VM</button></div>
     </form>
@@ -280,6 +291,10 @@
       <button id="diagnostics-close-icon" class="icon-button" type="button" aria-label="关闭对话框">×</button>
     </div>
     <p id="diagnostics-status" class="modal-description">已自动排除访问令牌、代理节点配置、密码与虚拟机文件；发送前建议自行打开复查。</p>
+    <label class="checkbox-label">
+      <input id="diag-include-runtime-logs" type="checkbox">
+      <span>包含脱敏后的 Debian 运行日志（排查启动或构建卡住时勾选）</span>
+    </label>
     <div id="diagnostics-result" class="diagnostics-result-box" hidden>
       <code id="diagnostics-path" class="diagnostics-path"></code>
       <p id="diagnostics-meta" class="form-note"></p>

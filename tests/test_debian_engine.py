@@ -862,6 +862,56 @@ class DebianRegistryAndControllerTests(unittest.TestCase):
         self.assertTrue(res2['ok'])
         self.assertNotIn('--mirror', spawned[1])
 
+    def test_t005_2_3_4_timeout_golden_operation_and_concurrent_create_vm(self):
+        """T-005-2 (H-3), T-005-3 (M-3), T-005-4 (M-4)."""
+        ctrl = debian_engine.DebianController(self.state_dir, ROOT)
+
+        # T-005-2: invalid build_timeout_seconds rejected with 400
+        with unittest.mock.patch.object(debian_engine.subprocess, 'Popen', side_effect=AssertionError('must not spawn')):
+            for bad in (True, False, '3600', 299, 7201, None):
+                with self.subTest(bad=bad), self.assertRaises(debian_engine.DebianControllerError) as ctx:
+                    ctrl.start_golden_build({'disk_gib': 16, 'build_timeout_seconds': bad})
+                self.assertEqual(ctx.exception.status, 400)
+
+        spawned = []
+        class _FakeProc:
+            pid = 515151
+            def wait(self): return 0
+
+        def fake_popen(argv, **_kw):
+            spawned.append(list(argv))
+            return _FakeProc()
+
+        with unittest.mock.patch.object(debian_engine.subprocess, 'Popen', side_effect=fake_popen), \
+                unittest.mock.patch.object(debian_engine, '_reap_process'):
+            res = ctrl.start_golden_build({'disk_gib': 16, 'build_timeout_seconds': 5400})
+        self.assertTrue(res['ok'])
+        self.assertIn('--build-timeout', spawned[0])
+        self.assertEqual(spawned[0][spawned[0].index('--build-timeout') + 1], '5400')
+        self.assertEqual(res['job']['timeout_seconds'], 5400)
+
+        # T-005-3: state() exposes top-level golden_operation
+        self.assertIsNone(ctrl.state()['golden_operation'])
+        with ctrl.lock:
+            ctrl.operations['__golden__'] = {'action': 'prepare-ensure-tools', 'started_at': '2026-12-09T00:00:00Z'}
+        try:
+            st = ctrl.state()
+            self.assertEqual(st['golden_operation'], 'prepare-ensure-tools')
+        finally:
+            with ctrl.lock:
+                ctrl.operations.pop('__golden__', None)
+
+        # T-005-4: concurrent create_vm while operations[name] is active -> 409 busy (NEVER NameError!)
+        with ctrl.lock:
+            ctrl.operations['dup-vm'] = {'action': 'create', 'started_at': '2026-12-09T00:00:00Z'}
+        try:
+            with self.assertRaises(debian_engine.DebianControllerError) as ctx_dup:
+                ctrl.create_vm({'name': 'dup-vm', 'cpus': 4, 'memory_gib': 4})
+            self.assertEqual((ctx_dup.exception.code, ctx_dup.exception.status), ('busy', 409))
+        finally:
+            with ctrl.lock:
+                ctrl.operations.pop('dup-vm', None)
+
 
 if __name__ == '__main__':
     unittest.main()

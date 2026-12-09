@@ -169,3 +169,73 @@ test('L-18 & M-10: check-update requires explicit confirmation before apply-upda
   const localCall = calls.find((c) => c.route === '/api/addon/install-local');
   assert.deepEqual(localCall.body, { pick_id: 'opaque-pick-id-1234567890' });
 });
+
+test('T-005-1 (f): orphan release UI, 2-step force confirmations, and slot_still_occupied non-released wording', async () => {
+  const calls = [];
+  let unbindMode = 'inflight';
+  let orphanMode = 'still_occupied';
+  const f = fixture({
+    apiHandler: async (route, opts) => {
+      calls.push({ route, body: opts?.body });
+      if (route === '/api/addon/status') {
+        return { ok: true, installed: true, version: '1.0.5', hidden: false, skills: [], checklist: [], flow: null };
+      }
+      if (route === '/api/debian/state') return { ok: true, vms: [{ name: 'linux-1', state: 'stopped' }] };
+      if (route === '/api/state') return { ok: true, vms: [] };
+      if (route === '/api/addon/bind-vm') {
+        const err = new Error('槽位已满');
+        err.code = 'guest_limit_exceeded';
+        err.details = { orphaned_guests: ['OldOrphan'], occupied_guests: ['OldOrphan'] };
+        throw err;
+      }
+      if (route === '/api/addon/unbind-alias') {
+        if (unbindMode === 'inflight' && !opts.body.force) {
+          const err = new Error('有进行中任务');
+          err.code = 'guest_has_inflight';
+          throw err;
+        }
+        return { ok: true, unbound: true, alias: 'linux-1', still_occupies_slot: true, warning_code: 'slot_still_occupied' };
+      }
+      if (route === '/api/addon/release-orphan') {
+        if (orphanMode === 'still_occupied' && !opts.body.force) {
+          const err = new Error('仍有未收卷任务');
+          err.code = 'guest_still_occupied';
+          throw err;
+        }
+        return { ok: true, alias: opts.body.alias, still_occupies_slot: false, occupied_count: 0, max_enabled_guests: 2 };
+      }
+      return { ok: true };
+    },
+  });
+
+  await f.n('upgrade-btn').trigger('click');
+  f.n('bind-ack').checked = true;
+  f.n('vm-select').value = '0';
+
+  // 1. guest_limit_exceeded renders orphaned_guests with "释放此占用" button
+  await f.n('bind-btn').trigger('click');
+  assert.equal(f.n('orphan-box').hidden, false);
+  const orphanRow = f.n('orphan-list').children[0];
+  assert.ok(orphanRow);
+  const orphanBtn = orphanRow.children.find((c) => c.textContent === '释放此占用');
+  assert.ok(orphanBtn);
+
+  // 2. Clicking "释放此占用" triggers 2-step force confirmation when guest_still_occupied
+  await orphanBtn.trigger('click');
+  assert.equal(f.n('unbind-force-box').hidden, false);
+  assert.match(f.n('unbind-force-text').textContent, /停用该客机以释放槽位；.*未收卷结果仍保留在宿主机，之后仍可收卷；绝不删除宿主目录或文件/);
+  await f.n('unbind-force-confirm-btn').trigger('click');
+  const orphForceCall = calls.find((c) => c.route === '/api/addon/release-orphan' && c.body.force === true);
+  assert.deepEqual(orphForceCall.body, { alias: 'OldOrphan', force: true });
+
+  // 3. Unbind with guest_has_inflight -> 2-step force confirm -> force:true -> slot_still_occupied never says "released/已释放"
+  await f.n('unbind-btn').trigger('click');
+  assert.equal(f.n('unbind-force-box').hidden, false);
+  assert.match(f.n('unbind-force-text').textContent, /停用该客机以释放槽位；未收卷结果仍保留在宿主机，之后仍可收卷；绝不删除宿主目录或文件/);
+  await f.n('unbind-force-confirm-btn').trigger('click');
+  const unbindForceCall = calls.find((c) => c.route === '/api/addon/unbind-alias' && c.body.force === true);
+  assert.deepEqual(unbindForceCall.body, { vm_type: 'debian', vm_name: 'linux-1', force: true });
+  const lastToast = f.toasts[f.toasts.length - 1];
+  assert.doesNotMatch(lastToast, /已释放|released/i);
+  assert.match(lastToast, /槽位将在任务完成后释放/);
+});

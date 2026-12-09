@@ -14,6 +14,7 @@
   let selectedDebian = null;
   let barSig = '';
   let listSig = '';
+  let goldenRecoveryTimer = null;
   const cardSigs = new Map();
   const stoppingSince = new Map();
   let returnFocusKey = '';
@@ -319,13 +320,30 @@
     if (!eng.gvproxy_ready) missing.push('网络组件');
     if (!eng.mihomo_ready) missing.push('代理组件');
     const build = lastData?.golden_build || null;
+    const goldenOp = lastData?.golden_operation || null;
     return {
       eng,
       build,
+      goldenOp,
       building: Boolean(build && build.active),
+      goldenBusy: Boolean((build && build.active) || goldenOp),
       goldenReady: Boolean(eng.golden_ready),
       missing,
     };
+  }
+
+  function startGoldenRecoveryPolling() {
+    if (goldenRecoveryTimer !== null) return;
+    let ticks = 0;
+    const poll = async () => {
+      goldenRecoveryTimer = null;
+      ticks += 1;
+      await refresh(true);
+      if ((lastData?.golden_operation || lastData?.golden_build?.active) && ticks < 360) {
+        goldenRecoveryTimer = setTimeout(poll, POLL_MS);
+      }
+    };
+    goldenRecoveryTimer = setTimeout(poll, POLL_MS);
   }
 
   // ---------- dialogs ----------
@@ -477,8 +495,21 @@
       if (Number.isInteger(savedPort) && savedPort >= 1024 && savedPort <= 65535) {
         body.proxy_port = savedPort;
       }
-      await req('/api/debian/golden/prepare', 'POST', body, { timeoutMs: 180000 });
-      showNotice('运行环境检查完成');
+      showNotice('正在准备并校验运行组件（首次下载在慢速网络下可能需要 5–10 分钟）…');
+      try {
+        await req('/api/debian/golden/prepare', 'POST', body, { timeoutMs: 900000 });
+        showNotice('运行环境检查完成');
+      } catch (err) {
+        if (err && (err.code === 'timeout' || err.code === 'busy')) {
+          await refresh(true);
+          if (lastData?.golden_operation) {
+            showNotice('后台正在准备运行组件，页面会自动同步最新状态，请稍候。');
+            startGoldenRecoveryPolling();
+            return;
+          }
+        }
+        throw err;
+      }
     });
   }
 
@@ -499,6 +530,18 @@
           hint: '国内网络推荐选「中科大」或「南京大学」加速；仅影响 Debian 系统与软件包下载（所有文件均严格核验官方 GPG 签名或 SHA-256；所选镜像站——选清华/阿里云时系统镜像还包括中科大——会看到本次构建的下载请求，失败自动回退官方源；Claude 始终从官方源下载）。',
         },
         { name: 'proxy_port', label: '下载时用的本机代理端口（可选，国内或开了 Clash/Surge 时推荐填写）', type: 'number', value: savedBuildProxyPort(), min: 1024, max: 65535, required: false, placeholder: '例如 7897 或 7890', hint: `填写你 ${hostName()} 上代理软件的 HTTP/混合端口（不要填 SOCKS 端口）。只在准备时用，不影响电脑运行时的网络。` },
+        {
+          name: 'build_timeout_seconds',
+          label: '准备与安装超时上限',
+          type: 'select',
+          value: '3600',
+          options: [
+            { value: '3600', label: '60 分钟 · 推荐/一般代理' },
+            { value: '5400', label: '90 分钟 · 慢速网络/APT 重试' },
+            { value: '1800', label: '30 分钟 · 高速直连' },
+          ],
+          hint: '国内网络或开启代理时建议保持 60 分钟或选 90 分钟；慢速硬件模拟环境建议 60 分钟以上。',
+        },
       ],
       advanced: [
         { name: 'disk_gib', label: '系统模板磁盘容量（GiB）', type: 'number', value: 16, min: 12, max: 64, hint: '默认 16。实际只占用写进去的部分（通常 3–4 GiB）。' },
@@ -515,9 +558,25 @@
         } else {
           saveBuildProxyPort(null);
         }
-        await req('/api/debian/golden/build', 'POST', body, { timeoutMs: 60000 });
-        showNotice('已开始准备运行环境，进度会显示在页面上');
-        await refresh(true);
+        const tmo = Number(v.build_timeout_seconds);
+        if (Number.isInteger(tmo) && tmo >= 300 && tmo <= 7200) {
+          body.build_timeout_seconds = tmo;
+        }
+        try {
+          await req('/api/debian/golden/build', 'POST', body, { timeoutMs: 60000 });
+          showNotice('已开始准备运行环境，进度会显示在页面上');
+          await refresh(true);
+        } catch (err) {
+          if (err && (err.code === 'timeout' || err.code === 'busy')) {
+            await refresh(true);
+            if (lastData?.golden_operation || lastData?.golden_build?.active) {
+              showNotice('后台正在准备运行环境，页面会自动同步最新状态，请稍候。');
+              startGoldenRecoveryPolling();
+              return;
+            }
+          }
+          throw err;
+        }
       },
     });
   }
@@ -547,9 +606,21 @@
       submitLabel: '导入',
       onSubmit: async (v) => {
         if (!v.disk_path || !v.efi_path) throw new Error('两个文件的路径都要填');
-        await req('/api/debian/golden/prepare', 'POST', { mode: 'import', disk_path: v.disk_path, efi_path: v.efi_path }, { timeoutMs: 180000 });
-        showNotice('系统模板已导入');
-        await refresh(true);
+        try {
+          await req('/api/debian/golden/prepare', 'POST', { mode: 'import', disk_path: v.disk_path, efi_path: v.efi_path }, { timeoutMs: 900000 });
+          showNotice('系统模板已导入');
+          await refresh(true);
+        } catch (err) {
+          if (err && (err.code === 'timeout' || err.code === 'busy')) {
+            await refresh(true);
+            if (lastData?.golden_operation) {
+              showNotice('后台正在导入系统模板，页面会自动同步最新状态，请稍候。');
+              startGoldenRecoveryPolling();
+              return;
+            }
+          }
+          throw err;
+        }
       },
     });
   }
@@ -866,16 +937,22 @@
   function handleDelete(vm) {
     openModal({
       title: `删除「${vm.name}」？`,
-      description: `会永久删除这台电脑里的所有内容，不能恢复。共享进去的 ${hostName()} 文件夹不会被删除。`,
+      description: `会永久删除这台电脑里的所有内容，不能恢复。共享进去的 ${hostName()} 文件夹不会被删除；若已绑定信箱扩展，扩展会自动解除其槽位并将进行中任务移至旁路目录保留，绝不删除宿主机上的任务结果或共享原文件。`,
       submitLabel: '永久删除',
       danger: true,
       onSubmit: async () => {
-        await req(`/api/debian/vms/${encodeURIComponent(vm.name)}/delete`, 'POST', {
+        const res = await req(`/api/debian/vms/${encodeURIComponent(vm.name)}/delete`, 'POST', {
           confirm_name: vm.name,
           acknowledge_erase: true,
         });
         hideRevealedPassword(vm.name);
-        showNotice(`已删除「${vm.name}」`);
+        let msg = `已删除「${vm.name}」`;
+        if (res?.addon_warning_code === 'slot_still_occupied') {
+          msg += '（信箱槽位仍有共享客机或进行中任务占用，暂未释放）';
+        } else if (res?.addon_warning_code === 'alias_cleanup_deferred') {
+          msg += '（信箱别名清理已延后）';
+        }
+        showNotice(msg);
         await refresh(true);
       },
     });
@@ -1764,6 +1841,11 @@
     const s1 = stepItem(1, '准备运行环境', '自动下载并安装系统、桌面、Chromium 浏览器和 Claude，通常几分钟，取决于网速。', failed ? 'error' : 'current');
     if (f.building) {
       s1.body.append(buildProgress(f, ''));
+    } else if (f.goldenOp) {
+      const opText = f.goldenOp === 'prepare-import'
+        ? '正在导入并校验系统模板，请稍候…'
+        : '正在准备并校验运行组件（首次下载在慢速网络下可能需要 5–10 分钟）…';
+      s1.body.append(el('p', 'debian-step-progress-label', opText));
     } else if (failed) {
       s1.body.append(el('p', 'debian-step-error', `上次准备${phaseLabel(f.build.phase, '未完成')}：${f.build.message || f.build.error || '原因未知'}`));
       const hint = f.build.phase !== 'cancelled' && typeof f.build.error === 'string' && Object.hasOwn(ERROR_HINTS, f.build.error)
@@ -1772,12 +1854,12 @@
       if (hint) s1.body.append(el('p', 'debian-step-progress-label', `建议：${hint}`));
       const retryRow = el('div', 'debian-action-row');
       retryRow.append(
-        btn('重新准备', 'button button-primary', handleBuildGolden, { disabled: busy || Boolean(pollError), key: 'setup:build' }),
-        btn('导出诊断日志', 'button button-secondary', () => window.GoldDiagnostics?.exportNow(), { disabled: Boolean(window.GoldDiagnostics?.isExporting?.()), key: 'setup:diag' }),
+        btn('重新准备', 'button button-primary', handleBuildGolden, { disabled: busy || Boolean(pollError) || Boolean(f.goldenBusy), key: 'setup:build' }),
+        btn('导出诊断日志', 'button button-secondary', () => window.GoldDiagnostics?.openDialog?.(), { disabled: Boolean(window.GoldDiagnostics?.isExporting?.()), key: 'setup:diag' }),
       );
       s1.body.append(retryRow);
     } else {
-      s1.body.append(btn('开始准备', 'button button-primary', handleBuildGolden, { disabled: busy || Boolean(pollError), key: 'setup:build' }));
+      s1.body.append(btn('开始准备', 'button button-primary', handleBuildGolden, { disabled: busy || Boolean(pollError) || Boolean(f.goldenBusy), key: 'setup:build' }));
     }
     ol.append(s1.li);
     ol.append(stepItem(2, '新建第一台电脑', '运行环境准备好以后，几秒就能建好一台。', '').li);
@@ -1818,10 +1900,10 @@
         && (tplFeat.apt_mirror_effective === 'inactive' || tplFeat.apt_mirror_effective === 'fallback')) {
       panel.append(el('p', 'debian-menu-status muted', '上次构建所选国内镜像未生效，已自动回退官方源完成'));
     }
-    const dis = busy || Boolean(f?.building);
+    const dis = busy || Boolean(f?.goldenBusy);
     const items = [];
     if (f?.goldenReady) items.push(['重新准备运行环境', handleBuildGolden]);
-    items.push(['导入已有的系统模板', handleImportGolden], ['检查运行环境', handlePrepareTools], ['导出诊断日志', () => window.GoldDiagnostics?.exportNow()]);
+    items.push(['导入已有的系统模板', handleImportGolden], ['检查运行环境', handlePrepareTools], ['导出诊断日志', () => window.GoldDiagnostics?.openDialog?.()]);
     for (const [label, fn] of items) {
       panel.append(btn(label, 'debian-menu-item', () => runFromMenu(menu, toggleKey, fn), { disabled: dis, key: `${key}:${label}` }));
     }
@@ -1899,18 +1981,23 @@
       const msg = el('div', 'debian-engine-alert');
       msg.append(buildProgress(f, f.goldenReady ? '正在重新准备运行环境：' : '正在准备运行环境：'));
       row.append(msg);
+    } else if (f.goldenOp) {
+      const opText = f.goldenOp === 'prepare-import'
+        ? '正在导入并校验系统模板，请稍候…'
+        : '正在准备并校验运行组件（首次下载在慢速网络下可能需要 5–10 分钟）…';
+      row.append(el('div', 'debian-engine-alert', opText));
     } else if (!f.goldenReady) {
       // Existing computers stay visible even when the template is missing or unreadable.
       const msg = el('div', 'debian-engine-alert is-warn');
       msg.append(el('span', '', buildFailed(f)
         ? `运行环境上次没准备好：${f.build.message || f.build.error || '原因未知'}。已有的电脑照常显示，但暂时不能新建。`
         : '系统模板现在用不了（可能被删除或损坏）。已有的电脑照常显示，但暂时不能新建。'));
-      msg.append(btn('准备运行环境', 'button button-secondary', handleBuildGolden, { disabled: busy || Boolean(pollError), key: 'engine:build' }));
+      msg.append(btn('准备运行环境', 'button button-secondary', handleBuildGolden, { disabled: busy || Boolean(pollError) || Boolean(f.goldenBusy), key: 'engine:build' }));
       row.append(msg);
     } else if (f.missing.length) {
       const msg = el('div', 'debian-engine-alert is-warn');
       msg.append(el('span', '', `运行环境缺少${f.missing.join('、')}，电脑可能启动不了。`));
-      msg.append(btn('检查并修复', 'button button-secondary', handlePrepareTools, { disabled: busy || Boolean(pollError), key: 'engine:fix' }));
+      msg.append(btn('检查并修复', 'button button-secondary', handlePrepareTools, { disabled: busy || Boolean(pollError) || Boolean(f.goldenBusy), key: 'engine:fix' }));
       row.append(msg);
     }
     if (row.childElementCount) bar.append(row);
@@ -1975,7 +2062,7 @@
 
     const appVersion = (document.getElementById('app-version')?.textContent || '').trim();
     const bSig = JSON.stringify([token, Boolean(lastData), pollError, busy, appVersion, vms.length > 0, f && [
-      f.goldenReady, f.missing, f.building, f.eng.debian_version || '', f.eng.mihomo_version || '',
+      f.goldenReady, f.missing, f.building, f.goldenOp, f.eng.debian_version || '', f.eng.mihomo_version || '',
       f.build ? [f.build.phase, f.build.progress, f.build.message, f.build.error, Boolean(f.build.active)] : null,
     ]]);
     if (force || bSig !== barSig) {

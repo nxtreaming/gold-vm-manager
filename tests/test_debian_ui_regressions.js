@@ -41,7 +41,7 @@ test('static audit: zero hostLabel references, zero inline handlers in index.htm
   assert.doesNotMatch(INDEX_HTML, /\bon[a-z]+\s*=/i, 'index.html must not contain inline on*= handlers');
 });
 
-function createFakeDomHarness({ hostPlatform = null, enginePlatform = 'macos', buildStatus = null, templateFeatures = null, staleHelperBinary = false } = {}) {
+function createFakeDomHarness({ hostPlatform = null, enginePlatform = 'macos', buildStatus = null, templateFeatures = null, staleHelperBinary = false, goldenOperation = null } = {}) {
   class FakeClassList {
     constructor(el) { this.el = el; this.set = new Set(); }
     add(...xs) { xs.forEach((x) => x && this.set.add(x)); this.el.className = [...this.set].join(' '); }
@@ -195,6 +195,7 @@ function createFakeDomHarness({ hostPlatform = null, enginePlatform = 'macos', b
       mihomo_version: '1.19.34',
       template: templateFeatures ? { features: templateFeatures } : { features: { apt_mirror: 'official' } },
     },
+    golden_operation: goldenOperation,
     golden_build: buildStatus,
     vms: [{
       id: 'vm_test_1',
@@ -211,6 +212,7 @@ function createFakeDomHarness({ hostPlatform = null, enginePlatform = 'macos', b
   };
 
   const storage = new Map([['gold-vm-manager-token', 'test-token-123']]);
+  const requests = [];
   const winListeners = {};
   const windowObj = {
     document,
@@ -229,8 +231,9 @@ function createFakeDomHarness({ hostPlatform = null, enginePlatform = 'macos', b
     matchMedia: () => ({ matches: false }),
     location: { origin: 'http://127.0.0.1:18765', href: 'http://127.0.0.1:18765/' },
     GoldDiagnostics: { exportNow: () => {}, isExporting: () => false },
-    fetch: async (url) => {
+    fetch: async (url, init = {}) => {
       const u = String(url);
+      requests.push({ url: u, method: init.method || 'GET', body: init.body ? JSON.parse(init.body) : null });
       let bodyObj = { ok: true };
       if (u.endsWith('/api/state')) bodyObj = statePayload;
       else if (u.endsWith('/api/debian/state')) bodyObj = debianStatePayload;
@@ -266,7 +269,7 @@ function createFakeDomHarness({ hostPlatform = null, enginePlatform = 'macos', b
   vm.createContext(sandbox);
   vm.runInContext(DEBIAN_JS, sandbox, { filename: 'static/debian.js' });
   for (const fn of (winListeners.DOMContentLoaded || [])) fn();
-  return { sandbox, document, body, byId };
+  return { sandbox, document, body, byId, requests };
 }
 
 async function flushMicrotasks(n = 8) {
@@ -357,4 +360,51 @@ test('dynamic UI (R-11): apt_mirror_effective notice renders only on inactive/fa
   });
   await flushMicrotasks(12);
   assert.match(hStale.body.textContent, /当前以旧版辅助引擎运行/);
+});
+
+test('T-005-2 & T-005-3: build_timeout_seconds selector, 900000ms prepare timeouts, and golden_operation polling', async () => {
+  // 1. handleBuildGolden exposes build_timeout_seconds (default 3600) and submits chosen value
+  const hBuild = createFakeDomHarness({
+    hostPlatform: 'macos',
+    enginePlatform: 'macos',
+    buildStatus: { active: false, phase: 'failed', message: 'timeout' },
+  });
+  await flushMicrotasks(12);
+  const startBtn = hBuild.body.querySelectorAll('button').find((b) => b.textContent.includes('准备运行环境') || b.textContent.includes('重新准备') || b.textContent.includes('开始准备'));
+  assert.ok(startBtn);
+  startBtn.click();
+  await flushMicrotasks(6);
+
+  const selects = hBuild.body.querySelectorAll('select');
+  const tmoSelect = selects.find((s) => s.children.some((o) => o.value === '5400'));
+  assert.ok(tmoSelect, 'build_timeout_seconds selector must exist with 5400 option');
+  assert.equal(tmoSelect.value, '3600');
+  tmoSelect.value = '5400';
+
+  const modal = hBuild.body.querySelector('.debian-modal');
+  const form = modal?.children?.[0];
+  assert.ok(form && Array.isArray(form.listeners?.submit));
+  await form.listeners.submit[0]({ preventDefault() {} });
+  await flushMicrotasks(8);
+  const buildReq = hBuild.requests.find((r) => r.url === '/api/debian/golden/build');
+  assert.ok(buildReq);
+  assert.equal(buildReq.body.build_timeout_seconds, 5400);
+
+  // 2. prepare tools & import use timeoutMs: 900000 and golden_operation disables actions
+  const debianSrc = fs.readFileSync(path.join(__dirname, '..', 'static', 'debian.js'), 'utf8');
+  assert.match(debianSrc, /mode:\s*'ensure-tools'[\s\S]{0,600}timeoutMs:\s*900000/);
+  assert.match(debianSrc, /mode:\s*'import'[\s\S]{0,160}timeoutMs:\s*900000/);
+
+  const hBusyOp = createFakeDomHarness({
+    hostPlatform: 'macos',
+    enginePlatform: 'macos',
+    goldenOperation: 'prepare-ensure-tools',
+  });
+  await flushMicrotasks(12);
+  assert.match(hBusyOp.body.textContent, /正在准备并校验运行组件/);
+  const advBtns = hBusyOp.byId.get('debian-topbar-menu').querySelectorAll('.debian-menu-item');
+  assert.ok(advBtns.length >= 3);
+  for (const b of advBtns) {
+    assert.equal(b.disabled, true, `advanced menu item ${b.textContent} must be disabled when golden_operation is active`);
+  }
 });

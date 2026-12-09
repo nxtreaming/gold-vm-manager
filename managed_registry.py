@@ -25,6 +25,10 @@ def validate_name(value):
     return value
 
 
+class SymlinkPathError(ValueError):
+    """Raised when a path or any ancestor is a symlink/reparse point."""
+
+
 def safe_path(path, must_exist=True):
     path = Path(path)
     raw = str(path)
@@ -34,7 +38,7 @@ def safe_path(path, must_exist=True):
         raise ValueError('不接受 Windows 8.3 短文件名路径')
     for parent in reversed((path,) + tuple(path.parents)):
         if pcompat.is_reparse_or_symlink(parent):
-            raise ValueError('不接受符号链接路径')
+            raise SymlinkPathError('不接受符号链接路径')
     resolved = path.resolve(strict=must_exist)
     if pcompat.IS_WINDOWS:
         if os.path.normcase(str(resolved)) != os.path.normcase(str(path)):

@@ -1117,7 +1117,13 @@
     try {
       // Clicking the red button in this dialog is the confirmation; the request names this exact VM.
       const result = await api(`/api/vms/${encodeURIComponent(id)}/delete`, { method: 'POST', body: { confirm_name: id, acknowledge_erase: true } });
-      toast(result.message || '删除请求已发送，请等待本机服务确认。');
+      let msg = result.message || '删除请求已发送，请等待本机服务确认。';
+      if (result.addon_warning_code === 'slot_still_occupied') {
+        msg += '（信箱扩展提示：仍有共享客机或进行中任务占用槽位，暂未释放该槽位）';
+      } else if (result.addon_warning_code === 'alias_cleanup_deferred') {
+        msg += '（信箱别名清理已延后，请稍后刷新检查）';
+      }
+      toast(msg);
       $('delete-dialog').close();
       await refresh();
     } catch (error) { showError('delete-error', error.message); }
@@ -1205,7 +1211,7 @@
   $('share-dialog').addEventListener('close', () => { shareContext = null; });
   $('confirm-dialog').addEventListener('close', () => { confirmContext = null; });
   document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
-  projectStarUI = window.GoldProjectStar?.mount({ document, api, toast, autoOpen: true });
+  projectStarUI = window.GoldProjectStar?.mount({ document, api, toast, autoOpen: false });
   window.GoldAddonBridge?.mount({ document, api, toast, onBound: () => refresh() });
   render();
   refresh();

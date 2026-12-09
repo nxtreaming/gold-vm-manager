@@ -402,6 +402,288 @@ class TestAddonBridgeSecurityAndLogic(unittest.TestCase):
         self.assertIn('static/addon-bridge.js', snap)
         self.assertIn('static/addon-bridge.css', snap)
 
+    def test_09_t005_1_aba_interleaving_and_bind_rollback(self):
+        """T-005-1 (a) & (c): deterministic Event interleaving + bind_rollback on save_shares_fn failure."""
+        import unittest.mock as mock
+
+        in_dir = self.home_dir / 'mailboxes' / 'vm1' / 'in'
+        out_dir = self.home_dir / 'mailboxes' / 'vm1' / 'out'
+        in_dir.mkdir(parents=True, mode=0o700)
+        out_dir.mkdir(parents=True, mode=0o700)
+        self.store['addon_aliases.json'] = {'version': 1, 'aliases': {'debian:id1': 'vm1'}}
+
+        entered_release = threading.Event()
+        release_unblocked = threading.Event()
+        calls = []
+
+        def fake_run_entry(args, **_kw):
+            calls.append(list(args))
+            if args[0] == 'status':
+                return 0, {'ok': True, 'version': '1.0.5', 'capabilities': ['guest_release_v1'], 'guests': []}
+            if args[0] == 'guest-release':
+                if '--reason' in args and args[args.index('--reason') + 1] == 'unbind':
+                    entered_release.set()
+                    release_unblocked.wait(timeout=3.0)
+                return 0, {
+                    'ok': True,
+                    'protocol': 1,
+                    'guest': args[args.index('--guest') + 1],
+                    'action': 'disabled',
+                    'still_occupies_slot': False,
+                    'occupied_count': 0,
+                    'max_enabled_guests': 2,
+                }
+            if args[0] == 'bind-prepare':
+                return 0, {
+                    'ok': True,
+                    'in_dir': str(in_dir),
+                    'out_dir': str(out_dir),
+                    'guest_install_command': 'bash /mnt/shared/agent-in/setup.sh',
+                }
+            return 1, {'ok': False}
+
+        svc = self._make_service()
+        with mock.patch.object(svc, '_run_entry', side_effect=fake_run_entry):
+            unbind_result = {}
+            t = threading.Thread(
+                target=lambda: unbind_result.setdefault('res', svc.unbind_vm_alias('debian', 'vm1', 'id1')),
+            )
+            t.start()
+            self.assertTrue(entered_release.wait(timeout=2.0))
+            with self.assertRaises(addon_bridge.AddonError) as ctx_aba:
+                svc.bind_vm(
+                    vm_type='debian',
+                    vm_name='vm1',
+                    vm_id='id1',
+                    vm_running=False,
+                    existing_shares=[],
+                    save_shares_fn=lambda _p: {'ok': True},
+                    acknowledge_write=True,
+                )
+            self.assertEqual((ctx_aba.exception.code, ctx_aba.exception.status), ('alias_operation_in_progress', 409))
+            release_unblocked.set()
+            t.join(timeout=3.0)
+            self.assertTrue(unbind_result['res']['unbound'])
+
+            # (c) Bind failure inside save_shares_fn when VM wasn't previously aliased -> triggers bind_rollback
+            calls.clear()
+            self.store['addon_aliases.json'] = {'version': 1, 'aliases': {}}
+            def failing_save(_p):
+                raise RuntimeError('disk full')
+
+            with self.assertRaises(RuntimeError):
+                svc.bind_vm(
+                    vm_type='debian',
+                    vm_name='vm2',
+                    vm_id='id2',
+                    vm_running=False,
+                    existing_shares=[],
+                    save_shares_fn=failing_save,
+                    acknowledge_write=True,
+                )
+            rb_calls = [c for c in calls if c[0] == 'guest-release']
+            self.assertEqual(len(rb_calls), 1)
+            self.assertEqual(rb_calls[0][rb_calls[0].index('--reason') + 1], 'bind_rollback')
+            self.assertEqual(rb_calls[0][rb_calls[0].index('--guest') + 1], 'vm2')
+
+    def test_10_t005_1_capabilities_probe_failures_and_field_validation(self):
+        """T-005-1 (b) & (f): capability gate, strict probe failure, rc=2 fail-closed, 7-field validation, still_occupies_slot."""
+        import unittest.mock as mock
+
+        svc = self._make_service()
+        self.store['addon_aliases.json'] = {'version': 1, 'aliases': {'debian:id1': 'vm1'}}
+
+        # 1. Missing entry file (addon_not_installed)
+        res_missing = svc.unbind_vm_alias('debian', 'vm1', 'id1')
+        self.assertTrue(res_missing['unbound'])
+        self.assertEqual(res_missing['warning_code'], 'addon_not_installed')
+        self.assertEqual(self.store['addon_aliases.json']['aliases'], {})
+        with self.assertRaises(addon_bridge.AddonError) as ctx_orph_missing:
+            svc.release_orphan_guest('Orphan-1')
+        self.assertEqual((ctx_orph_missing.exception.code, ctx_orph_missing.exception.status), ('addon_not_installed', 404))
+
+        # 2. Entry exists + probe timeout -> fail-closed 504 (keep alias!)
+        self.store['addon_aliases.json'] = {'version': 1, 'aliases': {'debian:id1': 'vm1'}}
+        with mock.patch.object(svc, '_run_entry', side_effect=addon_bridge.AddonError('entry_timeout', 'timeout', 504)):
+            with self.assertRaises(addon_bridge.AddonError) as ctx_to:
+                svc.unbind_vm_alias('debian', 'vm1', 'id1')
+            self.assertEqual((ctx_to.exception.code, ctx_to.exception.status), ('entry_timeout', 504))
+            self.assertIn('debian:id1', self.store['addon_aliases.json']['aliases'])
+            with self.assertRaises(addon_bridge.AddonError) as ctx_orph_to:
+                svc.release_orphan_guest('Orphan-1')
+            self.assertEqual((ctx_orph_to.exception.code, ctx_orph_to.exception.status), ('entry_timeout', 504))
+            with self.assertRaises(addon_bridge.AddonError) as ctx_bind_to:
+                svc.bind_vm(
+                    vm_type='debian', vm_name='vm1', vm_id='id1', vm_running=False,
+                    existing_shares=[], save_shares_fn=lambda _p: {}, acknowledge_write=True,
+                )
+            self.assertEqual((ctx_bind_to.exception.code, ctx_bind_to.exception.status), ('entry_timeout', 504))
+
+        # 3. Entry exists + probe non-zero / malformed -> 502 addon_status_unavailable (keep alias!)
+        with mock.patch.object(svc, '_run_entry', return_value=(1, {'ok': False})):
+            with self.assertRaises(addon_bridge.AddonError) as ctx_unavail:
+                svc.unbind_vm_alias('debian', 'vm1', 'id1')
+            self.assertEqual((ctx_unavail.exception.code, ctx_unavail.exception.status), ('addon_status_unavailable', 502))
+            self.assertIn('debian:id1', self.store['addon_aliases.json']['aliases'])
+
+        # 4. Legacy extension (status ok, guest_release_v1 absent)
+        with mock.patch.object(svc, '_run_entry', return_value=(0, {'ok': True, 'version': '1.0.4', 'capabilities': []})):
+            with self.assertRaises(addon_bridge.AddonError) as ctx_leg_orph:
+                svc.release_orphan_guest('Orphan-1')
+            self.assertEqual((ctx_leg_orph.exception.code, ctx_leg_orph.exception.status), ('legacy_extension_manual_slot_release', 409))
+            res_leg = svc.unbind_vm_alias('debian', 'vm1', 'id1')
+            self.assertTrue(res_leg['unbound'])
+            self.assertEqual(res_leg['warning_code'], 'legacy_extension_manual_slot_release')
+
+        # 5. guest_release_v1 present + rc=2 bad flag -> 502 fail-closed & alias kept
+        self.store['addon_aliases.json'] = {'version': 1, 'aliases': {'debian:id1': 'vm1'}}
+        def run_rc2(args, **_kw):
+            if args[0] == 'status':
+                return 0, {'ok': True, 'capabilities': ['guest_release_v1', 'bad cap!']}
+            return 2, {}
+        with mock.patch.object(svc, '_run_entry', side_effect=run_rc2):
+            with self.assertRaises(addon_bridge.AddonError) as ctx_rc2:
+                svc.unbind_vm_alias('debian', 'vm1', 'id1')
+            self.assertEqual((ctx_rc2.exception.code, ctx_rc2.exception.status), ('guest_release_failed', 502))
+            self.assertIn('debian:id1', self.store['addon_aliases.json']['aliases'])
+
+        # 6. Mandatory 7 fields validation + still_occupies_slot=True -> warning_code='slot_still_occupied'
+        def run_missing_field(args, **_kw):
+            if args[0] == 'status':
+                return 0, {'ok': True, 'capabilities': ['guest_release_v1']}
+            return 0, {'ok': True, 'protocol': 1, 'guest': 'vm1', 'action': 'disabled'}  # missing counts & bool
+        with mock.patch.object(svc, '_run_entry', side_effect=run_missing_field):
+            with self.assertRaises(addon_bridge.AddonError) as ctx_bad7:
+                svc.unbind_vm_alias('debian', 'vm1', 'id1')
+            self.assertEqual((ctx_bad7.exception.code, ctx_bad7.exception.status), ('guest_release_failed', 502))
+            self.assertIn('debian:id1', self.store['addon_aliases.json']['aliases'])
+
+        def run_still_occupied(args, **_kw):
+            if args[0] == 'status':
+                return 0, {'ok': True, 'capabilities': ['guest_release_v1']}
+            return 0, {
+                'ok': True, 'protocol': 1, 'guest': 'vm1', 'action': 'disabled',
+                'still_occupies_slot': True, 'occupied_count': 1, 'max_enabled_guests': 2,
+                'peer_protected': True,  # extra field must be ignored
+            }
+        with mock.patch.object(svc, '_run_entry', side_effect=run_still_occupied):
+            res_occ = svc.unbind_vm_alias('debian', 'vm1', 'id1')
+            self.assertTrue(res_occ['unbound'])
+            self.assertTrue(res_occ['still_occupies_slot'])
+            self.assertEqual(res_occ['warning_code'], 'slot_still_occupied')
+            self.assertNotIn('peer_protected', res_occ)
+
+    def test_11_t005_1_limit_exceeded_orphans_and_delete_cleanup(self):
+        """T-005-1 (d) & (e): guest_limit_exceeded orphaned_guests, case-preserving orphan release, and delete path."""
+        import unittest.mock as mock
+
+        svc = self._make_service()
+        self.store['addon_aliases.json'] = {'version': 1, 'aliases': {'debian:id1': 'vm-kept'}}
+
+        # (d) guest_limit_exceeded rebuilds sanitized details + orphaned_guests
+        def run_limit(args, **_kw):
+            if args[0] == 'status':
+                return 0, {'ok': True, 'capabilities': ['guest_release_v1'], 'guests': []}
+            if args[0] == 'bind-prepare':
+                return 1, {
+                    'ok': False,
+                    'error_code': 'guest_limit_exceeded',
+                    'enabled_guests': ['vm-kept', '../evil'],
+                    'occupied_guests': ['VM-Kept', 'OldGuest_A', 'bad alias!'],
+                    'enabled_count': 2,
+                    'occupied_count': 2,
+                    'max_enabled_guests': 2,
+                    'raw_secret_path': '/should/never/forward',
+                }
+            return 1, {}
+
+        with mock.patch.object(svc, '_run_entry', side_effect=run_limit):
+            with self.assertRaises(addon_bridge.AddonError) as ctx_lim:
+                svc.bind_vm(
+                    vm_type='debian', vm_name='vm-new', vm_id='id2', vm_running=False,
+                    existing_shares=[], save_shares_fn=lambda _p: {}, acknowledge_write=True,
+                )
+        self.assertEqual((ctx_lim.exception.code, ctx_lim.exception.status), ('guest_limit_exceeded', 409))
+        self.assertEqual(ctx_lim.exception.details['orphaned_guests'], ['OldGuest_A'])
+        self.assertEqual(ctx_lim.exception.details['enabled_guests'], ['vm-kept'])
+        self.assertNotIn('raw_secret_path', ctx_lim.exception.details)
+
+        # Casefold locally bound check + case-preserving orphan release
+        with self.assertRaises(addon_bridge.AddonError) as ctx_bound:
+            svc.release_orphan_guest('VM-Kept')
+        self.assertEqual((ctx_bound.exception.code, ctx_bound.exception.status), ('alias_is_bound', 409))
+
+        orphan_calls = []
+        def run_orphan(args, **_kw):
+            orphan_calls.append(list(args))
+            if args[0] == 'status':
+                return 0, {'ok': True, 'capabilities': ['guest_release_v1']}
+            return 0, {
+                'ok': True, 'protocol': 1, 'guest': 'OldGuest_A', 'action': 'disabled',
+                'still_occupies_slot': False, 'occupied_count': 1, 'max_enabled_guests': 2,
+            }
+        with mock.patch.object(svc, '_run_entry', side_effect=run_orphan):
+            res_orph = svc.release_orphan_guest('OldGuest_A', force=True)
+        self.assertTrue(res_orph['ok'])
+        self.assertEqual(res_orph['alias'], 'OldGuest_A')
+        rel_cmd = [c for c in orphan_calls if c[0] == 'guest-release'][0]
+        self.assertEqual(rel_cmd[rel_cmd.index('--guest') + 1], 'OldGuest_A')
+        self.assertIn('--force', rel_cmd)
+
+        # (e) Delete sends --reason delete --force, catches entry_timeout, removes local alias
+        delete_calls = []
+        def run_del_timeout(args, **_kw):
+            delete_calls.append(list(args))
+            if args[0] == 'status':
+                return 0, {'ok': True, 'capabilities': ['guest_release_v1']}
+            raise addon_bridge.AddonError('entry_timeout', 'timed out', 504)
+
+        with mock.patch.object(svc, '_run_entry', side_effect=run_del_timeout):
+            del_res = svc.remove_vm_alias('debian:id1')
+        self.assertEqual(del_res['addon_warning_code'], 'entry_timeout')
+        self.assertTrue(del_res['removed'])
+        self.assertEqual(self.store['addon_aliases.json']['aliases'], {})
+        del_cmd = [c for c in delete_calls if c[0] == 'guest-release'][0]
+        self.assertEqual(del_cmd[del_cmd.index('--reason') + 1], 'delete')
+        self.assertIn('--force', del_cmd)
+
+        # (e) Delete bounded wait while concurrent bind holds _alias_ops -> alias_cleanup_deferred
+        self.store['addon_aliases.json'] = {'version': 1, 'aliases': {'debian:id3': 'vm3'}}
+        with svc.lock:
+            svc._alias_ops.add('debian:id3')
+        try:
+            def_res = svc.remove_vm_alias('debian:id3', wait_timeout=0.05)
+        finally:
+            with svc.lock:
+                svc._alias_ops.discard('debian:id3')
+                svc._alias_cond.notify_all()
+        self.assertEqual(def_res['addon_warning_code'], 'alias_cleanup_deferred')
+        self.assertFalse(def_res['removed'])
+
+    def test_12_t005_1_manager_http_unbind_and_release_orphan_validation(self):
+        """T-005-1 (d), (e), (f): Controller.addon_action validation for unbind-alias & release-orphan + debian_delete."""
+        import unittest.mock as mock
+        import manager
+
+        with mock.patch.object(manager, 'STATE_DIR', self.state_dir), \
+             mock.patch.object(manager, 'CONFIG_PATH', self.state_dir / 'config.json'):
+            ctrl = manager.Controller()
+            # Reject non-bool force on unbind-alias and release-orphan
+            for bad_force in (0, 1, 'true', None):
+                with self.assertRaises(manager.AppError):
+                    ctrl.addon_action('unbind-alias', {'vm_type': 'debian', 'vm_name': 'x', 'force': bad_force})
+                with self.assertRaises(manager.AppError):
+                    ctrl.addon_action('release-orphan', {'alias': 'Orphan1', 'force': bad_force})
+
+            # debian_delete propagates addon_warning_code cleanly
+            ctrl.addon._write_json('addon_aliases.json', {'version': 1, 'aliases': {'debian:' + ('c' * 32): 'cvm'}})
+            with mock.patch.object(manager.dreg, 'load_debian_registry', return_value={'version': 1, 'vms': {'cvm': {'vm_id': 'c' * 32}}}), \
+                 mock.patch.object(ctrl.debian, 'delete_vm', return_value={'ok': True, 'deleted': 'cvm'}), \
+                 mock.patch.object(ctrl.addon, 'remove_vm_alias', return_value={'removed': True, 'alias': 'cvm', 'addon_warning_code': 'slot_still_occupied'}):
+                dres = ctrl.debian_delete('cvm', {'confirm_name': 'cvm', 'acknowledge_erase': True})
+            self.assertTrue(dres['ok'])
+            self.assertEqual(dres['addon_warning_code'], 'slot_still_occupied')
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -111,3 +111,91 @@ test('GoldDiagnostics exports, switches platform reveal label, and handles expir
   assert.equal(elements['diagnostics-error'].hidden, false);
   assert.ok(elements['diagnostics-error'].textContent.includes('重新导出'));
 });
+
+test('T-005-6 (M-6): #diag-include-runtime-logs exists unchecked, honoured by export buttons, and sidebar/addon open dialog', async () => {
+  const html = fs.readFileSync(path.join(ROOT, 'static', 'index.html'), 'utf8');
+  assert.match(html, /<input[^>]+id="diag-include-runtime-logs"[^>]+type="checkbox"/);
+  assert.doesNotMatch(html, /id="diag-include-runtime-logs"[^>]*checked/);
+
+  const elements = {};
+  function makeEl(id) {
+    return {
+      id,
+      hidden: false,
+      disabled: false,
+      open: false,
+      checked: false,
+      textContent: '',
+      listeners: {},
+      addEventListener(evt, fn) { this.listeners[evt] = fn; },
+      showModal() { this.open = true; },
+      close() { this.open = false; },
+      setAttribute() {},
+      removeAttribute() {},
+    };
+  }
+  for (const id of [
+    'export-diagnostics-btn', 'diagnostics-dialog', 'diagnostics-status', 'diagnostics-result',
+    'diagnostics-error', 'diagnostics-reveal-btn', 'diagnostics-path', 'diagnostics-meta',
+    'diagnostics-fallback-note', 'diagnostics-export-desktop-btn', 'diagnostics-private-btn',
+    'diagnostics-close-btn', 'diagnostics-close-icon', 'addon-export-diag-btn', 'diag-include-runtime-logs',
+  ]) {
+    elements[id] = makeEl(id);
+  }
+
+  const exportPayloads = [];
+  const sandbox = {
+    window: null,
+    document: {
+      readyState: 'complete',
+      getElementById: (id) => elements[id] || null,
+      addEventListener: () => {},
+    },
+    sessionStorage: { getItem: () => 'tok-test-123' },
+    fetch: async (_url, opts) => {
+      exportPayloads.push(JSON.parse(opts.body));
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ok: true,
+          export_id: 'b'.repeat(32),
+          filename: 'diag.zip',
+          saved_location: 'desktop',
+          display_path: '~/Desktop/diag.zip',
+          platform: 'macos',
+          size_bytes: 100,
+          entry_count: 1,
+        }),
+      };
+    },
+  };
+  sandbox.window = sandbox;
+  sandbox.addEventListener = () => {};
+
+  const code = fs.readFileSync(path.join(ROOT, 'static', 'diagnostics.js'), 'utf8');
+  vm.runInNewContext(code, sandbox);
+
+  // 1. Sidebar & addon buttons open dialog and reset checkbox WITHOUT firing export
+  elements['diag-include-runtime-logs'].checked = true;
+  elements['export-diagnostics-btn'].listeners.click();
+  assert.equal(elements['diagnostics-dialog'].open, true);
+  assert.equal(elements['diag-include-runtime-logs'].checked, false);
+  assert.equal(exportPayloads.length, 0);
+
+  elements['diagnostics-dialog'].close();
+  elements['diag-include-runtime-logs'].checked = true;
+  elements['addon-export-diag-btn'].listeners.click();
+  assert.equal(elements['diagnostics-dialog'].open, true);
+  assert.equal(elements['diag-include-runtime-logs'].checked, false);
+  assert.equal(exportPayloads.length, 0);
+
+  // 2. Toggling checkbox is honoured by desktop and private export buttons
+  elements['diag-include-runtime-logs'].checked = true;
+  await elements['diagnostics-export-desktop-btn'].listeners.click();
+  assert.deepEqual(exportPayloads[0], { destination: 'desktop', reveal: true, include_runtime_logs: true });
+
+  elements['diag-include-runtime-logs'].checked = false;
+  await elements['diagnostics-private-btn'].listeners.click();
+  assert.deepEqual(exportPayloads[1], { destination: 'private', reveal: true, include_runtime_logs: false });
+});

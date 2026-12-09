@@ -904,9 +904,12 @@ class DebianController:
                     'created_at': entry.get('created_at'),
                 })
 
+            golden_op_raw = (self.operations.get('__golden__') or {}).get('action')
+            golden_op = golden_op_raw if golden_op_raw in ('prepare-ensure-tools', 'prepare-import', 'build-golden') else None
             return {
                 'ok': True,
                 'engine': gstatus,
+                'golden_operation': golden_op,
                 'golden_build': self.golden_build_status(),
                 'vms': vms,
             }
@@ -963,7 +966,7 @@ class DebianController:
         }
 
     def start_golden_build(self, payload: dict) -> dict:
-        allowed = {'disk_gib', 'proxy_port', 'staged_tar', 'staged_image', 'mirror'}
+        allowed = {'disk_gib', 'proxy_port', 'staged_tar', 'staged_image', 'mirror', 'build_timeout_seconds'}
         if type(payload) is not dict or set(payload) - allowed:
             raise DebianControllerError('构建母镜像请求格式错误')
         disk_gib = payload.get('disk_gib', 16)
@@ -972,6 +975,10 @@ class DebianController:
         proxy_port = payload.get('proxy_port')
         if proxy_port is not None and (type(proxy_port) is not int or not 1024 <= proxy_port <= 65535):
             raise DebianControllerError('本机回环代理端口必须是 1024 到 65535 之间的整数')
+        build_timeout_seconds = payload.get('build_timeout_seconds')
+        if 'build_timeout_seconds' in payload:
+            if type(build_timeout_seconds) is not int or not 300 <= build_timeout_seconds <= 7200:
+                raise DebianControllerError('构建超时上限必须是 300 到 7200 秒之间的整数')
         try:
             mirror = artifacts.validate_debian_mirror(payload.get('mirror'))
         except artifacts.DebianArtifactError as exc:
@@ -1021,6 +1028,8 @@ class DebianController:
             ]
             if proxy_port is not None:
                 argv.extend(['--proxy-port', str(proxy_port)])
+            if build_timeout_seconds is not None:
+                argv.extend(['--build-timeout', str(build_timeout_seconds)])
             if mirror != 'official':
                 argv.extend(['--mirror', mirror])
             if staged_image is not None:
@@ -1030,6 +1039,12 @@ class DebianController:
             timeout_override = os.environ.get('GOLD_DEBIAN_BUILD_TIMEOUT_SECONDS', '').strip()
             if timeout_override.isdigit() and 1 <= len(timeout_override) <= 5:
                 env['GOLD_DEBIAN_BUILD_TIMEOUT_SECONDS'] = timeout_override
+            if build_timeout_seconds is not None:
+                effective_timeout = build_timeout_seconds
+            elif timeout_override.isdigit() and 1 <= len(timeout_override) <= 5:
+                effective_timeout = max(300, min(7200, int(timeout_override)))
+            else:
+                effective_timeout = 3600 if pcompat.windows_tcg_dev_enabled() else 1800
 
             # Prepare log file BEFORE writing queued record and spawning worker.
             now_iso = _now_iso()
@@ -1042,6 +1057,7 @@ class DebianController:
                 'message': '已启动 Debian 13 母镜像构建任务，正在准备官方镜像…',
                 'started_at': now_iso,
                 'updated_at': now_iso,
+                'timeout_seconds': effective_timeout,
                 'error': None,
             }
             try:
@@ -1260,8 +1276,6 @@ class DebianController:
 
         with self.lock:
             if name in self.operations:
-                if act == 'open-vnc' and self.operations[name].get('action') == 'open-vnc':
-                    return {'ok': True, 'viewer': 'tigervnc', 'reused': True, 'message': '桌面窗口正在打开，请稍候'}
                 raise DebianControllerError('此 VM 正在执行操作', 'busy', 409)
             self.operations[name] = {'action': 'create', 'started_at': _now_iso()}
 

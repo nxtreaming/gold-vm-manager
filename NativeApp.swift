@@ -87,19 +87,91 @@ final class Delegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKS
         connect()
     }
 
+    nonisolated static func drainBounded(_ handle: FileHandle, maxBytes: Int = 8192) -> Data {
+        var buf = Data()
+        while true {
+            guard let chunk = try? handle.read(upToCount: 4096), !chunk.isEmpty else {
+                break
+            }
+            if buf.count < maxBytes {
+                buf.append(chunk.prefix(maxBytes - buf.count))
+            }
+        }
+        return buf
+    }
+
+    nonisolated private static func stripControlAndBidi(_ text: String) -> String {
+        var scalars = String.UnicodeScalarView()
+        for scalar in text.unicodeScalars {
+            let v = scalar.value
+            if v <= 0x001F || (v >= 0x007F && v <= 0x009F)
+                || (v >= 0x200B && v <= 0x200F)
+                || (v >= 0x202A && v <= 0x202E)
+                || (v >= 0x2066 && v <= 0x2069) {
+                continue
+            }
+            scalars.append(scalar)
+        }
+        return String(scalars)
+    }
+
+    nonisolated static func parseBootstrapErrorMessage(fromStderr errData: Data) -> String? {
+        let text = String(decoding: errData, as: UTF8.self)
+        guard let regex = try? NSRegularExpression(
+            pattern: "^GVM_BOOTSTRAP_ERROR=([a-z0-9_]+)(?:;version=([0-9]{1,3}(?:\\.[0-9]{1,3}){2}))?$"
+        ) else {
+            return nil
+        }
+        for rawLine in text.split(whereSeparator: { $0 == "\n" || $0 == "\r" }) {
+            let clean = stripControlAndBidi(String(rawLine)).trimmingCharacters(in: .whitespaces)
+            let range = NSRange(clean.startIndex..<clean.endIndex, in: clean)
+            guard let match = regex.firstMatch(in: clean, range: range),
+                  let codeRange = Range(match.range(at: 1), in: clean) else {
+                continue
+            }
+            let codeKey = String(clean[codeRange])
+            let version: String?
+            if match.range(at: 2).location != NSNotFound,
+               let verRange = Range(match.range(at: 2), in: clean) {
+                version = String(clean[verRange])
+            } else {
+                version = nil
+            }
+            switch codeKey {
+            case "port_conflict_gvm":
+                if let version = version {
+                    return "本机服务端口 18765 已被其他版本的 Gold VM（\(version)）占用，请先完全退出该版本 App 后重新打开"
+                }
+                return "本机服务端口 18765 已被其他版本的 Gold VM 占用，请先完全退出该版本 App 后重新打开"
+            case "port_conflict_other":
+                return "本机端口 18765 已被其他进程占用，请释放该端口后按 ⌘R 重连"
+            case "symlink_state":
+                return "主目录或状态目录包含符号链接，出于安全限制已拒绝启动；请从真实规范路径运行"
+            case "state_not_private":
+                return "私有状态目录权限异常，已拒绝启动；请检查应用支持目录归属与 0700 权限"
+            case "controller_not_ready":
+                return "本机服务启动失败，请按 ⌘R 重试；不会关闭网络防护"
+            default:
+                return nil
+            }
+        }
+        return nil
+    }
+
     private func connect() {
         guard !connecting else { return }
         localToken = nil
         connecting = true; placeholder.isHidden = false; placeholder.stringValue = "正在连接本机管理服务…"
         let script = Bundle.main.resourceURL!.appendingPathComponent("app/bootstrap.py")
         DispatchQueue.global(qos:.userInitiated).async { [weak self] in
-            let p = Process(), output = Pipe()
+            let p = Process(), outPipe = Pipe(), errPipe = Pipe()
             p.executableURL = URL(fileURLWithPath:"/usr/bin/python3"); p.arguments = [script.path,"--emit-url"]
             p.environment = ["HOME":FileManager.default.homeDirectoryForCurrentUser.path,"PATH":"/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin","LANG":"en_US.UTF-8","PYTHONNOUSERSITE":"1","PYTHONDONTWRITEBYTECODE":"1"]
-            p.standardOutput = output; p.standardError = FileHandle.nullDevice; p.standardInput = FileHandle.nullDevice
+            p.standardOutput = outPipe; p.standardError = errPipe; p.standardInput = FileHandle.nullDevice
             let stateLock = NSLock()
             var timedOut = false
             var result: URL?
+            var bootstrapErrorMsg: String?
             do {
                 try p.run()
                 let watchdog = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
@@ -115,15 +187,33 @@ final class Delegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKS
                 }
                 watchdog.resume()
                 defer { watchdog.cancel() }
-                let data = output.fileHandleForReading.readDataToEndOfFile()
+
+                let drainGroup = DispatchGroup()
+                var outData = Data()
+                var errData = Data()
+                drainGroup.enter()
+                DispatchQueue.global(qos: .utility).async {
+                    outData = Self.drainBounded(outPipe.fileHandleForReading, maxBytes: 8192)
+                    drainGroup.leave()
+                }
+                drainGroup.enter()
+                DispatchQueue.global(qos: .utility).async {
+                    errData = Self.drainBounded(errPipe.fileHandleForReading, maxBytes: 8192)
+                    drainGroup.leave()
+                }
+                drainGroup.wait()
                 p.waitUntilExit()
                 stateLock.lock()
                 let didTimeout = timedOut
                 stateLock.unlock()
                 if !didTimeout, p.terminationStatus == 0,
-                   let text = String(data:data,encoding:.utf8)?.trimmingCharacters(in:.whitespacesAndNewlines),
-                   let url = URL(string:text), url.scheme == "http", url.host == "127.0.0.1", url.port == 18765,
-                   url.fragment?.hasPrefix("token=") == true { result = url }
+                   let text = String(data: outData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   let url = URL(string: text), url.scheme == "http", url.host == "127.0.0.1", url.port == 18765,
+                   url.fragment?.hasPrefix("token=") == true {
+                    result = url
+                } else if !didTimeout {
+                    bootstrapErrorMsg = Self.parseBootstrapErrorMessage(fromStderr: errData)
+                }
             } catch { /* No raw process output/credential is logged. */ }
             stateLock.lock()
             let didTimeout = timedOut
@@ -137,6 +227,7 @@ final class Delegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKS
                     self.web.load(URLRequest(url:url))
                 }
                 else if didTimeout { self.placeholder.stringValue = "连接本机服务超时（15 秒）。请按 ⌘R 重连；不会关闭网络防护。" }
+                else if let msg = bootstrapErrorMsg { self.placeholder.stringValue = msg }
                 else { self.placeholder.stringValue = "本机服务未就绪。请查看私有日志，或按 ⌘R 重连；不会关闭网络防护。" }
             }
         }

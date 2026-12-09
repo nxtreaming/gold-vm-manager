@@ -1519,5 +1519,96 @@ class BootstrapTests(PrivateFixture):
         self.assertIn('another program', msg_other)
 
 
+class TestPlan005SymlinkAndLegacyCards(unittest.TestCase):
+    """T-005-7 (L-5) & T-005-8 (L-6b): SymlinkPathError 409 guidance and clean-machine legacy card hiding."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix='gvm-l56-test-')).resolve()
+        self.home = self.tmp / 'home'
+        self.home.mkdir(mode=0o700)
+        self.state = self.home / 'Library' / 'Application Support' / 'GoldVMManager'
+        self.state.mkdir(parents=True, mode=0o700)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_t005_7_symlink_path_error_maps_to_409_and_remains_fail_closed(self):
+        from unittest import mock
+        import debian_registry as dreg
+        import debian_engine
+        import managed_registry
+        import manager
+
+        real_dir = self.tmp / 'real-dir'
+        real_dir.mkdir(mode=0o700)
+        sym_dir = self.tmp / 'sym-dir'
+        sym_dir.symlink_to(real_dir)
+
+        with self.assertRaises(managed_registry.SymlinkPathError):
+            managed_registry.safe_path(sym_dir / 'file.json', must_exist=False)
+
+        with self.assertRaises(dreg.DebianRegistryError) as ctx_deb:
+            dreg.load_debian_registry(sym_dir)
+        self.assertEqual((ctx_deb.exception.code, ctx_deb.exception.status), ('symlink_home_unsupported', 409))
+        self.assertIn(str(real_dir), str(ctx_deb.exception))
+
+        # Controller.bases() and Controller._inventory_tart() map SymlinkPathError -> 409 symlink_home_unsupported
+        with mock.patch.object(manager, 'STATE_DIR', self.state), \
+             mock.patch.object(manager, 'CONFIG_PATH', self.state / 'config.json'):
+            ctrl = manager.Controller()
+            with mock.patch.object(manager, 'STATE_DIR', sym_dir):
+                with self.assertRaises(manager.AppError) as ctx_bases:
+                    ctrl.bases()
+                self.assertEqual((ctx_bases.exception.code, ctx_bases.exception.status), ('symlink_home_unsupported', 409))
+
+                with self.assertRaises(manager.AppError) as ctx_tart:
+                    ctrl._inventory_tart()
+                self.assertEqual((ctx_tart.exception.code, ctx_tart.exception.status), ('symlink_home_unsupported', 409))
+
+        # Ensure Debian create_vm with name='gold' is still rejected even on clean machine
+        deb = debian_engine.DebianController(self.state, ROOT)
+        with self.assertRaises(debian_engine.DebianControllerError):
+            deb.create_vm({'name': 'gold', 'cpus': 4, 'memory_gib': 4}, existing_other_names=set(manager.VM_BASES))
+
+    def test_t005_8_legacy_cards_hidden_only_in_state_display_when_clean(self):
+        from unittest import mock
+        import manager
+
+        vm_root = self.home / '.tart' / 'vms'
+        vm_bases = {
+            'gold': self.home / 'Applications' / 'GoldNetwork',
+            'gold-backup': self.home / 'Applications' / 'GoldBackupNetwork',
+            'gold-fresh': self.home / 'Applications' / 'GoldFreshNetwork',
+        }
+        with mock.patch.object(manager, 'HOME', self.home), \
+             mock.patch.object(manager, 'STATE_DIR', self.state), \
+             mock.patch.object(manager, 'CONFIG_PATH', self.state / 'config.json'), \
+             mock.patch.object(manager, 'VM_ROOT', vm_root), \
+             mock.patch.object(manager, 'VM_BASES', vm_bases):
+            ctrl = manager.Controller()
+            # 1. bases() and _vm('gold') remain completely unchanged!
+            self.assertEqual(set(ctrl.bases()), {'gold', 'gold-backup', 'gold-fresh'})
+            self.assertEqual(ctrl._vm('gold'), vm_bases['gold'])
+
+            with mock.patch.object(ctrl, 'inventory', return_value={}), \
+                 mock.patch.object(ctrl, '_run', return_value=mock.Mock(stdout='8589934592\n', returncode=0)):
+                # Clean machine: state().vms omits nonexistent legacy missing cards
+                st_clean = ctrl.state()
+                self.assertEqual([v['name'] for v in st_clean['vms']], [])
+
+                # Config entry with legacy share -> _load_config() succeeds AND card stays visible!
+                cfg = {'version': 1, 'vms': {'gold': {'shares': []}}}
+                (self.state / 'config.json').write_text(json.dumps(cfg), encoding='utf-8')
+                os.chmod(self.state / 'config.json', 0o600)
+                self.assertIn('gold', ctrl._load_config()['vms'])
+                st_cfg = ctrl.state()
+                self.assertEqual([v['name'] for v in st_cfg['vms']], ['gold'])
+
+                # Fail-visible: corrupt config.json causes _load_config() to raise AppError -> legacy cards NOT hidden
+                (self.state / 'config.json').write_text('{bad json', encoding='utf-8')
+                st_err = ctrl.state()
+                self.assertEqual(sorted(v['name'] for v in st_err['vms']), ['gold', 'gold-backup', 'gold-fresh'])
+
+
 if __name__ == '__main__':
     unittest.main()

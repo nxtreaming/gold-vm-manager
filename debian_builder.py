@@ -369,15 +369,32 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def _build_timeout_seconds() -> float:
+def _resolve_build_timeout_seconds(
+    explicit: float | int | None = None,
+    *,
+    tcg_dev: bool | None = None,
+) -> float:
+    """Resolve build timeout with precedence: explicit > env (clamped) > platform default."""
+    if explicit is not None:
+        if isinstance(explicit, bool):
+            raise ValueError('build_timeout_seconds must be an integer between 300 and 7200')
+        val = float(explicit)
+        if not (MIN_BUILD_TIMEOUT_SECONDS <= val <= MAX_BUILD_TIMEOUT_SECONDS):
+            raise ValueError(f'build_timeout_seconds must be between {MIN_BUILD_TIMEOUT_SECONDS} and {MAX_BUILD_TIMEOUT_SECONDS}')
+        return val
     raw = os.environ.get('GOLD_DEBIAN_BUILD_TIMEOUT_SECONDS', '').strip()
-    if not raw:
-        return float(DEFAULT_BUILD_TIMEOUT_SECONDS)
-    try:
-        val = int(raw)
-    except ValueError:
-        return float(DEFAULT_BUILD_TIMEOUT_SECONDS)
-    return float(max(MIN_BUILD_TIMEOUT_SECONDS, min(MAX_BUILD_TIMEOUT_SECONDS, val)))
+    if raw:
+        try:
+            env_val = int(raw)
+            return float(max(MIN_BUILD_TIMEOUT_SECONDS, min(MAX_BUILD_TIMEOUT_SECONDS, env_val)))
+        except ValueError:
+            pass
+    is_tcg = pcompat.windows_tcg_dev_enabled() if tcg_dev is None else bool(tcg_dev)
+    return 3600.0 if is_tcg else float(DEFAULT_BUILD_TIMEOUT_SECONDS)
+
+
+def _build_timeout_seconds(tcg_dev: bool | None = None) -> float:
+    return _resolve_build_timeout_seconds(None, tcg_dev=tcg_dev)
 
 
 def _acquire_build_lock(state_dir: Path) -> int:
@@ -573,6 +590,7 @@ def _report_progress(
     apt_mirror: str | None = None,
     apt_mirror_effective: str | None = None,
     proxy_port_configured: bool | None = None,
+    timeout_seconds: int | float | None = None,
 ) -> None:
     if status_file is None:
         return
@@ -596,6 +614,8 @@ def _report_progress(
         payload['apt_mirror_effective'] = eff
     if proxy_port_configured is not None:
         payload['proxy_port_configured'] = bool(proxy_port_configured)
+    if timeout_seconds is not None:
+        payload['timeout_seconds'] = int(timeout_seconds)
     registry.write_private(status_file, payload)
 
 
@@ -1578,8 +1598,7 @@ def _build_golden_windows_qemu(
                 env=pcompat.clean_subprocess_env(), **pcompat.popen_hidden_kwargs(),
             )
 
-            default_timeout = 3600.0 if tcg_dev else _build_timeout_seconds()
-            timeout_secs = float(build_timeout_seconds) if build_timeout_seconds is not None else default_timeout
+            timeout_secs = _resolve_build_timeout_seconds(build_timeout_seconds, tcg_dev=tcg_dev)
             t_start = time.monotonic()
             t_end = t_start + timeout_secs
             stall_limit = _STALL_ABORT_SECONDS * 2.0 if tcg_dev else _STALL_ABORT_SECONDS
@@ -1800,6 +1819,7 @@ def build_golden_template(
     cancel_file: Path | None = None,
 ) -> dict:
     mirror_key = artifacts.validate_debian_mirror(mirror)
+    effective_timeout = _resolve_build_timeout_seconds(build_timeout_seconds)
     started_at = _now_iso()
     cancel_requested = False
     prev_sigterm = None
@@ -1849,6 +1869,7 @@ def build_golden_template(
             apt_mirror=mirror_key,
             apt_mirror_effective=mirror_effective,
             proxy_port_configured=proxy_port is not None,
+            timeout_seconds=int(effective_timeout),
         )
 
     if threading.current_thread() is threading.main_thread():
@@ -1879,7 +1900,7 @@ def build_golden_template(
                 mirror=mirror_key,
                 mirror_direct=mirror_direct,
                 job_id=job_id,
-                build_timeout_seconds=build_timeout_seconds,
+                build_timeout_seconds=effective_timeout,
                 cancel_check=is_cancelled,
                 set_policy_cb=_set_policy,
                 report=report,
@@ -2007,11 +2028,7 @@ def build_golden_template(
                 vm_sock = None
                 sel.register(host_sock, selectors.EVENT_READ, 'from_vm')
                 sel.register(backend_sock, selectors.EVENT_READ, 'from_gv')
-                timeout_secs = (
-                    float(build_timeout_seconds)
-                    if build_timeout_seconds is not None
-                    else _build_timeout_seconds()
-                )
+                timeout_secs = effective_timeout
                 t_start = time.monotonic()
                 t_end = t_start + timeout_secs
                 last_step = ''
@@ -2261,10 +2278,19 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument('--disk-gib', type=int, default=16)
     ap.add_argument('--proxy-port', type=int, default=None)
     ap.add_argument('--mirror', choices=tuple(artifacts.DEBIAN_MIRRORS), default='official')
+    ap.add_argument('--build-timeout', type=int, default=None)
     ap.add_argument('--status-file', type=Path, default=None)
     ap.add_argument('--cancel-file', type=Path, default=None)
     ap.add_argument('--job-id', default='cli-build')
     args = ap.parse_args(argv)
+    if args.build_timeout is not None and not (MIN_BUILD_TIMEOUT_SECONDS <= args.build_timeout <= MAX_BUILD_TIMEOUT_SECONDS):
+        print(
+            f'[debian_builder] Invalid --build-timeout {args.build_timeout}: must be between '
+            f'{MIN_BUILD_TIMEOUT_SECONDS} and {MAX_BUILD_TIMEOUT_SECONDS}',
+            file=sys.stderr,
+            flush=True,
+        )
+        return 2
     diag.configure_sink(args.state_dir)
     try:
         meta = build_golden_template(
@@ -2277,6 +2303,7 @@ def main(argv: list[str] | None = None) -> int:
             status_file=args.status_file,
             cancel_file=args.cancel_file,
             job_id=args.job_id,
+            build_timeout_seconds=args.build_timeout,
         )
     except Exception as exc:
         if not isinstance(exc, artifacts.DebianArtifactError):

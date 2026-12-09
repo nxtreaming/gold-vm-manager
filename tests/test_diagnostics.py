@@ -500,6 +500,92 @@ class TestDiagnosticsRedactionAndSecurity(unittest.TestCase):
                     srv.server_close()
                     diag.configure_sink(None)
 
+    def test_t005_6_export_diagnostics_reads_helper_and_golden_ready_without_windows_keys_on_macos(self):
+        """T-005-6 (M-6): macOS export_diagnostics reads helper_ready/golden_ready and omits Windows keys."""
+        import shutil
+        import tempfile
+        import manager
+
+        tmp = Path(tempfile.mkdtemp(prefix='gvm-m6-test-')).resolve()
+        try:
+            state_dir = tmp / 'state-m6'
+            home_dir = tmp / 'home-m6'
+            state_dir.mkdir(mode=0o700, exist_ok=True)
+            home_dir.mkdir(mode=0o700, exist_ok=True)
+            captured = {}
+
+            def fake_export_bundle(*_args, **kwargs):
+                captured['debian_readiness'] = kwargs.get('debian_readiness')
+                rec = {
+                    'export_id': 'e' * 32,
+                    'path': str(state_dir / 'diag.zip'),
+                    'filename': 'diag.zip',
+                    'saved_location': 'private',
+                    'display_path': 'diag.zip',
+                    'platform': 'macos',
+                    'size_bytes': 128,
+                    'entry_count': 1,
+                    'truncated': False,
+                    'redacted': True,
+                }
+                return {'ok': True, **rec}, rec
+
+            with mock.patch.object(manager, 'STATE_DIR', state_dir), \
+                 mock.patch.object(manager, 'HOME', home_dir), \
+                 mock.patch.object(manager, 'CONFIG_PATH', state_dir / 'config.json'), \
+                 mock.patch.object(manager.diag, 'export_diagnostics_bundle', side_effect=fake_export_bundle):
+                ctrl = manager.Controller()
+                with mock.patch.object(
+                    ctrl.debian,
+                    'state',
+                    return_value={
+                        'ok': True,
+                        'engine': {
+                            'helper_ready': True,
+                            'golden_ready': True,
+                            'mihomo_ready': True,
+                            'gvproxy_ready': False,
+                        },
+                    },
+                ):
+                    with mock.patch.object(manager.pcompat, 'IS_WINDOWS', False):
+                        ctrl.export_diagnostics({'destination': 'private', 'reveal': False})
+                        mac_r = dict(captured['debian_readiness'])
+                    self.assertEqual(mac_r, {
+                        'engine_ready': True,
+                        'golden_ready': True,
+                        'mihomo_ready': True,
+                        'gvproxy_ready': False,
+                    })
+                    for wk in ('qemu_ready', 'ovmf_ready', 'whpx_available'):
+                        self.assertNotIn(wk, mac_r)
+
+                    ctrl._diagnostics_last_export_at = None
+                    with mock.patch.object(manager.pcompat, 'IS_WINDOWS', True), \
+                         mock.patch.object(
+                             ctrl.debian,
+                             'state',
+                             return_value={
+                                 'ok': True,
+                                 'engine': {
+                                     'helper_ready': True,
+                                     'golden_ready': False,
+                                     'mihomo_ready': True,
+                                     'gvproxy_ready': True,
+                                     'qemu_ready': True,
+                                     'ovmf_ready': True,
+                                     'whpx_available': False,
+                                 },
+                             },
+                         ):
+                        ctrl.export_diagnostics({'destination': 'private', 'reveal': False})
+                        win_r = dict(captured['debian_readiness'])
+                    self.assertEqual(win_r['qemu_ready'], True)
+                    self.assertEqual(win_r['ovmf_ready'], True)
+                    self.assertEqual(win_r['whpx_available'], False)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
 
 if __name__ == '__main__':
     unittest.main()

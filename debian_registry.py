@@ -90,6 +90,13 @@ def _validate_registry(data: dict) -> dict:
 def load_debian_registry(state_dir: Path) -> dict:
     try:
         data = registry.read_private(registry_path(state_dir), {'version': 1, 'vms': {}})
+    except registry.SymlinkPathError:
+        canon = os.path.realpath(str(state_dir))
+        raise DebianRegistryError(
+            'symlink_home_unsupported',
+            f'路径包含符号链接（主目录、状态目录或工具路径），出于安全限制已拒绝访问；请从真实规范路径运行（参考：{canon}）',
+            409,
+        ) from None
     except (ValueError, OSError):
         raise DebianRegistryError('invalid_debian_registry', 'Debian 虚拟机注册表不可读或已损坏', 500) from None
     return _validate_registry(data)
