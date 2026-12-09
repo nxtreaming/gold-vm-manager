@@ -41,7 +41,7 @@ test('static audit: zero hostLabel references, zero inline handlers in index.htm
   assert.doesNotMatch(INDEX_HTML, /\bon[a-z]+\s*=/i, 'index.html must not contain inline on*= handlers');
 });
 
-function createFakeDomHarness({ hostPlatform = null, enginePlatform = 'macos', buildStatus = null, templateFeatures = null } = {}) {
+function createFakeDomHarness({ hostPlatform = null, enginePlatform = 'macos', buildStatus = null, templateFeatures = null, staleHelperBinary = false } = {}) {
   class FakeClassList {
     constructor(el) { this.el = el; this.set = new Set(); }
     add(...xs) { xs.forEach((x) => x && this.set.add(x)); this.el.className = [...this.set].join(' '); }
@@ -74,6 +74,7 @@ function createFakeDomHarness({ hostPlatform = null, enginePlatform = 'macos', b
       this.name = '';
       this._textContent = '';
     }
+    get childElementCount() { return this.children.length; }
     get textContent() {
       if (this.children.length === 0) return this._textContent;
       return this._textContent + this.children.map((c) => (typeof c === 'string' ? c : c.textContent)).join(' ');
@@ -204,6 +205,7 @@ function createFakeDomHarness({ hostPlatform = null, enginePlatform = 'macos', b
       vnc_port: 5910,
       network_mode: 'offline',
       clipboard_enabled: true,
+      stale_helper_binary: staleHelperBinary,
       shares: [],
     }],
   };
@@ -330,4 +332,29 @@ test('dynamic UI (R-11): apt_mirror_effective notice renders only on inactive/fa
   });
   await flushMicrotasks(12);
   assert.match(hInactive.body.textContent, /上次构建所选国内镜像未生效，已自动回退官方源完成/);
+
+  // Fallback domestic mirror during active build -> shows in-progress notice (L-1)
+  const hFallbackBuild = createFakeDomHarness({
+    hostPlatform: 'macos',
+    enginePlatform: 'macos',
+    buildStatus: {
+      active: true,
+      phase: 'installing_desktop_claude',
+      progress: 60,
+      message: '正在安装桌面和 Chromium',
+      apt_mirror: 'ustc',
+      apt_mirror_effective: 'fallback',
+    },
+  });
+  await flushMicrotasks(12);
+  assert.match(hFallbackBuild.body.textContent, /所选国内镜像未生效或已回退，当前改用 Debian 官方源继续构建/);
+
+  // Stale helper binary fallback -> shows card notice (M-4 #2)
+  const hStale = createFakeDomHarness({
+    hostPlatform: 'macos',
+    enginePlatform: 'macos',
+    staleHelperBinary: true,
+  });
+  await flushMicrotasks(12);
+  assert.match(hStale.body.textContent, /当前以旧版辅助引擎运行/);
 });

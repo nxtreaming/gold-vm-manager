@@ -567,14 +567,28 @@ _HELPER_COMPILE_FLAGS = ('-swift-version', '5', '-O', '-target', 'arm64-apple-ma
 _HELPER_COMPILE_ARGS_SHA256 = hashlib.sha256(' '.join(_HELPER_COMPILE_FLAGS).encode('utf-8')).hexdigest()
 
 
-def resolve_disk_cache_override() -> str | None:
-    """Optional emergency rollback switch via GVM_DEBIAN_DISK_CACHE=cached|automatic."""
+def resolve_disk_cache_override(state_dir: Path | None = None) -> str | None:
+    """Optional emergency rollback switch via GVM_DEBIAN_DISK_CACHE or STATE_DIR/debian/disk-cache.mode.
+
+    Supports both env var (CLI / launchctl setenv) and a regular non-symlink file
+    `STATE_DIR/debian/disk-cache.mode` (for Finder / Login Item GUI launches where
+    shell env vars are not inherited). Allowed values: `cached` | `automatic`.
+    """
     raw = os.environ.get('GVM_DEBIAN_DISK_CACHE', '').strip().lower()
+    source_label = 'GVM_DEBIAN_DISK_CACHE'
+    if not raw and state_dir is not None:
+        mode_file = debian_root(state_dir) / 'disk-cache.mode'
+        if mode_file.exists() and not pcompat.is_reparse_or_symlink(mode_file) and mode_file.is_file():
+            try:
+                raw = mode_file.read_text(encoding='utf-8').strip().lower()
+                source_label = str(mode_file.name)
+            except OSError:
+                raw = ''
     if not raw:
         return None
     if raw in ('cached', 'automatic'):
         return raw
-    raise DebianArtifactError('invalid_disk_cache_mode', f'无效的 GVM_DEBIAN_DISK_CACHE 取值：{raw}（仅支持 cached 或 automatic）')
+    raise DebianArtifactError('invalid_disk_cache_mode', f'无效的磁盘缓存配置（{source_label}={raw}；仅支持 cached 或 automatic）')
 
 
 def ensure_helper_binary(
@@ -640,8 +654,7 @@ def ensure_helper_binary(
         try:
             try:
                 compile_res = subprocess.run(
-                    ['/usr/bin/swiftc', '-swift-version', '5', '-O', '-target', 'arm64-apple-macos14.0',
-                     str(src), '-framework', 'Foundation', '-framework', 'Virtualization', '-o', str(tmp_bin)],
+                    ['/usr/bin/swiftc', *_HELPER_COMPILE_FLAGS, str(src), '-o', str(tmp_bin)],
                     stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=180, check=False,
                 )
             except (OSError, subprocess.TimeoutExpired) as exc:

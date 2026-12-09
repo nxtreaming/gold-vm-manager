@@ -1652,6 +1652,7 @@
       vm.name, vm.state, Boolean(vm.vnc_ready), vm.cpu, vm.memory_gib, gib(vm.allocated_mib),
       Boolean(vm.vpn_configured), vm.network?.runtime_mode || null,
       vm.clipboard_enabled !== false, vm.clipboard_effective ?? null, vm.clipboard_guest_enforced ?? null,
+      Boolean(vm.stale_helper_binary),
       shares.map((s) => [s.id || null, s.name, s.path, Boolean(s.read_only), s.enabled !== false, Boolean(s.invalid)]),
       vm.last_error || null,
       revealedPasswords.get(vm.name) || '',
@@ -1689,6 +1690,9 @@
     if (pl) card.append(pl);
     const sl = sharesLine(vm);
     if (sl) card.append(sl);
+    if (vm.stale_helper_binary) {
+      card.append(el('p', 'debian-card-facts muted', '提示：本机 Xcode 命令行工具不可用，当前以旧版辅助引擎运行；运行 xcode-select --install 并重启此电脑后可启用新版磁盘缓存。'));
+    }
 
     if (vm.state === 'orphaned') {
       const box = el('div', 'debian-card-error');

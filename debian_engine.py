@@ -888,6 +888,7 @@ class DebianController:
                     'clipboard_guest_enforced': clip_guest_enforced,
                     'clipboard_locked': False,
                     'clipboard_locked_reason': None,
+                    'stale_helper_binary': bool(is_active and status.get('stale_helper_binary')),
                     'network': {
                         'runtime_mode': status.get('network_mode') if is_active else None,
                         'mode': status.get('network_mode', 'protected' if entry.get('vpn_configured') else 'offline'),

@@ -1166,13 +1166,17 @@ def clean_subprocess_env(*, extra_path_entries: list[str] | None = None) -> dict
         return env
 
     path_parts = ['/usr/bin', '/bin', '/usr/sbin', '/sbin', '/opt/homebrew/bin', *(extra_path_entries or [])]
-    return {
+    mac_env = {
         'HOME': str(Path.home()),
         'PATH': ':'.join(p for p in path_parts if p),
         'LANG': 'en_US.UTF-8',
         'PYTHONNOUSERSITE': '1',
         'PYTHONDONTWRITEBYTECODE': '1',
     }
+    disk_cache = os.environ.get('GVM_DEBIAN_DISK_CACHE', '').strip().lower()
+    if disk_cache in ('cached', 'automatic'):
+        mac_env['GVM_DEBIAN_DISK_CACHE'] = disk_cache
+    return mac_env
 
 
 def _windows_powershell_exe() -> str:

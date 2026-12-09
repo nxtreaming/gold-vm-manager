@@ -929,13 +929,28 @@ def _build_builder_script(
         '}\n'
         '_gvm_integrity_gate() {\n'
         '  _gvm_rootfs_healthy || return 1\n'
-        '  local _dmesg_out\n'
-        '  if ! _dmesg_out="$(dmesg -l err,crit,alert,emerg 2>&1)"; then\n'
+        '  local _dev _mnt _fs _opts _rest _root_dev="" _root_base="" _dmesg_out _hits\n'
+        '  while read -r _dev _mnt _fs _opts _rest; do\n'
+        '    if [ "$_mnt" = "/" ]; then _root_dev="$_dev"; fi\n'
+        '  done < /proc/mounts\n'
+        '  case "$_root_dev" in\n'
+        '    /dev/nvme*p[0-9]*) _root_base="${_root_dev#/dev/}"; _root_base="${_root_base%p[0-9]*}" ;;\n'
+        '    /dev/*) _root_base="${_root_dev#/dev/}"; _root_base="${_root_base%%[0-9]*}" ;;\n'
+        '  esac\n'
+        '  if ! _dmesg_out="$(timeout -k 2 5 dmesg -l err,crit,alert,emerg 2>&1)"; then\n'
         '    echo "ERROR: dmesg failed during build integrity gate" >&2\n'
         '    return 1\n'
         '  fi\n'
-        '  if printf \'%s\\n\' "$_dmesg_out" | grep -qE \'EXT4-fs error|Remounting filesystem read-only|Aborting journal|Buffer I/O error|critical medium error|critical target error|I/O error, dev\'; then\n'
-        '    echo "ERROR: kernel block/ext4 error detected during build integrity gate" >&2\n'
+        '  _hits="$(printf \'%s\\n\' "$_dmesg_out" | grep -E \'EXT4-fs error|Remounting filesystem read-only|Aborting journal\' || true)"\n'
+        '  if [ -n "$_root_base" ]; then\n'
+        '    _dev_hits="$(printf \'%s\\n\' "$_dmesg_out" | grep -E "(Buffer I/O error|critical medium error|critical target error|I/O error, dev).*\\b${_root_base}[0-9a-z]*\\b" || true)"\n'
+        '  else\n'
+        '    _dev_hits="$(printf \'%s\\n\' "$_dmesg_out" | grep -E \'Buffer I/O error|critical medium error|critical target error|I/O error, dev\' || true)"\n'
+        '  fi\n'
+        '  if [ -n "$_hits" ] || [ -n "$_dev_hits" ]; then\n'
+        '    echo "ERROR: kernel block/ext4 error detected during build integrity gate:" >&2\n'
+        '    [ -n "$_hits" ] && printf \'%s\\n\' "$_hits" >&2\n'
+        '    [ -n "$_dev_hits" ] && printf \'%s\\n\' "$_dev_hits" >&2\n'
         '    return 1\n'
         '  fi\n'
         '  return 0\n'
@@ -970,9 +985,10 @@ def _build_builder_script(
             'emit_mirror_state() { printf "\\nGVM_MIRROR_STATE=%s %s\\n" "$BUILD_NONCE" "$1" > /dev/ttyS0; }\n'
         )
         emit_ok_final = (
-            'if timeout 60 fstrim -v / 2>&1; then echo "fstrim: ok"; else echo "fstrim: skipped/failed (non-fatal)"; fi\n'
+            'if timeout -k 5 60 fstrim -v / 2>&1; then echo "fstrim: ok"; else echo "fstrim: skipped/failed (non-fatal)"; fi\n'
             'sync\n'
-            '_gvm_integrity_gate\n'
+            'stage=integrity_gate\n'
+            '_gvm_integrity_gate || exit 1\n'
             '_ok_tok="$(printf \'%s:BUILD_OK\' "$BUILD_NONCE" | sha256sum | awk \'{print $1}\')"\n'
             'printf "\\nGVM_BUILD_OK=%s\\n" "${_ok_tok}" > /dev/ttyS0\n'
             'sync\n'
@@ -999,8 +1015,12 @@ def _build_builder_script(
             '  fi\n'
             '  printf \'%s %s\\n\' "${stage:-unknown}" "$rc" > /mnt/gvm-out/failed 2>/dev/null || true\n'
             '  _gvm_start_sysrq_watchdog 15\n'
-            '  _gvm_format_dmesg "" > /mnt/gvm-out/kernel.log 2>/dev/null || true\n'
-            '  _gvm_format_dmesg "" >> /dev/hvc0 2>/dev/null || true\n'
+            '  local _kmsg\n'
+            '  _kmsg="$(_gvm_format_dmesg "" 2>/dev/null || true)"\n'
+            '  if [ -n "$_kmsg" ]; then\n'
+            '    printf \'%s\\n\' "$_kmsg" > /mnt/gvm-out/kernel.log 2>/dev/null || true\n'
+            '    printf \'%s\\n\' "$_kmsg" >> /dev/hvc0 2>/dev/null || true\n'
+            '  fi\n'
             '  exec >&- 2>&- || true\n'
             '  sleep 1 2>/dev/null || true\n'
             '  sync 2>/dev/null || true\n'
@@ -1015,9 +1035,10 @@ def _build_builder_script(
             'emit_mirror_state() { printf \'%s\\n\' "$1" > /mnt/gvm-out/mirror-state.txt 2>/dev/null || true; }\n'
         )
         emit_ok_final = (
-            'if timeout 60 fstrim -v / 2>&1; then echo "fstrim: ok"; else echo "fstrim: skipped/failed (non-fatal)"; fi\n'
+            'if timeout -k 5 60 fstrim -v / 2>&1; then echo "fstrim: ok"; else echo "fstrim: skipped/failed (non-fatal)"; fi\n'
             'sync\n'
-            '_gvm_integrity_gate\n'
+            'stage=integrity_gate\n'
+            '_gvm_integrity_gate || exit 1\n'
             'echo "OK" > /mnt/gvm-out/BUILD_OK\n'
             'sync\n'
         )
@@ -1087,7 +1108,7 @@ def _build_builder_script(
         )
         gui_install_block = (
             'if [ "$MIRROR_ACTIVE" -eq 1 ]; then\n'
-            '  if ! ((for _i in 1 2 3; do apt-get -o Acquire::Retries=2 update -y && break || { rc=$?; [ "$_i" -eq 3 ] && exit "$rc"; sleep 3; }; done) && install_packages -o Acquire::Retries=2 --no-install-recommends \\\n'
+            '  if ! ( (for _i in 1 2 3; do apt-get -o Acquire::Retries=2 update -y && break || { rc=$?; [ "$_i" -eq 3 ] && exit "$rc"; sleep 3; }; done) && install_packages -o Acquire::Retries=2 --no-install-recommends \\\n'
             f'{gui_pkgs}); then\n'
             '    if ! _gvm_rootfs_healthy; then\n'
             '      echo "ERROR: root filesystem unhealthy after APT failure; aborting without official fallback" >&2\n'
@@ -1295,12 +1316,16 @@ def _make_builder_seed(
 def _parse_serial_markers_ex(
     serial_path: Path,
     expected_nonce: str,
+    *,
+    require_newline: bool = False,
 ) -> tuple[str, str | None, str | None, bool, str | None]:
     """Parse line-start anchored structured GVM_* markers from builder serial log.
 
     Splits on both `\\r` and `\\n` before matching `^GVM_*` so progress lines using
     carriage returns never hide subsequent markers, while mid-line text (e.g. dmesg
     lines prefixed with `| `) can never spoof a marker.
+    When `require_newline=True` (live polling while VM is still writing), an
+    unterminated trailing partial line is skipped until flushed (L-4).
     Returns (last_step, last_apt, failed_marker, ok_matched, mirror_state).
     """
     if not serial_path.is_file():
@@ -1313,7 +1338,9 @@ def _parse_serial_markers_ex(
     ok_token = _build_ok_token(expected_nonce)
     # GVM_BUILD_OK carries the 256-bit preimage SHA-256(nonce:BUILD_OK), so allow
     # preceding kernel serial noise on the same line (P2-10); line-anchor all other
-    # markers after splitting on \r and \n (R-6) so dmesg lines cannot spoof markers.
+    # markers after splitting on \r and \n (R-6) so dmesg lines cannot spoof markers
+    # (note: if kernel printk collides on the same line as GVM_FAILED, host degrades
+    # safely to unmarked failure rather than falsely succeeding — L-4).
     ok_re = re.compile(r'(?:^|\s)GVM_BUILD_OK=([0-9a-f]{64})(?:\s|$)')
     step_re = re.compile(r'^GVM_STEP=([A-Za-z0-9_.-]+)(?:\s*$)')
     apt_re = re.compile(r'^GVM_APT=([^\r\n]+)$')
@@ -1322,6 +1349,8 @@ def _parse_serial_markers_ex(
     try:
         with serial_path.open('r', encoding='utf-8', errors='replace') as fin:
             for raw in fin:
+                if require_newline and not (raw.endswith('\n') or raw.endswith('\r')):
+                    continue
                 for line in raw.replace('\r', '\n').splitlines():
                     if line.startswith('| '):
                         continue
@@ -1578,7 +1607,9 @@ def _build_golden_windows_qemu(
                 now = time.monotonic()
                 if now - last_poll >= 1.0:
                     _check_cancel()
-                    cur, apt_line, failed_marker, _ok, mir_eff = _parse_serial_markers_ex(serial_log, build_nonce)
+                    cur, apt_line, failed_marker, _ok, mir_eff = _parse_serial_markers_ex(
+                        serial_log, build_nonce, require_newline=True
+                    )
                     if mir_eff is not None and callable(set_mirror_effective_cb):
                         set_mirror_effective_cb(mir_eff)
                     serial_size = _safe_regular_size(serial_log)
@@ -1855,7 +1886,7 @@ def build_golden_template(
                 set_mirror_effective_cb=_set_mirror_effective,
             )
         helper_bin = artifacts.ensure_helper_binary(source_dir, artifacts.debian_root(state_dir) / 'bin')
-        disk_cache_override = artifacts.resolve_disk_cache_override()
+        disk_cache_override = artifacts.resolve_disk_cache_override(state_dir)
         _check_cancelled()
 
         report('preparing_tools', 12, '正在校验并准备 Red Hat 公证版 gvproxy 网络后端')

@@ -1622,7 +1622,7 @@ def run_vm(
             fallback_notice=stale_helper_warnings,
         )
         status['stale_helper_binary'] = bool(stale_helper_warnings)
-        disk_cache_override = artifacts.resolve_disk_cache_override()
+        disk_cache_override = artifacts.resolve_disk_cache_override(state_dir)
         if force_stop or graceful_requested:
             status['state'] = 'stopped'
             return 0

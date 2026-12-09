@@ -12,7 +12,7 @@ import time
 import unittest
 import zipfile
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -107,18 +107,33 @@ class TestDiskCacheAndHelperBinary(unittest.TestCase):
                 self.assertEqual(bad.returncode, 2)
                 self.assertIn('Invalid --disk-cache', bad.stderr)
 
-    def test_resolve_disk_cache_override_validation(self):
-        with patch.dict(os.environ, {}, clear=False):
-            os.environ.pop('GVM_DEBIAN_DISK_CACHE', None)
-            self.assertIsNone(artifacts.resolve_disk_cache_override())
-        with patch.dict(os.environ, {'GVM_DEBIAN_DISK_CACHE': 'cached'}):
-            self.assertEqual(artifacts.resolve_disk_cache_override(), 'cached')
-        with patch.dict(os.environ, {'GVM_DEBIAN_DISK_CACHE': 'automatic'}):
-            self.assertEqual(artifacts.resolve_disk_cache_override(), 'automatic')
-        with patch.dict(os.environ, {'GVM_DEBIAN_DISK_CACHE': 'unsafe'}):
-            with self.assertRaises(artifacts.DebianArtifactError) as ctx:
-                artifacts.resolve_disk_cache_override()
-            self.assertEqual(ctx.exception.code, 'invalid_disk_cache_mode')
+    def test_resolve_disk_cache_override_env_file_and_clean_env_passthrough(self):
+        with tempfile.TemporaryDirectory(prefix='gvm-cache-mode-') as td:
+            sdir = Path(td).resolve()
+            (sdir / 'debian').mkdir(mode=0o700)
+            with patch.dict(os.environ, {}, clear=False):
+                os.environ.pop('GVM_DEBIAN_DISK_CACHE', None)
+                self.assertIsNone(artifacts.resolve_disk_cache_override(sdir))
+                # File-based override works for GUI Finder / Login Item launches (M-5)
+                mode_file = sdir / 'debian' / 'disk-cache.mode'
+                mode_file.write_text('automatic\n', encoding='utf-8')
+                self.assertEqual(artifacts.resolve_disk_cache_override(sdir), 'automatic')
+                mode_file.write_text('unsafe\n', encoding='utf-8')
+                with self.assertRaises(artifacts.DebianArtifactError) as ctx:
+                    artifacts.resolve_disk_cache_override(sdir)
+                self.assertEqual(ctx.exception.code, 'invalid_disk_cache_mode')
+                mode_file.unlink()
+            with patch.dict(os.environ, {'GVM_DEBIAN_DISK_CACHE': 'automatic'}):
+                self.assertEqual(artifacts.resolve_disk_cache_override(sdir), 'automatic')
+                if not pcompat.IS_WINDOWS:
+                    # clean_subprocess_env MUST forward valid GVM_DEBIAN_DISK_CACHE (M-5)
+                    self.assertEqual(pcompat.clean_subprocess_env().get('GVM_DEBIAN_DISK_CACHE'), 'automatic')
+            with patch.dict(os.environ, {'GVM_DEBIAN_DISK_CACHE': 'unsafe'}):
+                with self.assertRaises(artifacts.DebianArtifactError) as ctx:
+                    artifacts.resolve_disk_cache_override(sdir)
+                self.assertEqual(ctx.exception.code, 'invalid_disk_cache_mode')
+                if not pcompat.IS_WINDOWS:
+                    self.assertNotIn('GVM_DEBIAN_DISK_CACHE', pcompat.clean_subprocess_env())
 
     def test_ensure_helper_binary_concurrency_compile_once_and_stale_fallback(self):
         if sys.platform == 'win32':
@@ -190,15 +205,111 @@ class TestDiskCacheAndHelperBinary(unittest.TestCase):
                 self.assertEqual(len(notices), 1)
                 self.assertIn('stale_helper_binary_fallback', notices[0])
 
-    def test_launcher_does_not_pass_disk_cache_on_stale_fallback_and_windows_never_compiles_helper(self):
-        lsrc = (ROOT / 'debian_launcher.py').read_text(encoding='utf-8')
-        self.assertIn('allow_stale_fallback=True', lsrc)
-        self.assertIn('if (disk_cache_override and not stale_helper_warnings) else []', lsrc)
-        # Windows golden build path must never invoke ensure_helper_binary
-        bsrc = (ROOT / 'debian_builder.py').read_text(encoding='utf-8')
-        win_idx = bsrc.index('if pcompat.IS_WINDOWS:')
-        helper_idx = bsrc.index('artifacts.ensure_helper_binary(')
-        self.assertLess(win_idx, helper_idx)
+    def test_behavioral_launcher_disk_cache_omitted_on_stale_fallback_and_windows_never_compiles_helper(self):
+        """M-4 #3 & M-2: Real behavioral checks (no string assertions) for launcher argv & Windows isolation."""
+        # 1. Windows build_golden_template path must never invoke ensure_helper_binary
+        with tempfile.TemporaryDirectory(prefix='gvm-win-iso-') as td:
+            sdir = Path(td).resolve()
+            with patch.object(pcompat, 'IS_WINDOWS', True), \
+                 patch.object(pcompat, 'harden_private_path', return_value=None), \
+                 patch.object(pcompat, 'is_owned_private_stat', return_value=True), \
+                 patch.object(debian_builder, '_acquire_build_lock', return_value=None), \
+                 patch.object(debian_builder, '_preflight_build_network', return_value=False), \
+                 patch.object(debian_builder, '_build_golden_windows_qemu', return_value={'ok': True}) as mock_win, \
+                 patch.object(artifacts, 'ensure_helper_binary', side_effect=AssertionError('Windows must never call ensure_helper_binary')) as mock_helper:
+                res = debian_builder.build_golden_template(sdir, ROOT, job_id='winiso01')
+                self.assertEqual(res, {'ok': True})
+                self.assertEqual(mock_win.call_count, 1)
+                self.assertEqual(mock_helper.call_count, 0)
+
+        # 2. Verify debian_engine.DebianController.state() surfaces stale_helper_binary & apt_mirror_effective (M-4 / L-1)
+        import debian_engine
+        import debian_registry as dreg
+        with tempfile.TemporaryDirectory(prefix='gvm-eng-state-') as td:
+            sdir = Path(td).resolve()
+            droot = artifacts.debian_root(sdir)
+            droot.mkdir(parents=True, mode=0o700)
+            (droot / 'golden-build.json').write_text(
+                '{"version":1,"job_id":"job99","pid":999999,"phase":"completed","progress":100,"message":"ok",'
+                '"started_at":"2026-12-08T00:00:00Z","updated_at":"2026-12-08T00:01:00Z","error":null,'
+                '"apt_mirror":"nju","apt_mirror_effective":"fallback"}\n',
+                encoding='utf-8',
+            )
+            os.chmod(droot / 'golden-build.json', 0o600)
+            ctrl = debian_engine.DebianController(sdir, ROOT)
+            gb = ctrl.golden_build_status()
+            self.assertEqual(gb.get('apt_mirror_effective'), 'fallback')
+
+        # 3. Verify run_vm omits --disk-cache on stale fallback and passes it when healthy + override set (M-4 #3 / R-5)
+        if sys.platform != 'win32':
+            with tempfile.TemporaryDirectory(prefix='gvm-launch-beh-') as td:
+                sdir = Path(td).resolve()
+                vm_id = '0123456789abcdef0123456789abcdef'
+                vdir = dreg.vm_dir(sdir, vm_id)
+                vdir.mkdir(parents=True, mode=0o700)
+                for pdir in (sdir, artifacts.debian_root(sdir), dreg.vms_root(sdir), vdir):
+                    os.chmod(pdir, 0o700)
+                (vdir / 'disk.raw').write_bytes(b'\x00' * 4096)
+                (vdir / 'efi-vars.bin').write_bytes(b'\x00' * 16)
+                (vdir / 'config.json').write_text(
+                    f'{{"version":1,"vm_id":"{vm_id}","name":"beh1","mac":"52:54:00:11:22:33","vnc_port":5915,"cpus":2,"memory_gib":2}}\n',
+                    encoding='utf-8',
+                )
+                os.chmod(vdir / 'config.json', 0o600)
+                fake_helper = sdir / 'fake-helper'
+                fake_helper.write_text('#!/bin/sh\nexit 0\n', encoding='utf-8')
+                os.chmod(fake_helper, 0o700)
+                fake_gv = sdir / 'fake-gvproxy'
+                fake_gv.write_text('#!/bin/sh\nexit 0\n', encoding='utf-8')
+                os.chmod(fake_gv, 0o700)
+
+                def run_with_fallback(stale: bool):
+                    captured_cmds = []
+
+                    def fake_ensure(_src, _bdir, *, allow_stale_fallback=False, fallback_notice=None):
+                        self.assertTrue(allow_stale_fallback)
+                        if stale and fallback_notice is not None:
+                            fallback_notice.append('stale_helper_binary_fallback: test')
+                        return fake_helper
+
+                    class _StopNow(Exception):
+                        pass
+
+                    def fake_popen(cmd, **kw):
+                        captured_cmds.append(cmd)
+                        if cmd[0] == str(fake_gv):
+                            # Create expected gvproxy.sock immediately so launcher proceeds to helper Popen
+                            cfg_path = Path(cmd[cmd.index('--config') + 1])
+                            sock_url = cmd[cmd.index('--listen-vfkit') + 1]
+                            sock_path = Path(sock_url.removeprefix('unixgram://'))
+                            import socket
+                            s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+                            s.bind(str(sock_path))
+                            self.addCleanup(s.close)
+                            p = MagicMock()
+                            p.poll.return_value = None
+                            p.pid = 99991
+                            return p
+                        # Captured helper_bin Popen -> abort cleanly!
+                        raise _StopNow()
+
+                    with patch.dict(os.environ, {'GVM_DEBIAN_DISK_CACHE': 'automatic'}), \
+                         patch.object(artifacts, 'ensure_helper_binary', side_effect=fake_ensure), \
+                         patch.object(artifacts, 'ensure_debian_gvproxy', return_value=fake_gv), \
+                         patch.object(dreg, 'read_vnc_password', return_value='secret12'), \
+                         patch.object(dreg, 'read_debian_shares', return_value=[]), \
+                         patch.object(debian_launcher, 'build_seed_iso', side_effect=lambda p, **kw: p.write_bytes(b'iso')), \
+                         patch.object(debian_launcher.subprocess, 'Popen', side_effect=fake_popen):
+                        debian_launcher.run_vm(state_dir=sdir, source_dir=ROOT, vm_id=vm_id, network_mode='offline')
+                    helper_cmds = [c for c in captured_cmds if c and c[0] == str(fake_helper)]
+                    self.assertEqual(len(helper_cmds), 1, f'Expected helper Popen, got {captured_cmds}')
+                    return helper_cmds[0]
+
+                cmd_stale = run_with_fallback(stale=True)
+                self.assertNotIn('--disk-cache', cmd_stale, f'Stale fallback must NEVER pass --disk-cache: {cmd_stale}')
+                cmd_fresh = run_with_fallback(stale=False)
+                self.assertIn('--disk-cache', cmd_fresh)
+                self.assertEqual(cmd_fresh[cmd_fresh.index('--disk-cache') + 1], 'automatic')
 
 
 class TestDebian13AptMirrorAndIntegrityGate(unittest.TestCase):
@@ -323,7 +434,7 @@ class TestDebian13AptMirrorAndIntegrityGate(unittest.TestCase):
                 build_nonce='0123456789abcdef0123456789abcdef' if use_serial else '',
             )
             i_trim = sc.index('fstrim -v /')
-            i_gate = sc.index('\n_gvm_integrity_gate\n')
+            i_gate = sc.index('_gvm_integrity_gate || exit 1')
             i_ok = sc.index('GVM_BUILD_OK=' if use_serial else '/mnt/gvm-out/BUILD_OK')
             self.assertLess(i_trim, i_gate)
             self.assertLess(i_gate, i_ok)
@@ -332,12 +443,13 @@ class TestDebian13AptMirrorAndIntegrityGate(unittest.TestCase):
             m_funcs = re.search(r'(_gvm_rootfs_healthy\(\) \{.*?\n\}\n_gvm_integrity_gate\(\) \{.*?\n\})', sc, re.S)
             self.assertIsNotNone(m_funcs)
             with tempfile.TemporaryDirectory(prefix='gvm-gate-') as td:
-                troot = Path(td)
+                troot = Path(td).resolve()
                 mounts = troot / 'mounts'
                 sys_ext4 = troot / 'ext4' / 'vda1'
                 sys_ext4.mkdir(parents=True)
                 fbin = troot / 'bin'
                 fbin.mkdir()
+                _install_timeout_shim(fbin)
 
                 def run_gate(mount_line, err_count, dmesg_script):
                     mounts.write_text(mount_line + '\n', encoding='utf-8')
@@ -361,6 +473,15 @@ class TestDebian13AptMirrorAndIntegrityGate(unittest.TestCase):
 
                 # Healthy passes
                 self.assertEqual(run_gate('/dev/vda1 / ext4 rw,relatime 0 0', '0', 'exit 0').returncode, 0)
+                # M-3: Harmless sr0 CD-ROM / fd0 floppy probe I/O noise MUST NOT fail gate when root is vda1!
+                self.assertEqual(
+                    run_gate(
+                        '/dev/vda1 / ext4 rw,relatime 0 0', '0',
+                        'echo "[2.1] Buffer I/O error on dev sr0, logical block 0, async page read"; '
+                        'echo "[2.2] I/O error, dev fd0, sector 0"; exit 0',
+                    ).returncode,
+                    0,
+                )
                 # Read-only rootfs fails
                 self.assertNotEqual(run_gate('/dev/vda1 / ext4 ro,relatime 0 0', '0', 'exit 0').returncode, 0)
                 # Non-zero errors_count fails
@@ -369,13 +490,16 @@ class TestDebian13AptMirrorAndIntegrityGate(unittest.TestCase):
                 self.assertNotEqual(run_gate('/dev/vda1 / ext4 rw,relatime 0 0', None, 'exit 0').returncode, 0)
                 # dmesg failing (exit 1) fails closed (R-4)
                 self.assertNotEqual(run_gate('/dev/vda1 / ext4 rw,relatime 0 0', '0', 'exit 1').returncode, 0)
-                # dmesg reporting EXT4-fs / critical medium error fails closed (R-4)
-                self.assertNotEqual(
-                    run_gate('/dev/vda1 / ext4 rw,relatime 0 0', '0', 'echo "[12.3] critical medium error, dev sda, sector 42"; exit 0').returncode,
-                    0,
-                )
+                # M-3: Root block device vda error fails closed AND prints the offending line to stderr!
+                r_vda = run_gate('/dev/vda1 / ext4 rw,relatime 0 0', '0', 'echo "[12.3] critical medium error, dev vda, sector 42"; exit 0')
+                self.assertNotEqual(r_vda.returncode, 0)
+                self.assertIn('critical medium error, dev vda', r_vda.stderr)
+                # Global EXT4-fs error fails closed AND prints the offending line!
+                r_ext4 = run_gate('/dev/vda1 / ext4 rw,relatime 0 0', '0', 'echo "[15.0] EXT4-fs error (device vda1): ext4_mb_release"; exit 0')
+                self.assertNotEqual(r_ext4.returncode, 0)
+                self.assertIn('EXT4-fs error', r_ext4.stderr)
 
-        # 2. Line-start anchored serial markers with \r carriage returns + injection rejection (R-6 / R-11)
+        # 2. Line-start anchored serial markers with \r carriage returns + injection rejection + incomplete line guard (R-6 / L-4)
         nonce = '0123456789abcdef0123456789abcdef'
         ok_tok = debian_builder._build_ok_token(nonce)
         with tempfile.TemporaryDirectory(prefix='gvm-ser-') as td:
@@ -386,14 +510,19 @@ class TestDebian13AptMirrorAndIntegrityGate(unittest.TestCase):
                 f'echo GVM_FAILED={nonce} echoed 1\n'
                 f'GVM_MIRROR_STATE={nonce} invalid_garbage_value\n'
                 f'Progress: [ 99%]\rGVM_MIRROR_STATE={nonce} active\n'
-                f'Progress: [100%]\rGVM_BUILD_OK={ok_tok}\n',
+                f'Progress: [100%]\rGVM_BUILD_OK={ok_tok}\n'
+                f'GVM_FAILED={nonce} gui_deps 10',  # Unterminated partial trailing line (L-4)!
                 encoding='utf-8',
             )
-            step, _apt, failed, ok, mir = debian_builder._parse_serial_markers_ex(ser, nonce)
+            # During live polling (require_newline=True), unterminated partial line is skipped
+            step, _apt, failed_live, ok, mir = debian_builder._parse_serial_markers_ex(ser, nonce, require_newline=True)
             self.assertEqual(step, 'STEP=gui_deps')
-            self.assertIsNone(failed, 'Mid-line GVM_FAILED in dmesg/echo must NOT match anchored fail_re')
+            self.assertIsNone(failed_live, 'Unterminated partial trailing line must be skipped during live polling')
             self.assertTrue(ok, 'GVM_BUILD_OK after \\r carriage return MUST be recognized')
             self.assertEqual(mir, 'active', 'Only valid enum mirror states accepted')
+            # After VM exits (require_newline=False), final line is parsed
+            _, _, failed_final, _, _ = debian_builder._parse_serial_markers_ex(ser, nonce, require_newline=False)
+            self.assertEqual(failed_final, 'gui_deps 10')
 
         # 3. _preserve_failure_logs + diagnostics.export_diagnostics_bundle collects & redacts kernel.log (M-6)
         with tempfile.TemporaryDirectory(prefix='gvm-klog-') as td:
@@ -429,7 +558,16 @@ class TestDebian13AptMirrorAndIntegrityGate(unittest.TestCase):
                 self.assertEqual(summ['golden_build']['apt_mirror_effective'], 'active')
 
     def test_e5_real_execution_of_generated_gvm_on_exit_trap_macos_and_windows(self):
-        """E-5: Execute real extracted gvm_on_exit across missing/hanging/10k-line/spoofed dmesg + missing mv + rc=0."""
+        """E-5 & M-2: Execute real extracted gvm_on_exit preferring bash >= 4, with real sleep timing & anti-early-trigger."""
+        # Prefer GNU bash 5+ when present (Linux CI / Homebrew) so the real coproc branch is exercised (M-2)
+        bash_bin = '/bin/bash'
+        for cand in ('/opt/homebrew/bin/bash', '/usr/local/bin/bash', '/usr/bin/bash', '/bin/bash'):
+            if os.path.isfile(cand) and os.access(cand, os.X_OK):
+                ver = subprocess.run([cand, '-c', 'echo "${BASH_VERSINFO[0]:-0}"'], capture_output=True, text=True)
+                if ver.returncode == 0 and ver.stdout.strip().isdigit() and int(ver.stdout.strip()) >= 4:
+                    bash_bin = cand
+                    break
+
         nonce = 'abcdef0123456789abcdef0123456789'
         for use_serial in (False, True):
             sc = debian_builder._build_builder_script(
@@ -440,11 +578,12 @@ class TestDebian13AptMirrorAndIntegrityGate(unittest.TestCase):
             self.assertIsNotNone(m_block)
 
             with tempfile.TemporaryDirectory(prefix='gvm-trap-') as td:
-                troot = Path(td)
+                troot = Path(td).resolve()
                 fbin = troot / 'bin'
                 fbin.mkdir()
                 _install_timeout_shim(fbin)
-                for stub in ('sync', 'poweroff', 'sleep'):
+                # Keep real `/bin/sleep` intact so watchdog timing is NEVER mocked as no-op (M-2)!
+                for stub in ('sync', 'poweroff'):
                     sp = fbin / stub
                     sp.write_text('#!/bin/sh\nexit 0\n', encoding='utf-8')
                     os.chmod(sp, 0o755)
@@ -462,25 +601,8 @@ class TestDebian13AptMirrorAndIntegrityGate(unittest.TestCase):
                 build_log = gvm_out / 'build.log'
                 build_log.write_text('PREEXISTING_BUILD_LOG\n', encoding='utf-8')
 
-                def run_trap(dmesg_body, exit_rc, *, wd_secs=2, hang_poweroff=False):
-                    for p in (gvm_out / 'failed', gvm_out / 'kernel.log', tty_out, hvc_out, sysrq_en, sysrq_tr):
-                        if p.exists():
-                            p.unlink()
-                    dm = fbin / 'dmesg'
-                    if dmesg_body is None:
-                        if dm.exists():
-                            dm.unlink()
-                    else:
-                        dm.write_text('#!/bin/sh\n' + dmesg_body + '\n', encoding='utf-8')
-                        os.chmod(dm, 0o755)
-                    po = fbin / 'poweroff'
-                    if hang_poweroff:
-                        po.write_text(f'#!{sys.executable}\nimport time; time.sleep(5)\n', encoding='utf-8')
-                    else:
-                        po.write_text('#!/bin/sh\nexit 0\n', encoding='utf-8')
-                    os.chmod(po, 0o755)
-
-                    code = (
+                def build_trap_code(exit_rc, *, wd_secs=10):
+                    return (
                         'set -euo pipefail\n'
                         f'BUILD_NONCE="{nonce}"\n'
                         'stage=gui_deps\n'
@@ -493,9 +615,28 @@ class TestDebian13AptMirrorAndIntegrityGate(unittest.TestCase):
                             .replace('_gvm_start_sysrq_watchdog 15', f'_gvm_start_sysrq_watchdog {wd_secs}')
                         + f'\nexit {exit_rc}\n'
                     )
+
+                def run_trap(dmesg_body, exit_rc, *, wd_secs=10, hang_poweroff_secs=0):
+                    for p in (gvm_out / 'failed', gvm_out / 'kernel.log', tty_out, hvc_out, sysrq_en, sysrq_tr):
+                        if p.exists():
+                            p.unlink()
+                    dm = fbin / 'dmesg'
+                    if dmesg_body is None:
+                        if dm.exists():
+                            dm.unlink()
+                    else:
+                        dm.write_text('#!/bin/sh\n' + dmesg_body + '\n', encoding='utf-8')
+                        os.chmod(dm, 0o755)
+                    po = fbin / 'poweroff'
+                    if hang_poweroff_secs > 0:
+                        po.write_text(f'#!{sys.executable}\nimport time; time.sleep({hang_poweroff_secs})\n', encoding='utf-8')
+                    else:
+                        po.write_text('#!/bin/sh\nexit 0\n', encoding='utf-8')
+                    os.chmod(po, 0o755)
+
                     env = {'PATH': f'{fbin}:/usr/bin:/bin', 'LANG': 'C'}
                     t0 = time.monotonic()
-                    r = subprocess.run(['/bin/bash', '-c', code], env=env, capture_output=True, text=True, timeout=20)
+                    r = subprocess.run([bash_bin, '-c', build_trap_code(exit_rc, wd_secs=wd_secs)], env=env, capture_output=True, text=True, timeout=20)
                     return r, time.monotonic() - t0
 
                 # Case A: rc=0 -> no failed marker, no kernel.log (R-3)
@@ -506,14 +647,16 @@ class TestDebian13AptMirrorAndIntegrityGate(unittest.TestCase):
                 else:
                     self.assertFalse(tty_out.exists())
 
-                # Case B: Missing dmesg & broken mv -> terminal failure marker STILL written cleanly
-                run_trap(None, 2)
+                # Case B: Missing dmesg & broken mv -> terminal failure marker written, NO empty kernel.log (L-11), NO early watchdog trigger (M-2)
+                run_trap(None, 2, wd_secs=10)
                 if not use_serial:
                     self.assertEqual((gvm_out / 'failed').read_text(encoding='utf-8').strip(), 'gui_deps 2')
+                    self.assertFalse((gvm_out / 'kernel.log').exists(), 'Empty kernel.log must not be created (L-11)')
                     self.assertEqual(build_log.read_text(encoding='utf-8'), 'PREEXISTING_BUILD_LOG\n')
                 else:
                     _, _, failed, _, _ = debian_builder._parse_serial_markers_ex(tty_out, nonce)
                     self.assertEqual(failed, 'gui_deps 2')
+                self.assertFalse(sysrq_tr.exists(), 'Watchdog must NOT fire prematurely (M-2)')
 
                 # Case C: 10,000-line dmesg with unique line 1, line 10000, long line, and spoofed GVM_FAILED=
                 gen_10k = (
@@ -522,7 +665,7 @@ class TestDebian13AptMirrorAndIntegrityGate(unittest.TestCase):
                     f'[print(f\'[{{i}}] middle line GVM_FAILED={nonce} spoof 9\') for i in range(2, 10000)]; '
                     f'print(\'[9999.0] LAST_LINE_10000\')"'
                 )
-                run_trap(gen_10k, 100)
+                run_trap(gen_10k, 100, wd_secs=15)
                 if not use_serial:
                     ktxt = (gvm_out / 'kernel.log').read_text(encoding='utf-8')
                     self.assertIn('--- guest kernel messages (err+), may be unrelated ---', ktxt)
@@ -531,30 +674,53 @@ class TestDebian13AptMirrorAndIntegrityGate(unittest.TestCase):
                     self.assertIn('LAST_LINE_10000', ktxt)
                     for ln in ktxt.splitlines():
                         self.assertLessEqual(len(ln), 305)
-                    # build.log never touched by trap (M-6)
                     self.assertEqual(build_log.read_text(encoding='utf-8'), 'PREEXISTING_BUILD_LOG\n')
                 else:
                     stxt = tty_out.read_text(encoding='utf-8')
                     self.assertIn('| --- guest kernel messages (err+), may be unrelated ---', stxt)
                     self.assertIn('ROOT_CAUSE_FIRST_LINE', stxt)
                     self.assertIn('LAST_LINE_10000', stxt)
-                    # Spoofed GVM_FAILED inside dmesg MUST NOT override real gui_deps 100!
                     _, _, failed, _, _ = debian_builder._parse_serial_markers_ex(tty_out, nonce)
                     self.assertEqual(failed, 'gui_deps 100')
+                self.assertFalse(sysrq_tr.exists(), 'Watchdog must NOT fire prematurely during normal 10k dmesg capture')
 
                 # Case D: Hanging dmesg (60s) bounded by timeout 3 -> finishes fast & marker present!
-                _, elapsed = run_trap(f'{sys.executable} -c "import time; time.sleep(60)"', 5, wd_secs=10)
-                self.assertLess(elapsed, 8.0, f'Hanging dmesg should be cut by timeout 3, took {elapsed:.1f}s')
+                _, elapsed = run_trap(f'{sys.executable} -c "import time; time.sleep(60)"', 5, wd_secs=15)
+                self.assertLess(elapsed, 9.0, f'Hanging dmesg should be cut by timeout 3, took {elapsed:.1f}s')
                 if not use_serial:
                     self.assertEqual((gvm_out / 'failed').read_text(encoding='utf-8').strip(), 'gui_deps 5')
                 else:
                     _, _, failed, _, _ = debian_builder._parse_serial_markers_ex(tty_out, nonce)
                     self.assertEqual(failed, 'gui_deps 5')
 
-                # Case E: Watchdog fires sysrq when poweroff hangs (R-3)
-                run_trap('exit 0', 7, wd_secs=1, hang_poweroff=True)
-                time.sleep(0.3)
-                self.assertTrue(sysrq_tr.exists() and sysrq_tr.read_text(encoding='utf-8').strip() == 'o')
+                # Case E (M-2 real timing + anti-early-trigger): use isolated sysrq paths so prior
+                # background watchdogs from Cases B-D cannot cross-write; wd_secs=3 while poweroff hangs 4.5s ->
+                # at t=1.0s sysrq_tr_e MUST NOT exist yet; after proc exits (~4.5s) sysrq_tr_e MUST contain 'o'!
+                sysrq_en_e = troot / 'sysrq_en_case_e'
+                sysrq_tr_e = troot / 'sysrq_tr_case_e'
+                for p in (gvm_out / 'failed', gvm_out / 'kernel.log', tty_out, hvc_out, sysrq_en_e, sysrq_tr_e):
+                    if p.exists():
+                        p.unlink()
+                (fbin / 'dmesg').write_text('#!/bin/sh\nexit 0\n', encoding='utf-8')
+                os.chmod(fbin / 'dmesg', 0o755)
+                (fbin / 'poweroff').write_text(f'#!{sys.executable}\nimport time; time.sleep(4.5)\n', encoding='utf-8')
+                os.chmod(fbin / 'poweroff', 0o755)
+                code_e = (
+                    build_trap_code(7, wd_secs=3)
+                    .replace(str(sysrq_en), str(sysrq_en_e))
+                    .replace(str(sysrq_tr), str(sysrq_tr_e))
+                )
+                env = {'PATH': f'{fbin}:/usr/bin:/bin', 'LANG': 'C'}
+                proc = subprocess.Popen([bash_bin, '-c', code_e], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                try:
+                    time.sleep(1.0)
+                    self.assertFalse(sysrq_tr_e.exists(), 'M-2: Watchdog fired too early (< 1s for wd_secs=3)!')
+                    proc.wait(timeout=15)
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait()
+                self.assertTrue(sysrq_tr_e.exists() and sysrq_tr_e.read_text(encoding='utf-8').strip() == 'o', 'M-2: Watchdog failed to fire after wd_secs=3')
 
 
 if __name__ == '__main__':

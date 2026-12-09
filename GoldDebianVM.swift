@@ -175,6 +175,8 @@ do {
         cachingMode: opts.diskCacheMode,
         synchronizationMode: .full
     )
+    let cacheLabel = (opts.diskCacheMode == .cached) ? "cached" : "automatic"
+    fputs("[GoldDebianVM] Disk attachment: cachingMode=\(cacheLabel), synchronizationMode=full\n", stderr)
     storages.append(VZVirtioBlockDeviceConfiguration(attachment: mainDisk))
     if !opts.seedISOPath.isEmpty {
         let seedAtt = try VZDiskImageStorageDeviceAttachment(
