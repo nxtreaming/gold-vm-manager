@@ -93,9 +93,13 @@ final class Delegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKS
             guard let chunk = try? handle.read(upToCount: 4096), !chunk.isEmpty else {
                 break
             }
-            if buf.count < maxBytes {
-                buf.append(chunk.prefix(maxBytes - buf.count))
+            buf.append(chunk)
+            if buf.count > maxBytes * 2 {
+                buf.removeFirst(buf.count - maxBytes)
             }
+        }
+        if buf.count > maxBytes {
+            buf.removeFirst(buf.count - maxBytes)
         }
         return buf
     }

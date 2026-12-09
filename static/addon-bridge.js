@@ -386,7 +386,7 @@
       $('bind-result').hidden = true;
       try {
         const res = await api('/api/addon/bind-vm', { method: 'POST', body });
-        lastConflict = null;
+        clearBindTransientUI();
         $('bind-result').hidden = false;
         $('bind-result-msg').textContent = res.restart_required
           ? `✓ 已为「${vm.name}」（别名 ${res.alias}）保存共享目录，请先重启该虚拟机使其生效，然后在客机终端执行下方命令：`
@@ -523,13 +523,18 @@
           toast(`客机「${alias}」仍有进行中任务，槽位暂未释放；任务完成后将释放，或可再次确认强制停用。`);
         } else {
           const olist = $('orphan-list');
-          if (olist && Array.isArray(olist.children)) {
-            const remaining = [];
-            for (const ch of olist.children) {
-              if (ch?.dataset?.alias !== alias) remaining.push(ch);
+          if (olist && olist.children != null) {
+            for (const ch of Array.from(olist.children)) {
+              if (ch?.dataset?.alias === alias) {
+                if (typeof ch.remove === 'function') {
+                  ch.remove();
+                } else if (Array.isArray(olist.children)) {
+                  const idx = olist.children.indexOf(ch);
+                  if (idx >= 0) olist.children.splice(idx, 1);
+                }
+              }
             }
-            olist.children = remaining;
-            if (typeof olist.textContent === 'string' && !remaining.length) {
+            if (olist.children.length === 0) {
               const obox = $('orphan-box');
               if (obox) obox.hidden = true;
             }

@@ -19,12 +19,41 @@ function fixture({ apiHandler, nativeHandlers = {} }) {
       value: '',
       className: '',
       textContent: '',
+      _text: '',
       dataset: {},
       attributes: {},
-      children: [],
+      _children: [],
+      get children() {
+        // Mimic real browser read-only HTMLCollection (Array.isArray === false).
+        const arr = this._children;
+        return {
+          get length() { return arr.length; },
+          0: arr[0],
+          1: arr[1],
+          2: arr[2],
+          [Symbol.iterator]: () => arr[Symbol.iterator](),
+          find: (fn) => arr.find(fn),
+        };
+      },
+      set textContent(v) {
+        this._text = String(v);
+        if (v === '') this._children.length = 0;
+      },
+      get textContent() { return this._text || ''; },
       listeners: {},
       setAttribute(k, v) { this.attributes[k] = String(v); },
-      appendChild(child) { this.children.push(child); return child; },
+      appendChild(child) {
+        child._parent = this;
+        this._children.push(child);
+        return child;
+      },
+      remove() {
+        if (this._parent && Array.isArray(this._parent._children)) {
+          const idx = this._parent._children.indexOf(this);
+          if (idx >= 0) this._parent._children.splice(idx, 1);
+          this._parent = null;
+        }
+      },
       querySelectorAll() { return []; },
       addEventListener(ev, fn) { this.listeners[ev] = fn; },
       async trigger(ev, e = {}) { return this.listeners[ev]?.(e); },
@@ -227,6 +256,8 @@ test('T-005-1 (f): orphan release UI, 2-step force confirmations, and slot_still
   await f.n('unbind-force-confirm-btn').trigger('click');
   const orphForceCall = calls.find((c) => c.route === '/api/addon/release-orphan' && c.body.force === true);
   assert.deepEqual(orphForceCall.body, { alias: 'OldOrphan', force: true });
+  assert.equal(f.n('orphan-list').children.length, 0);
+  assert.equal(f.n('orphan-box').hidden, true);
 
   // 3. Unbind with guest_has_inflight -> 2-step force confirm -> force:true -> slot_still_occupied never says "released/已释放"
   await f.n('unbind-btn').trigger('click');
