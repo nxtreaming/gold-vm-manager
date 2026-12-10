@@ -19,7 +19,8 @@ MAX_CHAIN_NODES = 4
 MAX_TREE_NODES = 8192
 MAX_DEPTH = 16
 MAX_OUTPUT_BYTES = MAX_INPUT_BYTES * 8
-ENCRYPTED_TYPES = ('hysteria2', 'ss', 'trojan', 'tuic', 'vless')
+# Keep ENCRYPTED_TYPES strictly alphabetically sorted (tests assert exact list equality).
+ENCRYPTED_TYPES = ('anytls', 'hysteria2', 'ss', 'trojan', 'tuic', 'vless')
 CHAIN_ONLY_TYPES = ('http', 'socks5')
 SUPPORTED_TYPES = tuple(sorted(ENCRYPTED_TYPES + CHAIN_ONLY_TYPES))
 SUPPORTED_SS_CIPHERS = ('aes-128-gcm', 'aes-256-gcm', 'chacha20-ietf-poly1305')
@@ -346,6 +347,8 @@ _OPTIONS = {
     'trojan': _COMMON | _TLS | {'password', 'sni', 'network', 'tls'},
     'ss': _COMMON | {'cipher', 'password'},
     'hysteria2': _COMMON | {'password', 'sni', 'skip-cert-verify', 'alpn', 'up', 'down', 'obfs', 'obfs-password'},
+    'anytls': _COMMON | _TLS | {'password', 'sni', 'idle-session-check-interval',
+                                'idle-session-timeout', 'min-idle-session'},
     'socks5': _COMMON | {'username', 'password', 'tls', 'skip-cert-verify'},
     'http': _COMMON | {'username', 'password', 'tls', 'sni', 'skip-cert-verify'},
 }
@@ -381,18 +384,45 @@ def _chain_only_static(raw):
     return tls_enabled, username, password
 
 
+def _anytls_static(raw):
+    """Static validation for AnyTLS nodes (runs in Phase 1 before any DNS)."""
+    password = _text(raw.get('password'))
+    if _boolean(raw, 'skip-cert-verify', False):
+        _fail('Insecure TLS or disabled SNI is not supported')
+    if 'sni' in raw:
+        sni = raw['sni']
+        if not _hostname(sni):
+            _public_ipv4(sni)
+    if 'alpn' in raw:
+        alpn = raw['alpn']
+        if (type(alpn) is not list or not 1 <= len(alpn) <= 8 or
+                any(type(v) is not str or not re.fullmatch(r'[A-Za-z0-9./_-]{1,32}', v) for v in alpn)):
+            _fail('Proxy ALPN option is invalid')
+    if 'client-fingerprint' in raw:
+        if raw['client-fingerprint'] not in ('chrome', 'firefox', 'safari', 'ios', 'android', 'edge'):
+            _fail('Proxy TLS fingerprint is unsupported')
+    session_opts = {}
+    for key in ('idle-session-check-interval', 'idle-session-timeout'):
+        if key in raw:
+            session_opts[key] = _integer(raw[key], 6, 3600)
+    if 'min-idle-session' in raw:
+        session_opts['min-idle-session'] = _integer(raw['min-idle-session'], 0, 64)
+    return password, session_opts
+
+
 def _plan_chain(raw_nodes, warnings):
-    """Phase 1: validate node skeletons, chain-only static options, and dialer-proxy DAG before any DNS lookup."""
+    """Phase 1: validate node skeletons, chain-only/AnyTLS static options, and dialer-proxy DAG before any DNS lookup."""
     count = len(raw_nodes)
     types = {}
     udps = {}
     chain_only_specs = {}
+    anytls_specs = {}
     name_counts = {}
     name_to_index = {}
     raw_dialers = {}
     for index, raw in enumerate(raw_nodes, 1):
         if type(raw) is not dict or type(raw.get('type')) is not str or raw['type'] not in SUPPORTED_TYPES:
-            _fail('Unsupported proxy type; supported types are tuic, vless, trojan, ss, hysteria2, and chained socks5 or http')
+            _fail('Unsupported proxy type; supported types are tuic, vless, trojan, ss, hysteria2, anytls, and chained socks5 or http')
         kind = raw['type']
         if set(raw) - _OPTIONS[kind]:
             _fail('Unsupported proxy options; no permissive fallback')
@@ -403,6 +433,8 @@ def _plan_chain(raw_nodes, warnings):
             chain_only_specs[index] = _chain_only_static(raw)
         else:
             udp = _boolean(raw, 'udp', True)
+            if kind == 'anytls':
+                anytls_specs[index] = _anytls_static(raw)
         types[index] = kind
         udps[index] = udp
         if 'name' in raw:
@@ -452,6 +484,8 @@ def _plan_chain(raw_nodes, warnings):
         if needs_udp and parent is not None:
             curr = parent
             while curr is not None:
+                if types[curr] == 'anytls':
+                    _fail('UDP-dependent chained proxy cannot use AnyTLS as a dialer-proxy upstream')
                 if not udps[curr]:
                     _fail('UDP-dependent chained proxy requires upstream nodes with UDP enabled')
                 if types[curr] in ('vless', 'trojan'):
@@ -463,10 +497,10 @@ def _plan_chain(raw_nodes, warnings):
     exits = [i for i in range(1, count + 1) if i not in transits]
     if not roots or not exits:  # Unreachable after DAG check; defense-in-depth against regressions.
         _fail('Proxy dialer-proxy chain must have at least one entry and one exit node')
-    return upstream, udps, chain_only_specs
+    return upstream, udps, chain_only_specs, anytls_specs
 
 
-def _node(raw, index, upstream_index, udp, chain_only_spec, resolver, cache, warnings):
+def _node(raw, index, upstream_index, udp, chain_only_spec, anytls_spec, resolver, cache, warnings):
     kind = raw['type']
     server, port, default_name = _endpoint(raw, resolver, cache, warnings)
     node = {'name': 'proxy-' + str(index), 'type': kind, 'server': server,
@@ -551,6 +585,10 @@ def _node(raw, index, upstream_index, udp, chain_only_spec, resolver, cache, war
                 _fail('Hysteria2 obfuscation requires salamander and a password')
             node['obfs'] = 'salamander'
             node['obfs-password'] = _text(raw.get('obfs-password'))
+    if kind == 'anytls':
+        password, session_opts = anytls_spec
+        node['password'] = password
+        node.update(session_opts)
     if upstream_index is not None:
         node['dialer-proxy'] = 'proxy-' + str(upstream_index)
     return node, [(transport, server, port) for transport in transports], (server, port)
@@ -563,7 +601,11 @@ def _guest_policy(nodes):
     exit_nodes = chained_exits + direct_exits
     if not exit_nodes:  # Unreachable after DAG check; defense-in-depth against regressions.
         _fail('Proxy configuration must contain at least one exit node')
-    rules = ['MATCH,PROXY', 'MATCH,REJECT'] if any(not node['udp'] for node in chained_exits) else ['MATCH,PROXY']
+    reject_udp = any(
+        (not node['udp']) and ('dialer-proxy' in node or node['type'] == 'anytls')
+        for node in exit_nodes
+    )
+    rules = ['MATCH,PROXY', 'MATCH,REJECT'] if reject_udp else ['MATCH,PROXY']
     return {
         'mixed-port': 7890, 'allow-lan': False, 'bind-address': '127.0.0.1',
         'mode': 'rule', 'log-level': 'silent', 'ipv6': False,
@@ -647,14 +689,14 @@ def _parse_submission(payload, resolver):
         _fail('VPN submission must choose fields or yaml input mode')
     if type(raw_nodes) is not list or not 1 <= len(raw_nodes) <= MAX_NODES:
         _fail('VPN submission requires one to sixteen explicit proxy nodes')
-    upstream, udps, chain_only_specs = _plan_chain(raw_nodes, warnings)
+    upstream, udps, chain_only_specs, anytls_specs = _plan_chain(raw_nodes, warnings)
     nodes, endpoints, cache = [], set(), {}
     root_addrs, chained_addrs = set(), set()
     has_chain = False
     for index, raw in enumerate(raw_nodes, 1):
         up = upstream[index]
         node, node_endpoints, addr = _node(
-            raw, index, up, udps[index], chain_only_specs.get(index), resolver, cache, warnings,
+            raw, index, up, udps[index], chain_only_specs.get(index), anytls_specs.get(index), resolver, cache, warnings,
         )
         nodes.append(node)
         if up is None:

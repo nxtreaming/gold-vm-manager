@@ -7,7 +7,7 @@
 })(typeof window === 'object' ? window : globalThis, function () {
   'use strict';
   const MAX_BYTES = 256 * 1024;
-  const PROTOCOLS = ['tuic', 'vless', 'trojan', 'ss', 'hysteria2'];
+  const PROTOCOLS = ['tuic', 'vless', 'trojan', 'ss', 'hysteria2', 'anytls'];
   const SUMMARY_PROTOCOLS = [...PROTOCOLS, 'socks5', 'http'];
   const APPS = ['CCBaga-A.app', 'CCBaga-B.app', 'Clash Verge.app', 'Claude.app'];
   const CIPHERS = ['aes-128-gcm', 'aes-256-gcm', 'chacha20-ietf-poly1305'];
@@ -88,6 +88,8 @@
     }
     if (kind === 'vless' || kind === 'trojan') {
       node.tls = true; node.network = 'tcp';
+    }
+    if (kind === 'vless' || kind === 'trojan' || kind === 'anytls') {
       if (v.fingerprint) { need(['chrome', 'firefox', 'safari', 'ios', 'android', 'edge'].includes(v.fingerprint), 'TLS 指纹选项无效。'); node['client-fingerprint'] = v.fingerprint; }
     }
     if (kind === 'vless') {
@@ -260,7 +262,7 @@
     const manualSummary = node('summary', '', '手工填写'); manualSettings.append(manualSummary); vpnInputs.append(manualSettings);
     const fieldsPanel = node('div', 'preinstall-node-fields'); manualSettings.append(fieldsPanel);
     fieldsPanel.append(node('p', 'form-note', '展开时使用下方的单节点表单；收起后回到本地 YAML 路径。'));
-    field(fieldsPanel, 'protocol', '节点协议', { choices: PROTOCOLS.map(p => [p, p === 'ss' ? 'Shadowsocks（AEAD）' : p.toUpperCase()]) });
+    field(fieldsPanel, 'protocol', '节点协议', { choices: PROTOCOLS.map(p => [p, p === 'ss' ? 'Shadowsocks（AEAD）' : p === 'anytls' ? 'AnyTLS' : p.toUpperCase()]) });
     field(fieldsPanel, 'nodeName', '节点名称（可留空）', { maxLength: 256, placeholder: '留空由服务生成中性编号' });
     field(fieldsPanel, 'server', '服务器 · 公网 IPv4 或显式解析的域名', { maxLength: 253, placeholder: '填写你自己的公网节点地址' });
     field(fieldsPanel, 'port', '端口（不支持 53）', { type: 'number', min: 1, max: 65535 });
@@ -355,7 +357,7 @@
       imageNote.textContent = local ? '本机已有核验过的系统镜像，不必再选文件；再选一次会另存一份约 20 GB 的副本。'
         : '本机已有核验过的系统镜像：直接使用，不再下载，也不用选文件（每次构建仍会重新核对）。';
       const visible = { uuid: ['tuic', 'vless'].includes(p), password: p !== 'vless', sni: p !== 'ss', alpn: p !== 'ss', cipher: p === 'ss',
-        congestion: p === 'tuic', relay: p === 'tuic', security: p === 'vless', flow: p === 'vless', fingerprint: ['vless', 'trojan'].includes(p),
+        congestion: p === 'tuic', relay: p === 'tuic', security: p === 'vless', flow: p === 'vless', fingerprint: ['vless', 'trojan', 'anytls'].includes(p),
         realityKey: p === 'vless' && controls.security.value === 'reality', shortId: p === 'vless' && controls.security.value === 'reality',
         up: p === 'hysteria2', down: p === 'hysteria2', obfs: p === 'hysteria2', obfsPassword: p === 'hysteria2' && controls.obfs.value === 'salamander' };
       Object.entries(visible).forEach(([key, shown]) => { rows[key].hidden = !shown; });

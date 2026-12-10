@@ -23,7 +23,7 @@ DUMMY_KEY = base64.urlsafe_b64encode(bytes(range(1, 33))).decode().rstrip('=')
 
 def node(kind='trojan', **overrides):
     value = {'type': kind, 'server': '8.8.8.8', 'port': 443}
-    if kind in ('tuic', 'trojan', 'hysteria2'):
+    if kind in ('anytls', 'tuic', 'trojan', 'hysteria2'):
         value.update(password=DUMMY_PASSWORD, sni='vpn.example.com')
     if kind in ('tuic', 'vless'):
         value['uuid'] = DUMMY_UUID
@@ -56,11 +56,11 @@ class FieldContractTests(unittest.TestCase):
 
     def test_all_supported_protocols_and_transports(self):
         config = fields(*(node(kind) for kind in vpn.ENCRYPTED_TYPES))
-        self.assertEqual(config.summary['node_count'], 5)
+        self.assertEqual(config.summary['node_count'], 6)
         self.assertEqual(config.summary['protocols'], list(vpn.ENCRYPTED_TYPES))
         self.assertEqual(config.endpoints, (('tcp', '8.8.8.8', 443), ('udp', '8.8.8.8', 443)))
         self.assertEqual(config.summary['endpoint_count'], 2)
-        self.assertEqual(len(config.private_config['proxies']), 5)
+        self.assertEqual(len(config.private_config['proxies']), 6)
         self.assertEqual(set(vpn.SUPPORTED_TYPES), set(vpn.ENCRYPTED_TYPES) | set(vpn.CHAIN_ONLY_TYPES))
 
     def test_fields_never_launch_ruby_read_files_or_resolve_implicitly(self):
@@ -187,7 +187,7 @@ class FieldContractTests(unittest.TestCase):
             self.assertInvalid(node('tuic', **{'disable-sni': value}))
 
     def test_no_insecure_tls_or_disabled_sni(self):
-        for kind in ('tuic', 'trojan', 'vless', 'hysteria2'):
+        for kind in ('tuic', 'trojan', 'vless', 'hysteria2', 'anytls'):
             with self.subTest(kind=kind):
                 self.assertInvalid(node(kind, **{'skip-cert-verify': True}), 'Insecure TLS')
                 self.assertFalse(fields(node(kind)).private_config['proxies'][0]['skip-cert-verify'])
@@ -214,19 +214,23 @@ class FieldContractTests(unittest.TestCase):
         self.assertEqual(fields(raw).private_config['proxies'][0]['uuid'], DUMMY_UUID)
 
     def test_passwords_require_nonempty_plain_text(self):
-        for kind in ('tuic', 'trojan', 'ss', 'hysteria2'):
+        for kind in ('tuic', 'trojan', 'ss', 'hysteria2', 'anytls'):
             for value in ('', None, 123, False, ['dummy'], 'bad\nline', 'bad\x00', 'x' * 4097):
                 with self.subTest(kind=kind, value_type=type(value).__name__):
                     self.assertInvalid(node(kind, password=value))
         self.assertEqual(fields(node(password='dummy Unicode 密码')).summary['node_count'], 1)
 
     def test_alpn_and_browser_fingerprints_are_typed(self):
-        raw = node('vless', alpn=['h2', 'http/1.1'], **{'client-fingerprint': 'chrome'})
-        self.assertEqual(fields(raw).private_config['proxies'][0]['alpn'], ['h2', 'http/1.1'])
-        for alpn in ('h2', [], [1], [''], ['h2'] * 9, ['a b'], ['x' * 33]):
-            self.assertInvalid(node(alpn=alpn))
-        for value in ('random', 'unknown', 1, None, []):
-            self.assertInvalid(node(**{'client-fingerprint': value}))
+        for kind in ('vless', 'trojan', 'anytls'):
+            with self.subTest(kind=kind):
+                raw = node(kind, alpn=['h2', 'http/1.1'], **{'client-fingerprint': 'chrome'})
+                proxy = fields(raw).private_config['proxies'][0]
+                self.assertEqual(proxy['alpn'], ['h2', 'http/1.1'])
+                self.assertEqual(proxy['client-fingerprint'], 'chrome')
+                for alpn in ('h2', [], [1], [''], ['h2'] * 9, ['a b'], ['x' * 33]):
+                    self.assertInvalid(node(kind, alpn=alpn))
+                for value in ('random', 'unknown', 1, None, []):
+                    self.assertInvalid(node(kind, **{'client-fingerprint': value}))
 
     def test_tls_names_are_safe_names_or_public_ipv4(self):
         for value in ('localhost', 'x.local', 'bad name.example.com', 'https://example.com',
@@ -544,18 +548,20 @@ class TemplateTests(unittest.TestCase):
                     break
                 block.append(item[2:])
             variants.append((line[len(start):], '\n'.join(block) + '\n'))
-        self.assertEqual([kind for kind, _ in variants], ['trojan', 'tuic', 'vless', 'vless', 'ss', 'hysteria2'])
+        self.assertEqual([kind for kind, _ in variants], ['trojan', 'tuic', 'vless', 'vless', 'ss', 'hysteria2', 'anytls'])
         for kind, text in variants:
             with self.subTest(protocol=kind), patch.object(socket, 'getaddrinfo', side_effect=AssertionError('no DNS')):
                 filled = (text.replace('192.0.2.10', '8.8.8.8')
                           .replace('00000000-0000-0000-0000-000000000000', DUMMY_UUID)
                           .replace('REPLACE_WITH_REALITY_PUBLIC_KEY', DUMMY_KEY)
                           .replace('REPLACE_WITH_REALITY_SHORT_ID', '0a'))
-                for protocol in ('TROJAN', 'TUIC', 'SHADOWSOCKS', 'HYSTERIA2'):
+                for protocol in ('TROJAN', 'TUIC', 'SHADOWSOCKS', 'HYSTERIA2', 'ANYTLS'):
                     filled = filled.replace(f'REPLACE_WITH_{protocol}_PASSWORD', DUMMY_PASSWORD)
                 result = vpn.parse_submission({'input_mode': 'yaml', 'yaml_text': filled})
                 self.assertEqual(result.summary['node_count'], 1)
                 self.assertEqual(result.summary['protocols'], [kind])
+                if kind == 'anytls':
+                    self.assertEqual(result.endpoints, (('tcp', '8.8.8.8', 443),))
 
     @unittest.skipUnless(os.path.isfile('/usr/bin/ruby'), 'System Ruby is not available')
     def test_filling_documented_chain_block_is_accepted_by_the_upload_parser(self):
@@ -1160,6 +1166,281 @@ class ProxyChainTests(unittest.TestCase):
         ]
         for idx, cfg in enumerate(configs):
             with self.subTest(config=idx), tempfile.TemporaryDirectory(prefix='gold-mihomo-t-') as tmp:
+                path = Path(tmp) / 'config.yaml'
+                path.write_text(cfg.private_json, encoding='utf-8')
+                proc = subprocess.run([str(mihomo), '-t', '-d', tmp, '-f', str(path)],
+                                      capture_output=True, text=True, timeout=15)
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+
+class AnyTLSTests(unittest.TestCase):
+    """PLAN_006 acceptance matrix: T-01..T-11, T-13, T-17, T-18."""
+
+    def _socks5(self, dialer, **overrides):
+        base = {'type': 'socks5', 'server': '1.1.1.2', 'port': 1080, 'dialer-proxy': dialer}
+        base.update(overrides)
+        return base
+
+    def _http(self, dialer, **overrides):
+        base = {'type': 'http', 'server': '1.1.1.3', 'port': 8080, 'dialer-proxy': dialer}
+        base.update(overrides)
+        return base
+
+    def test_t01_minimal_anytls_defaults_and_idempotency(self):
+        raw = {'type': 'anytls', 'server': '8.8.8.8', 'port': 443, 'password': DUMMY_PASSWORD}
+        res = fields(raw)
+        proxy = res.private_config['proxies'][0]
+        self.assertEqual(proxy, {
+            'name': 'proxy-1', 'type': 'anytls', 'server': '8.8.8.8', 'port': 443,
+            'udp': True, 'sni': '8.8.8.8', 'skip-cert-verify': False, 'password': DUMMY_PASSWORD,
+        })
+        self.assertEqual(res.endpoints, (('tcp', '8.8.8.8', 443),))
+        self.assertEqual(res.private_config['rules'], ['MATCH,PROXY'])
+        self.assertEqual(res.summary, {
+            'node_count': 1, 'endpoint_count': 1, 'protocols': ['anytls'],
+            'warnings': [], 'normalization_required': False,
+        })
+        # Re-parsing normalized output without resolver is byte-for-byte idempotent.
+        reparsed = fields(*res.private_config['proxies'])
+        self.assertEqual(reparsed.private_json, res.private_json)
+        self.assertEqual(reparsed.endpoints, res.endpoints)
+
+    def test_t02_full_anytls_and_standalone_udp_false_reject_rule(self):
+        raw = {
+            'name': 'My AnyTLS Node', 'type': 'anytls', 'server': '8.8.8.8', 'port': 443,
+            'password': DUMMY_PASSWORD, 'sni': 'any.example.com', 'skip-cert-verify': False,
+            'alpn': ['h2', 'http/1.1'], 'client-fingerprint': 'chrome', 'udp': False,
+            'idle-session-check-interval': 30, 'idle-session-timeout': 30, 'min-idle-session': 0,
+        }
+        res = fields(raw)
+        proxy = res.private_config['proxies'][0]
+        self.assertEqual(proxy['name'], 'proxy-1')
+        self.assertEqual(proxy['sni'], 'any.example.com')
+        self.assertEqual(proxy['alpn'], ['h2', 'http/1.1'])
+        self.assertEqual(proxy['client-fingerprint'], 'chrome')
+        self.assertEqual(proxy['idle-session-check-interval'], 30)
+        self.assertEqual(proxy['idle-session-timeout'], 30)
+        self.assertEqual(proxy['min-idle-session'], 0)
+        self.assertFalse(proxy['udp'])
+        self.assertEqual(res.endpoints, (('tcp', '8.8.8.8', 443),))
+        self.assertEqual(res.private_config['rules'], ['MATCH,PROXY', 'MATCH,REJECT'])
+        self.assertIn(vpn._NAME_WARNING, res.summary['warnings'])
+        self.assertNotIn('My AnyTLS Node', json.dumps(res.summary))
+        # P1-1 / T-18: standalone anytls(udp=True) and standalone trojan(udp=False) keep single MATCH,PROXY.
+        self.assertEqual(fields(node('anytls', udp=True)).private_config['rules'], ['MATCH,PROXY'])
+        self.assertEqual(fields(node('trojan', udp=False)).private_config['rules'], ['MATCH,PROXY'])
+        # Full normalized config reparses identically without resolver.
+        reparsed = fields(*res.private_config['proxies'])
+        self.assertEqual(reparsed.private_json, res.private_json)
+        self.assertEqual(reparsed.endpoints, res.endpoints)
+
+    def test_t03_session_pool_valid_bounds(self):
+        for opts in (
+            {'idle-session-check-interval': 6, 'idle-session-timeout': 6, 'min-idle-session': 0},
+            {'idle-session-check-interval': 3600, 'idle-session-timeout': 3600, 'min-idle-session': 64},
+        ):
+            with self.subTest(opts=opts):
+                proxy = fields(node('anytls', **opts)).private_config['proxies'][0]
+                for key, value in opts.items():
+                    self.assertEqual(proxy[key], value)
+
+    def test_t04_t05_t06_phase1_static_rejections_trigger_zero_dns(self):
+        never = Mock(side_effect=AssertionError('resolver must not run on invalid AnyTLS config'))
+        invalid_cases = []
+        # T-04: out-of-range or wrong-type session pool options (including <=5s rejected per Mihomo client.go:50-55).
+        for key in ('idle-session-check-interval', 'idle-session-timeout'):
+            for val in (0, 5, -1, 3601, '30', True, False, None, 1.5):
+                invalid_cases.append(node('anytls', server='edge.example.com', **{key: val}))
+        for val in (-1, 65, '0', True, False, None, 1.5):
+            invalid_cases.append(node('anytls', server='edge.example.com', **{'min-idle-session': val}))
+        # T-05: insecure TLS, invalid SNI, ALPN, client-fingerprint, missing/bad password.
+        for bad in (
+            {'skip-cert-verify': True}, {'skip-cert-verify': 'false'}, {'skip-cert-verify': 0},
+            {'disable-sni': True}, {'disable-sni': False},
+            {'sni': 'localhost'}, {'sni': '127.0.0.1'}, {'sni': '*.example.com'}, {'sni': ''}, {'sni': None},
+            {'alpn': 'h2'}, {'alpn': []}, {'alpn': ['a b']},
+            {'client-fingerprint': 'random'}, {'client-fingerprint': 1}, {'client-fingerprint': None},
+            {'password': ''}, {'password': None}, {'password': 123},
+        ):
+            invalid_cases.append(node('anytls', server='edge.example.com', **bad))
+        # T-06: unreviewed / disallowed options and wrong protocol case.
+        for key, val in (
+            ('tls', True), ('network', 'tcp'), ('fingerprint', 'deadbeef'),
+            ('shadow-tls-opts', {'host': 'a.com'}), ('restls-opts', {}), ('jls-opts', {}),
+            ('ech-opts', {'enable': True}), ('name-cert-verify', 'a.com'),
+            ('client-metadata', 'x'), ('disable-reuse', True), ('smux', {'enabled': True}),
+            ('tfo', True), ('mptcp', True), ('ca', '/etc/ssl/cert.pem'), ('uuid', DUMMY_UUID),
+            ('flow', 'xtls-rprx-vision'),
+        ):
+            invalid_cases.append(node('anytls', server='edge.example.com', **{key: val}))
+        bad_case = node('anytls', server='edge.example.com')
+        bad_case['type'] = 'AnyTLS'
+        invalid_cases.append(bad_case)
+
+        for idx, raw in enumerate(invalid_cases):
+            with self.subTest(case=idx):
+                with self.assertRaises(vpn.VPNConfigurationError) as err:
+                    fields(raw, resolver=never)
+                self.assertNotIn(DUMMY_PASSWORD, str(err.exception))
+        never.assert_not_called()
+
+    def test_t07_domain_pinning_preserves_sni(self):
+        resolver = Mock(return_value=['9.9.9.9', '8.8.4.4'])
+        # Implicit SNI preserves original domain.
+        raw_default = {'type': 'anytls', 'server': 'Any.Example.COM', 'port': 443, 'password': DUMMY_PASSWORD}
+        res = fields(raw_default, resolver=resolver)
+        self.assertEqual(res.private_config['proxies'][0]['server'], '8.8.4.4')
+        self.assertEqual(res.private_config['proxies'][0]['sni'], 'any.example.com')
+        self.assertEqual(res.endpoints, (('tcp', '8.8.4.4', 443),))
+        self.assertIn(vpn._PIN_WARNING, res.summary['warnings'])
+        # Explicit SNI is retained.
+        raw_explicit = {'type': 'anytls', 'server': 'entry.example.com', 'port': 443,
+                        'password': DUMMY_PASSWORD, 'sni': 'cdn.example.com'}
+        res2 = fields(raw_explicit, resolver=resolver)
+        self.assertEqual(res2.private_config['proxies'][0]['server'], '8.8.4.4')
+        self.assertEqual(res2.private_config['proxies'][0]['sni'], 'cdn.example.com')
+        # Without resolver, domain server fails.
+        with self.assertRaises(vpn.VPNConfigurationError):
+            fields(raw_default)
+
+    def test_t08_t09_chained_entry_and_exit_with_anytls(self):
+        # T-08: AnyTLS as chain entry for socks5 / http(tls=True) / vless / ss(udp=False).
+        for exit_node, expect_reject in (
+            (self._socks5('A', username='u', password=DUMMY_PASSWORD), True),
+            (self._http('A', tls=True, sni='exit.example.com'), True),
+            (node('vless', name='B', server='1.1.1.4', port=443, **{'dialer-proxy': 'A'}), False),
+            (node('ss', name='B', server='1.1.1.5', port=8388, udp=False, **{'dialer-proxy': 'A'}), True),
+        ):
+            with self.subTest(exit_type=exit_node['type']):
+                res = fields(node('anytls', name='A', server='8.8.8.8', port=443), exit_node)
+                self.assertEqual(res.endpoints, (('tcp', '8.8.8.8', 443),))
+                self.assertEqual(res.private_config['proxy-groups'][0]['proxies'], ['proxy-2'])
+                self.assertEqual(res.private_config['proxies'][1]['dialer-proxy'], 'proxy-1')
+                self.assertEqual(res.private_config['rules'],
+                                 ['MATCH,PROXY', 'MATCH,REJECT'] if expect_reject else ['MATCH,PROXY'])
+        # T-09: AnyTLS as chained exit behind trojan / ss(udp=False) / tuic.
+        for entry_node, exit_udp, expect_reject in (
+            (node('trojan', name='A', server='8.8.8.8', port=443), True, False),
+            (node('ss', name='A', server='8.8.8.8', port=8388, udp=False), True, False),
+            (node('trojan', name='A', server='8.8.8.8', port=443), False, True),
+            (node('tuic', name='A', server='8.8.8.8', port=443), True, False),
+        ):
+            with self.subTest(entry=entry_node['type'], exit_udp=exit_udp):
+                res = fields(entry_node, node('anytls', name='B', server='1.1.1.6', port=443,
+                                              udp=exit_udp, **{'dialer-proxy': 'A'}))
+                expected_proto = 'udp' if entry_node['type'] == 'tuic' else 'tcp'
+                self.assertEqual(res.endpoints, ((expected_proto, '8.8.8.8', entry_node['port']),))
+                self.assertEqual(res.private_config['proxy-groups'][0]['proxies'], ['proxy-2'])
+                self.assertEqual(res.private_config['rules'],
+                                 ['MATCH,PROXY', 'MATCH,REJECT'] if expect_reject else ['MATCH,PROXY'])
+
+    def test_t10_udp_dependent_downstream_rejects_anytls_upstream(self):
+        # P1-2 conservative v1 rule: UDP-dependent chained nodes cannot use AnyTLS as dialer-proxy upstream.
+        bad_chains = [
+            [node('anytls', name='A', server='8.8.8.8', udp=True),
+             node('hysteria2', name='B', server='1.1.1.2', **{'dialer-proxy': 'A'})],
+            [node('anytls', name='A', server='8.8.8.8', udp=True),
+             node('tuic', name='B', server='1.1.1.2', **{'dialer-proxy': 'A'})],
+            [node('anytls', name='A', server='8.8.8.8', udp=True),
+             node('ss', name='B', server='1.1.1.2', udp=True, **{'dialer-proxy': 'A'})],
+            [node('anytls', name='A', server='8.8.8.8', udp=False),
+             node('hysteria2', name='B', server='1.1.1.2', **{'dialer-proxy': 'A'})],
+            [node('vless', name='A', server='8.8.8.8', udp=True),
+             node('anytls', name='B', server='1.1.1.2', udp=True, **{'dialer-proxy': 'A'}),
+             node('hysteria2', name='C', server='1.1.1.3', **{'dialer-proxy': 'B'})],
+        ]
+        never = Mock(side_effect=AssertionError('no DNS'))
+        for idx, chain in enumerate(bad_chains):
+            with self.subTest(chain=idx), self.assertRaises(vpn.VPNConfigurationError):
+                fields(*chain, resolver=never)
+        never.assert_not_called()
+
+    def test_t11_same_address_fence_bypass_combinations(self):
+        # 1. Chained anytls sharing (ip, port) with root tuic (UDP) -> rejected.
+        with self.assertRaises(vpn.VPNConfigurationError):
+            fields(
+                node('tuic', name='R', server='8.8.8.8', port=443),
+                node('anytls', name='E', server='8.8.8.8', port=443, **{'dialer-proxy': 'R'}),
+            )
+        # 2. Root anytls sharing (ip, port) with chained hysteria2 (via another root) -> rejected.
+        with self.assertRaises(vpn.VPNConfigurationError):
+            fields(
+                node('anytls', name='R1', server='8.8.8.8', port=443),
+                node('tuic', name='R2', server='8.8.4.4', port=443),
+                node('hysteria2', name='E', server='8.8.8.8', port=443, **{'dialer-proxy': 'R2'}),
+            )
+        # 3. Two standalone roots (anytls + tuic) sharing (ip, port) -> accepted with both TCP & UDP endpoints.
+        both = fields(
+            node('anytls', server='8.8.8.8', port=443),
+            node('tuic', server='8.8.8.8', port=443),
+        )
+        self.assertEqual(both.endpoints, (('tcp', '8.8.8.8', 443), ('udp', '8.8.8.8', 443)))
+
+    def test_t13_cross_platform_yaml_decimal_and_noncanonical_integers(self):
+        import safe_yaml
+        sample = (
+            'proxies:\n'
+            '  - name: "新加坡 AnyTLS: 01"\n'
+            '    type: anytls\n'
+            '    server: 8.8.8.8\n'
+            '    port: 443\n'
+            f'    password: "{DUMMY_PASSWORD}"\n'
+            '    sni: sg.example.com\n'
+            '    skip-cert-verify: false\n'
+            '    client-fingerprint: chrome\n'
+            '    alpn:\n'
+            '      - h2\n'
+            '      - http/1.1\n'
+            '    idle-session-check-interval: 30\n'
+            '    idle-session-timeout: 60\n'
+            '    min-idle-session: 2\n'
+            '    udp: true\n'
+        )
+        win_parsed = safe_yaml.safe_load_yaml(sample)
+        with patch.object(vpn.sys, 'platform', 'win32'):
+            win_cfg = vpn.parse_submission({'input_mode': 'yaml', 'yaml_text': sample})
+        if os.path.isfile('/usr/bin/ruby'):
+            self.assertEqual(vpn._safe_yaml(sample), win_parsed)
+            mac_cfg = vpn.parse_submission({'input_mode': 'yaml', 'yaml_text': sample})
+            self.assertEqual(mac_cfg.private_json, win_cfg.private_json)
+            self.assertEqual(mac_cfg.endpoints, win_cfg.endpoints)
+        # P2-3: non-canonical integer notations are fail-closed rejected by Windows safe_yaml.py.
+        for bad_int in ('030', '0x1E', '1_0', '1:30', '0b11'):
+            bad_yaml = (
+                'proxies:\n'
+                '  - type: anytls\n'
+                '    server: 8.8.8.8\n'
+                '    port: 443\n'
+                f'    password: "{DUMMY_PASSWORD}"\n'
+                '    sni: sg.example.com\n'
+                f'    idle-session-timeout: {bad_int}\n'
+            )
+            with self.subTest(bad_int=bad_int), patch.object(vpn.sys, 'platform', 'win32'):
+                with self.assertRaises(vpn.VPNConfigurationError) as err:
+                    vpn.parse_submission({'input_mode': 'yaml', 'yaml_text': bad_yaml})
+                self.assertNotIn(DUMMY_PASSWORD, str(err.exception))
+
+    def test_t17_optional_local_mihomo_validates_anytls_configs(self):
+        candidates = [
+            Path('/Applications/Clash Verge.app/Contents/MacOS/verge-mihomo'),
+            Path('/usr/local/bin/mihomo'),
+        ]
+        mihomo = next((p for p in candidates if p.is_file() and os.access(p, os.X_OK)), None)
+        if mihomo is None:
+            self.skipTest('Local Mihomo binary is not installed')
+        import tempfile
+        configs = [
+            fields({'type': 'anytls', 'server': '8.8.8.8', 'port': 443, 'password': DUMMY_PASSWORD}),
+            fields(node('anytls', udp=False, alpn=['h2', 'http/1.1'],
+                        **{'client-fingerprint': 'chrome', 'idle-session-check-interval': 30,
+                           'idle-session-timeout': 60, 'min-idle-session': 2})),
+            fields(node('anytls', name='A', server='8.8.8.8', port=443),
+                   self._socks5('A', server='1.1.1.2', port=1080, username='u', password=DUMMY_PASSWORD)),
+            fields(node('trojan', name='A', server='8.8.8.8', port=443),
+                   node('anytls', name='B', server='1.1.1.3', port=443, udp=False, **{'dialer-proxy': 'A'})),
+        ]
+        for idx, cfg in enumerate(configs):
+            with self.subTest(config=idx), tempfile.TemporaryDirectory(prefix='gold-mihomo-anytls-') as tmp:
                 path = Path(tmp) / 'config.yaml'
                 path.write_text(cfg.private_json, encoding='utf-8')
                 proc = subprocess.run([str(mihomo), '-t', '-d', tmp, '-f', str(path)],

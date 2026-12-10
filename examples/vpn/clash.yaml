@@ -66,6 +66,14 @@ proxies: []
 #     sni: vpn.example.com
 #     skip-cert-verify: false
 
+# AnyTLS（服务端需具备与 sni 匹配的受信任证书；不支持自签证书或关闭证书校验）
+#   - type: anytls
+#     server: 192.0.2.10
+#     port: 443
+#     password: "REPLACE_WITH_ANYTLS_PASSWORD"
+#     sni: vpn.example.com
+#     skip-cert-verify: false
+
 # 链式代理示例（可选：入口节点 + dialer-proxy 落地节点；去掉各行开头的「# chain: 」）
 # 注意：节点名含空格、冒号或引号时请用双引号包裹；不支持旧式 type: relay 代理组。
 # chain:   - name: "entry-node"

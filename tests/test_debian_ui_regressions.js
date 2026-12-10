@@ -237,6 +237,16 @@ function createFakeDomHarness({ hostPlatform = null, enginePlatform = 'macos', b
       let bodyObj = { ok: true };
       if (u.endsWith('/api/state')) bodyObj = statePayload;
       else if (u.endsWith('/api/debian/state')) bodyObj = debianStatePayload;
+      else if (u.endsWith('/api/preinstall/vpn/validate')) {
+        bodyObj = {
+          ok: true,
+          configuration_id: 'a'.repeat(32),
+          configuration_stored_privately: true,
+          vpn_connected: false,
+          expires_in_seconds: 3600,
+          summary: { node_count: 1, endpoint_count: 1, protocols: ['anytls'], warnings: [], normalization_required: false },
+        };
+      }
       return {
         ok: true,
         status: 200,
@@ -407,4 +417,92 @@ test('T-005-2 & T-005-3: build_timeout_seconds selector, 900000ms prepare timeou
   for (const b of advBtns) {
     assert.equal(b.disabled, true, `advanced menu item ${b.textContent} must be disabled when golden_operation is active`);
   }
+});
+
+test('PLAN_006 T-16: debian VPN modal supports AnyTLS protocol selection, visibility, and validate payload without tls/network', async () => {
+  const h = createFakeDomHarness({ hostPlatform: 'macos', enginePlatform: 'macos' });
+  await flushMicrotasks(12);
+
+  // Open the real "配置代理" / "设置代理节点" modal on the rendered Debian VM card.
+  const vpnBtn = h.body.querySelectorAll('button').find((b) => /配置代理|设置代理|更换代理/.test(b.textContent));
+  assert.ok(vpnBtn, 'Debian VM card must expose VPN configuration button');
+  vpnBtn.click();
+  await flushMicrotasks(6);
+
+  const modal = h.body.querySelector('.debian-modal');
+  assert.ok(modal, 'VPN modal must be mounted');
+  assert.match(modal.textContent, /anytls/, 'YAML hint must mention anytls');
+
+  // Switch to the manual fields tab.
+  const fieldsTab = modal.querySelectorAll('button').find((b) => b.textContent.includes('手动填写节点'));
+  assert.ok(fieldsTab, 'Manual fields tab must exist');
+  fieldsTab.click();
+  await flushMicrotasks(4);
+
+  const selects = modal.querySelectorAll('select');
+  const protoSelect = selects.find((s) => s.children.some((o) => o.value === 'vless'));
+  assert.ok(protoSelect, 'Protocol select must exist');
+  const anytlsOpt = protoSelect.children.find((o) => o.value === 'anytls');
+  assert.ok(anytlsOpt, 'Protocol select must include anytls');
+  assert.equal(anytlsOpt.textContent, 'AnyTLS');
+
+  const fpSelect = selects.find((s) => s.children.some((o) => o.value === 'chrome'));
+  const cipherSelect = selects.find((s) => s.children.some((o) => o.value === 'aes-256-gcm'));
+  const vlessSecSelect = selects.find((s) => s.children.some((o) => o.value === 'reality'));
+  const tuicCcSelect = selects.find((s) => s.children.some((o) => o.value === 'bbr'));
+  const hy2ObfsSelect = selects.find((s) => s.children.some((o) => o.value === 'salamander'));
+  assert.ok(fpSelect && cipherSelect && vlessSecSelect && tuicCcSelect && hy2ObfsSelect);
+
+  // Select anytls and trigger change listener.
+  protoSelect.value = 'anytls';
+  for (const fn of protoSelect.listeners.change || []) fn({ target: protoSelect });
+  await flushMicrotasks(4);
+
+  const byName = (nm) => modal.querySelectorAll('input').find((i) => String(i.id || '').startsWith(`debian-f-${nm}-`));
+  const serverInput = byName('vpn-server');
+  const portInput = byName('vpn-port');
+  const uuidInput = byName('vpn-uuid');
+  const passInput = byName('vpn-password');
+  const sniInput = byName('vpn-sni');
+  assert.ok(serverInput && portInput && uuidInput && passInput && sniInput);
+
+  // Check visibility: password, sni, fingerprint visible; uuid, cipher, vless/tuic/hy2 rows hidden.
+  assert.equal(passInput.parentNode.hidden, false);
+  assert.equal(sniInput.parentNode.hidden, false);
+  assert.equal(fpSelect.parentNode.hidden, false);
+  assert.equal(uuidInput.parentNode.hidden, true);
+  assert.equal(cipherSelect.parentNode.hidden, true);
+  assert.equal(vlessSecSelect.parentNode.parentNode.hidden, true);
+  assert.equal(tuicCcSelect.parentNode.parentNode.hidden, true);
+  assert.equal(hy2ObfsSelect.parentNode.parentNode.hidden, true);
+
+  // Fill fields and submit form.
+  serverInput.value = '8.8.8.8';
+  portInput.value = '443';
+  passInput.value = 'dummy-anytls-pw';
+  sniInput.value = 'any.example.com';
+  fpSelect.value = 'chrome';
+
+  const form = modal.children[0];
+  assert.ok(form && Array.isArray(form.listeners?.submit));
+  await form.listeners.submit[0]({ preventDefault() {} });
+  await flushMicrotasks(8);
+
+  const validateReq = h.requests.find((r) => r.url.endsWith('/api/preinstall/vpn/validate'));
+  assert.ok(validateReq, 'Form submit must POST to /api/preinstall/vpn/validate');
+  assert.equal(validateReq.body.submission.input_mode, 'fields');
+  assert.equal(validateReq.body.submission.nodes.length, 1);
+  const submitted = validateReq.body.submission.nodes[0];
+  assert.deepEqual(submitted, {
+    type: 'anytls',
+    server: '8.8.8.8',
+    port: 443,
+    udp: true,
+    password: 'dummy-anytls-pw',
+    'skip-cert-verify': false,
+    sni: 'any.example.com',
+    'client-fingerprint': 'chrome',
+  });
+  assert.equal('tls' in submitted, false);
+  assert.equal('network' in submitted, false);
 });

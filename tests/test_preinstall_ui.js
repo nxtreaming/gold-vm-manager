@@ -1029,7 +1029,7 @@ test('chained proxy summary accepts socks5/http protocols and translates chain w
   const f = fixture();
   const chainWarning = 'Chained proxy dependencies were preserved; only entry nodes are allowed through the guest fence, PROXY selects chained exits first, and UDP is rejected when a chained exit disables UDP.';
   const plainWarning = 'Chained SOCKS5/HTTP exit nodes without TLS send credentials and target hosts unencrypted from the upstream proxy to the exit server.';
-  assert.deepEqual(ui.SUMMARY_PROTOCOLS, ['tuic', 'vless', 'trojan', 'ss', 'hysteria2', 'socks5', 'http']);
+  assert.deepEqual(ui.SUMMARY_PROTOCOLS, ['tuic', 'vless', 'trojan', 'ss', 'hysteria2', 'anytls', 'socks5', 'http']);
   f.handlers['/api/preinstall/vpn/validate'] = () => ({
     ok: true,
     configuration_id: ID,
@@ -1046,7 +1046,7 @@ test('chained proxy summary accepts socks5/http protocols and translates chain w
   });
   await f.controller.open();
   const formProtocols = f.n('protocol').children.map(o => o.value);
-  assert.deepEqual(formProtocols, ['tuic', 'vless', 'trojan', 'ss', 'hysteria2']);
+  assert.deepEqual(formProtocols, ['tuic', 'vless', 'trojan', 'ss', 'hysteria2', 'anytls']);
   assert.equal(formProtocols.includes('socks5'), false);
   assert.equal(formProtocols.includes('http'), false);
 
@@ -1098,4 +1098,60 @@ test('chained proxy summary accepts socks5/http protocols and translates chain w
       summary: { node_count: 1, endpoint_count: 1, protocols: [badProto], warnings: [], normalization_required: false },
     }, 0), /本机服务未返回有效的私有节点校验凭据/);
   }
+});
+
+test('PLAN_006 T-15: preinstall UI supports AnyTLS manual fields, label, visibility and summary validation without tls/network', async () => {
+  assert.ok(ui.PROTOCOLS.includes('anytls'));
+  assert.ok(ui.SUMMARY_PROTOCOLS.includes('anytls'));
+  const anytlsNode = ui.fieldSubmission(fields({
+    protocol: 'anytls',
+    sni: 'any.example.com',
+    alpn: 'h2, http/1.1',
+    fingerprint: 'chrome',
+  }), false).nodes[0];
+  assert.equal(anytlsNode.type, 'anytls');
+  assert.equal(anytlsNode.password, 'PRIVATE-password');
+  assert.equal(anytlsNode.sni, 'any.example.com');
+  assert.equal(anytlsNode['skip-cert-verify'], false);
+  assert.deepEqual(anytlsNode.alpn, ['h2', 'http/1.1']);
+  assert.equal(anytlsNode['client-fingerprint'], 'chrome');
+  assert.equal('tls' in anytlsNode, false);
+  assert.equal('network' in anytlsNode, false);
+  assert.equal('uuid' in anytlsNode, false);
+  assert.equal('cipher' in anytlsNode, false);
+
+  const f = fixture();
+  f.handlers['/api/preinstall/vpn/validate'] = () => ({
+    ok: true,
+    configuration_id: ID,
+    configuration_stored_privately: true,
+    vpn_connected: false,
+    expires_in_seconds: 3600,
+    summary: {
+      node_count: 1,
+      endpoint_count: 1,
+      protocols: ['anytls'],
+      warnings: [],
+      normalization_required: false,
+    },
+  });
+  await f.controller.open();
+  const anytlsOpt = f.n('protocol').children.find(o => o.value === 'anytls');
+  assert.ok(anytlsOpt, 'protocol select must include anytls option');
+  assert.equal(anytlsOpt.textContent, 'AnyTLS');
+
+  await f.set('protocol', 'anytls', 'change');
+  assert.equal(f.n('password').parentNode.hidden, false);
+  assert.equal(f.n('sni').parentNode.hidden, false);
+  assert.equal(f.n('alpn').parentNode.hidden, false);
+  assert.equal(f.n('fingerprint').parentNode.hidden, false);
+  assert.equal(f.n('uuid').parentNode.hidden, true);
+  assert.equal(f.n('cipher').parentNode.hidden, true);
+  assert.equal(f.n('congestion').parentNode.hidden, true);
+  assert.equal(f.n('security').parentNode.hidden, true);
+  assert.equal(f.n('up').parentNode.hidden, true);
+
+  await f.set('yamlPath', YAML_PATH);
+  await f.controller.validate();
+  assert.match(f.n('summary').textContent, /1 个节点 \/ 1 个端点 · anytls/);
 });

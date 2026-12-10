@@ -798,6 +798,83 @@ class StoreTests(unittest.TestCase):
             self.assertTrue(pol.allow_outbound(tcp_syn_frame(IP, 443, 40001)))
             self.assertFalse(pol.allow_outbound(tcp_syn_frame('1.1.1.2', 1080, 40002)))
 
+    def test_plan006_t12_anytls_store_reissue_and_tamper_detection(self):
+        anytls_single = {
+            'input_mode': 'fields',
+            'nodes': [{
+                'name': 'AnyTLS-Entry', 'type': 'anytls', 'server': IP, 'port': 443,
+                'password': SECRET, 'sni': HOST, 'skip-cert-verify': False,
+                'alpn': ['h2'], 'client-fingerprint': 'chrome', 'udp': False,
+                'idle-session-check-interval': 30, 'idle-session-timeout': 60, 'min-idle-session': 2,
+            }],
+        }
+        result = self.submit(anytls_single)
+        self.assertEqual(result['summary']['node_count'], 1)
+        self.assertEqual(result['summary']['endpoint_count'], 1)
+        self.assertEqual(result['summary']['protocols'], ['anytls'])
+        self.assert_redacted(json.dumps(result))
+
+        loaded = self.read(now=NOW)
+        self.assertEqual(loaded.endpoints, (('tcp', IP, 443),))
+        self.assertEqual(loaded.private_config['rules'], ['MATCH,PROXY', 'MATCH,REJECT'])
+        claimed = self.claim(now=NOW)
+        self.assertEqual(claimed.private_config, loaded.private_config)
+
+        reissued = store.store_saved(self.state, claimed.private_config, claimed.endpoints, now=NOW + 10)
+        self.assertEqual(reissued['summary']['protocols'], ['anytls'])
+        self.assertFalse(reissued['summary']['normalization_required'])
+        reloaded = store.load_configuration(self.state, reissued['configuration_id'], now=NOW + 10)
+        self.assertEqual(reloaded.private_config, claimed.private_config)
+        self.assertEqual(reloaded.endpoints, claimed.endpoints)
+
+        # Also verify chained anytls -> socks5 store_saved round-trip.
+        chained = self.submit({
+            'input_mode': 'fields',
+            'nodes': [
+                {'name': 'A', 'type': 'anytls', 'server': IP, 'port': 443, 'password': SECRET, 'sni': HOST},
+                {'name': 'B', 'type': 'socks5', 'server': '1.1.1.2', 'port': 1080, 'dialer-proxy': 'A'},
+            ],
+        })
+        self.assertEqual(chained['summary']['protocols'], ['anytls', 'socks5'])
+        chained_claimed = store.claim_configuration(self.state, chained['configuration_id'], 'a' * 32, now=NOW)
+        chained_re = store.store_saved(self.state, chained_claimed.private_config, chained_claimed.endpoints, now=NOW + 10)
+        self.assertEqual(chained_re['summary']['protocols'], ['anytls', 'socks5'])
+        self.assertEqual(chained_claimed.endpoints, (('tcp', IP, 443),))
+
+        # Tamper detection on single AnyTLS record.
+        path = self.inputs / (reissued['configuration_id'] + '.json')
+        original = json.loads(path.read_text(encoding='utf-8'))
+
+        def write_record(rec):
+            path.write_text(json.dumps(rec), encoding='utf-8')
+            os.chmod(path, 0o600)
+
+        # 1. Tamper without recomputing digest -> _INTEGRITY.
+        bad_no_digest = copy.deepcopy(original)
+        bad_no_digest['private_config']['proxies'][0]['min-idle-session'] = 10
+        write_record(bad_no_digest)
+        with self.assertRaises(store.VPNStoreError) as caught:
+            store.load_configuration(self.state, reissued['configuration_id'], now=NOW + 10)
+        self.assertEqual(str(caught.exception), store._INTEGRITY)
+
+        # 2. Tamper WITH recomputed unkeyed digests -> policy check rejects as _INVALID_RECORD.
+        def mutate_and_resign(mutator):
+            rec = copy.deepcopy(original)
+            mutator(rec)
+            rec['digest'] = store._digest(rec['private_config'], rec['endpoints'])
+            rec['record_digest'] = store._record_digest(rec)
+            write_record(rec)
+            with self.assertRaises(store.VPNStoreError) as err:
+                store.load_configuration(self.state, reissued['configuration_id'], now=NOW + 10)
+            self.assertEqual(str(err.exception), store._INVALID_RECORD)
+
+        mutate_and_resign(lambda r: r['endpoints'].append(['udp', IP, 443]))
+        mutate_and_resign(lambda r: r['private_config']['proxies'][0].__setitem__('min-idle-session', 65))
+        mutate_and_resign(lambda r: r['private_config']['proxies'][0].__setitem__('skip-cert-verify', True))
+        mutate_and_resign(lambda r: r['private_config']['proxies'][0].__setitem__('tls', True))
+        mutate_and_resign(lambda r: r['summary'].__setitem__('protocols', ['vmess']))
+        mutate_and_resign(lambda r: r['private_config'].__setitem__('rules', ['MATCH,PROXY']))
+
 
 if __name__ == '__main__':
     unittest.main()

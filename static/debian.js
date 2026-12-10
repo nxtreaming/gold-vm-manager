@@ -1045,7 +1045,7 @@
     yamlWrap.append(
       yamlLabel,
       yamlTextarea,
-      el('small', '', '直接粘贴含 proxies 列表的 Clash YAML（支持 vless / trojan / ss / tuic / hysteria2，以及通过 dialer-proxy 串联的链式代理和 socks5 / http 落地节点）。内容只在本机校验并加密保存，不会上传。'),
+      el('small', '', '直接粘贴含 proxies 列表的 Clash YAML（支持 vless / trojan / anytls / ss / tuic / hysteria2，以及通过 dialer-proxy 串联的链式代理和 socks5 / http 落地节点）。内容只在本机校验并加密保存，不会上传。'),
     );
     panelYaml.append(yamlWrap);
 
@@ -1058,6 +1058,7 @@
       ['ss', 'Shadowsocks (ss)'],
       ['tuic', 'TUIC'],
       ['hysteria2', 'Hysteria2'],
+      ['anytls', 'AnyTLS'],
     ]);
     const rowEndpoint = el('div', 'debian-vpn-grid');
     const serverField = fieldNode({ name: 'vpn-server', label: '服务器地址（公网 IPv4 或域名）', required: false, placeholder: '例如 1.2.3.4' });
@@ -1149,13 +1150,14 @@
       const isSs = kind === 'ss';
       const isTuic = kind === 'tuic';
       const isHy2 = kind === 'hysteria2';
+      const isAnytls = kind === 'anytls';
       uuidField.wrap.hidden = !(isVless || isTuic);
       passField.wrap.hidden = isVless;
       cipherSel.wrap.hidden = !isSs;
       sniField.wrap.hidden = isSs;
       rowVless.hidden = !isVless;
       rowReality.hidden = !(isVless && vlessSecSel.select.value === 'reality');
-      fpSel.wrap.hidden = !(isVless || isTrojan);
+      fpSel.wrap.hidden = !(isVless || isTrojan || isAnytls);
       rowTuic.hidden = !isTuic;
       rowHy2.hidden = !isHy2;
       hy2ObfsPassField.wrap.hidden = !(isHy2 && hy2ObfsSel.select.value === 'salamander');
@@ -1283,6 +1285,8 @@
       if (kind === 'vless' || kind === 'trojan') {
         node.tls = true;
         node.network = 'tcp';
+      }
+      if (kind === 'vless' || kind === 'trojan' || kind === 'anytls') {
         if (fpSel.select.value) node['client-fingerprint'] = fpSel.select.value;
       }
       if (kind === 'vless') {
