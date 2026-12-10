@@ -27,7 +27,7 @@ No resolver is created implicitly. Without an injected resolver, use literal glo
 
 ## Reviewed subset
 
-Both modes use the same Clash node keys and strict types (integer ports, real booleans). One to sixteen explicit nodes; optional names are discarded.
+Both modes use the same Clash node keys and strict types (plain decimal integers without leading zeros so macOS Ruby/Psych and Windows `safe_yaml.py` parse them identically; real booleans). One to sixteen explicit nodes; optional names are discarded.
 
 | Type | Supported |
 | --- | --- |
@@ -45,7 +45,7 @@ Both modes use the same Clash node keys and strict types (integer ports, real bo
 - **Supported syntax**: Node-level `dialer-proxy` referencing the exact original `name` of an explicit upstream node in `proxies` (any order, including forward references). Legacy `proxy-groups` with `type: relay` are **rejected fail-closed** rather than silently ignored.
 - **Safety bounds**: No loops or self-references; maximum chain length is **4 nodes** (`MAX_CHAIN_NODES = 4`, i.e., up to 3 `dialer-proxy` hops); built-in outbound names (`DIRECT`, `REJECT`, `REJECT-DROP`, `PASS`, `COMPATIBLE`, `PROXY`, `GLOBAL`, checked case-insensitively before node-name lookup) are rejected even if a node uses that name; referenced target names must be unique; empty/null `dialer-proxy` values are rejected (remove the key if unused). Credentials (`username`/`password`) are never trimmed.
 - **Quoting node names**: Quote node `name` and `dialer-proxy` values with double quotes when they contain spaces, colons (`: `), apostrophes (`'`), or YAML 1.1 boolean words (`y`, `n`, `yes`, `no`, `on`, `off`) so macOS Ruby/Psych and Windows `safe_yaml.py` parse them identically.
-- **UDP compatibility**: UDP-dependent chained nodes (`tuic`, `hysteria2`, and `ss` with `udp: true`) require their upstream chain to support UDP (stopping once a `vless`/`trojan` TCP-carried UoT hop with `udp: true` is reached), and cannot use `anytls` as a `dialer-proxy` upstream in v1. Write integer options in plain decimal without leading zeros so macOS Ruby/Psych and Windows `safe_yaml.py` parse them identically.
+- **UDP compatibility**: UDP-dependent chained nodes (`tuic`, `hysteria2`, and `ss` with `udp: true`) require their upstream chain to support UDP (stopping once a `vless`/`trojan` TCP-carried UoT hop with `udp: true` is reached), and cannot use `anytls` as an upstream carrying their UDP in v1 (allowed when separated by a `vless`/`trojan` UoT hop, since `anytls` then carries TCP only). Note that `ss` defaults to `udp: true`, so chaining `ss` directly behind `anytls` requires explicitly setting `udp: false`.
 - **Fence & selector policy**: Only entry nodes (without `dialer-proxy`) are added to `endpoints`, and no chained node may share an `(ip, port)` with any entry node. Pure transit nodes stay in `proxies` for dialing and are omitted from the `PROXY` selector; chained exit nodes appear before standalone exit nodes in `PROXY`. When any chained exit node or standalone `anytls` node has `udp: false` (including `socks5`/`http` exits), `rules` becomes `['MATCH,PROXY', 'MATCH,REJECT']` so Mihomo rejects UDP rather than falling back to `DIRECT`.
 
 Unknown keys/types fail closed. No VMess, WS/gRPC, plugins, SSR, Shadowsocks 2022/legacy ciphers, Hysteria port hopping, custom trust certificates, insecure TLS, or disabled SNI. No providers, subscription downloads, scripts, YAML tags/anchors/aliases/merges/object construction, file/path directives or custom listeners. Rejected constructs are **not** silently adopted.

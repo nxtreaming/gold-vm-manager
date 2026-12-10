@@ -29,7 +29,7 @@ Gold VM Manager 的所有客机引擎（macOS Tart 一键预装、macOS Debian V
 2. **严格 fail-closed 字段校验与 Phase 1 零 DNS 静态预检（P2-1 / P2-2）**：仅放行经过审核的 AnyTLS 必需与安全可选字段（`password`、`sni`、`skip-cert-verify: false`、`alpn`、`client-fingerprint`、`udp`、`dialer-proxy` 以及有界会话池参数 `idle-session-check-interval` ∈ `[6, 3600]`、`idle-session-timeout` ∈ `[6, 3600]`、`min-idle-session` ∈ `[0, 64]`），并在 Phase 1 新增 `_anytls_static(raw)`，确保任何非法字段或越界值在调用 `resolver` 之前即 fail-closed 拒绝。
 3. **精确传输层与围栏端点映射**：AnyTLS 底层恒为 TCP + TLS，作为根入口节点时仅向 `endpoints` 注册 `('tcp', public_ipv4, port)`（不注册 UDP 端点）；作为链式非根节点时不进入 `endpoints`，并受既有同址防绕过校验约束。
 4. **防独立与链式 `anytls(udp=False)` 的 UDP 回落 `DIRECT`（P1-1，采纳方案 A）**：当 `_guest_policy` 检测到任一链式出口 `udp is False`，**或**任一独立出口 `type == 'anytls'` 且 `udp is False` 时，输出 `rules: ['MATCH,PROXY', 'MATCH,REJECT']`，避免 macOS Tart 首次设置无围栏期间 UDP 流量经 `DIRECT` 泄露真实 IP；同时保持不含 `anytls` 的全部存量非链式配置逐字节兼容。
-5. **保守 Fail-Closed 链式 UDP 策略（P1-2）**：在未完成端到端运行时 UoT 冒烟验证前，v1 **不把 `anytls` 加入 UoT 停止列表**，且显式**拒绝** UDP 依赖型下游节点（`tuic`、`hysteria2`、`ss(udp=True)`）以 `anytls` 作为任意 `dialer-proxy` 上游；而 `anytls` 作为上游承载 TCP 下游（`socks5`/`http`/`vless`/`trojan`/`anytls`/`ss(udp=False)`）以及作为下游挂在任意加密上游之后均完整支持。
+5. **保守 Fail-Closed 链式 UDP 策略（P1-2 / CR-L2）**：在未完成端到端运行时 UoT 冒烟验证前，v1 **不把 `anytls` 加入 UoT 停止列表**，且显式**拒绝** UDP 依赖型下游节点（`tuic`、`hysteria2`、`ss(udp=True)`，含省略 `udp` 默认为 `True` 的 `ss`）把 `anytls` 作为承载其 UDP 的上游（若中间经 `vless`/`trojan(udp=True)` UoT 节点隔开则允许，因 `anytls` 此时仅承载 TCP）；而 `anytls` 作为上游承载 TCP 下游（`socks5`/`http`/`vless`/`trojan`/`anytls`/`ss(udp=False)`）以及作为下游挂在任意加密上游之后均完整支持。
 6. **前后端、模板与文档全链路对齐**：同步更新 `static/preinstall.js`、`static/debian.js`、`examples/vpn/clash.yaml`、`VPN_CONFIG.md` 与 `API_CONTRACT.md`，确保 YAML 导入、文件导入、手工单节点表单、已保存 VM 节点复用（`vpn_store.store_saved`）全路径一致可用。
 7. **存量与跨平台逐字节兼容**：现有 5 种加密协议与链式 `socks5`/`http` 的解析结果、`vpn_store` 票据 schema、`_SUMMARY_KEYS` 与 `packet_policy.py` 保持零破坏性变更。
 
@@ -38,7 +38,7 @@ Gold VM Manager 的所有客机引擎（macOS Tart 一键预装、macOS Debian V
 - **不修改** `vpn_store.py` 票据结构（`vpn_store.py` 直接导入 `vpn_config.SUPPORTED_TYPES`，无需改动其 schema）。
 - **不修改** `safe_yaml.py` 词法规则或已废弃的 `provisioning.py`。
 - **不支持** `anytls` 的 `shadow-tls-opts`、`restls-opts`、`jls-opts`、`ech-opts`、`name-cert-verify`、`fingerprint`（SHA-256 证书钉扎，安全性高于 `skip-cert-verify`，登记为后续单独审查候选，见 P2-5）、`ca`/`ca-str`、`certificate`/`private-key`、`client-metadata`、`disable-reuse`、`smux`、`tfo`、`mptcp`、`ip-version`、`interface-name`、`routing-mark`、`skip-cert-verify: true`、`disable-sni`、`tls` 或 `network` 字段（均保持 fail-closed 拒绝）。
-- **v1 不支持**将 `anytls` 作为 UDP 依赖型链式下游（`tuic`/`hysteria2`/`ss(udp=True)`）的 `dialer-proxy` 上游（待后续补齐运行时 UoT 冒烟证据后再独立评估放开）。
+- **v1 不支持**将 `anytls` 作为承载 UDP 依赖型链式下游（`tuic`/`hysteria2`/`ss(udp=True)`）UDP 流量的 `dialer-proxy` 上游（经 `vless`/`trojan` UoT 节点隔开时仅承载 TCP，允许；待后续补齐运行时 UoT 冒烟证据后再独立评估放开）。
 - **不在手工单节点表单中堆砌高级会话池调优参数**（`idle-session-check-interval`、`idle-session-timeout`、`min-idle-session`）：手工表单保持简洁（`preinstall.js` 为密码/SNI/ALPN/TLS 指纹/UDP，`debian.js` 为密码/SNI/TLS 指纹/UDP），高级会话池参数在 YAML 与 `fields` API 中完整支持，未填时沿用 Mihomo 默认值（`30/30/0`），与现有 `tuic` 高级定时参数的设计一致。
 
 ---

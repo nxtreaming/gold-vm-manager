@@ -308,6 +308,22 @@ def _endpoint(raw, resolver, cache, warnings):
     return _public_ipv4(server), port, server
 
 
+_TLS_FINGERPRINTS = ('chrome', 'firefox', 'safari', 'ios', 'android', 'edge')
+
+
+def _validate_alpn(alpn):
+    if (type(alpn) is not list or not 1 <= len(alpn) <= 8 or
+            any(type(v) is not str or not re.fullmatch(r'[A-Za-z0-9./_-]{1,32}', v) for v in alpn)):
+        _fail('Proxy ALPN option is invalid')
+    return list(alpn)
+
+
+def _validate_fingerprint(value):
+    if value not in _TLS_FINGERPRINTS:
+        _fail('Proxy TLS fingerprint is unsupported')
+    return value
+
+
 def _tls(raw, node, key, default_name):
     if _boolean(raw, 'skip-cert-verify', False) or _boolean(raw, 'disable-sni', False):
         _fail('Insecure TLS or disabled SNI is not supported')
@@ -317,15 +333,9 @@ def _tls(raw, node, key, default_name):
     node[key] = servername
     node['skip-cert-verify'] = False
     if 'alpn' in raw:
-        alpn = raw['alpn']
-        if (type(alpn) is not list or not 1 <= len(alpn) <= 8 or
-                any(type(v) is not str or not re.fullmatch(r'[A-Za-z0-9./_-]{1,32}', v) for v in alpn)):
-            _fail('Proxy ALPN option is invalid')
-        node['alpn'] = list(alpn)
+        node['alpn'] = _validate_alpn(raw['alpn'])
     if 'client-fingerprint' in raw:
-        if raw['client-fingerprint'] not in ('chrome', 'firefox', 'safari', 'ios', 'android', 'edge'):
-            _fail('Proxy TLS fingerprint is unsupported')
-        node['client-fingerprint'] = raw['client-fingerprint']
+        node['client-fingerprint'] = _validate_fingerprint(raw['client-fingerprint'])
 
 
 def _identity(value):
@@ -394,13 +404,9 @@ def _anytls_static(raw):
         if not _hostname(sni):
             _public_ipv4(sni)
     if 'alpn' in raw:
-        alpn = raw['alpn']
-        if (type(alpn) is not list or not 1 <= len(alpn) <= 8 or
-                any(type(v) is not str or not re.fullmatch(r'[A-Za-z0-9./_-]{1,32}', v) for v in alpn)):
-            _fail('Proxy ALPN option is invalid')
+        _validate_alpn(raw['alpn'])
     if 'client-fingerprint' in raw:
-        if raw['client-fingerprint'] not in ('chrome', 'firefox', 'safari', 'ios', 'android', 'edge'):
-            _fail('Proxy TLS fingerprint is unsupported')
+        _validate_fingerprint(raw['client-fingerprint'])
     session_opts = {}
     for key in ('idle-session-check-interval', 'idle-session-timeout'):
         if key in raw:

@@ -1100,7 +1100,7 @@ test('chained proxy summary accepts socks5/http protocols and translates chain w
   }
 });
 
-test('PLAN_006 T-15: preinstall UI supports AnyTLS manual fields, label, visibility and summary validation without tls/network', async () => {
+test('PLAN_006 T-15: preinstall UI supports AnyTLS manual fields, label, visibility and controller submission without tls/network', async () => {
   assert.ok(ui.PROTOCOLS.includes('anytls'));
   assert.ok(ui.SUMMARY_PROTOCOLS.includes('anytls'));
   const anytlsNode = ui.fieldSubmission(fields({
@@ -1109,16 +1109,17 @@ test('PLAN_006 T-15: preinstall UI supports AnyTLS manual fields, label, visibil
     alpn: 'h2, http/1.1',
     fingerprint: 'chrome',
   }), false).nodes[0];
-  assert.equal(anytlsNode.type, 'anytls');
-  assert.equal(anytlsNode.password, 'PRIVATE-password');
-  assert.equal(anytlsNode.sni, 'any.example.com');
-  assert.equal(anytlsNode['skip-cert-verify'], false);
-  assert.deepEqual(anytlsNode.alpn, ['h2', 'http/1.1']);
-  assert.equal(anytlsNode['client-fingerprint'], 'chrome');
-  assert.equal('tls' in anytlsNode, false);
-  assert.equal('network' in anytlsNode, false);
-  assert.equal('uuid' in anytlsNode, false);
-  assert.equal('cipher' in anytlsNode, false);
+  assert.deepEqual(anytlsNode, {
+    type: 'anytls',
+    server: '8.8.8.8',
+    port: 443,
+    udp: true,
+    password: 'PRIVATE-password',
+    'skip-cert-verify': false,
+    sni: 'any.example.com',
+    alpn: ['h2', 'http/1.1'],
+    'client-fingerprint': 'chrome',
+  });
 
   const f = fixture();
   f.handlers['/api/preinstall/vpn/validate'] = () => ({
@@ -1140,18 +1141,38 @@ test('PLAN_006 T-15: preinstall UI supports AnyTLS manual fields, label, visibil
   assert.ok(anytlsOpt, 'protocol select must include anytls option');
   assert.equal(anytlsOpt.textContent, 'AnyTLS');
 
+  // CR-L5: verify ALL visible and hidden protocol controls for AnyTLS.
+  await f.manual(true);
   await f.set('protocol', 'anytls', 'change');
-  assert.equal(f.n('password').parentNode.hidden, false);
-  assert.equal(f.n('sni').parentNode.hidden, false);
-  assert.equal(f.n('alpn').parentNode.hidden, false);
-  assert.equal(f.n('fingerprint').parentNode.hidden, false);
-  assert.equal(f.n('uuid').parentNode.hidden, true);
-  assert.equal(f.n('cipher').parentNode.hidden, true);
-  assert.equal(f.n('congestion').parentNode.hidden, true);
-  assert.equal(f.n('security').parentNode.hidden, true);
-  assert.equal(f.n('up').parentNode.hidden, true);
+  for (const shown of ['password', 'sni', 'alpn', 'fingerprint']) {
+    assert.equal(f.n(shown).parentNode.hidden, false, `${shown} must be visible for anytls`);
+  }
+  for (const hidden of ['uuid', 'cipher', 'congestion', 'relay', 'security', 'flow', 'realityKey', 'shortId', 'up', 'down', 'obfs', 'obfsPassword']) {
+    assert.equal(f.n(hidden).parentNode.hidden, true, `${hidden} must be hidden for anytls`);
+  }
 
-  await f.set('yamlPath', YAML_PATH);
+  // CR-L5: drive controller validate() in manual fields mode and assert exact deepEqual payload.
+  for (const [k, v] of Object.entries({
+    server: '8.8.8.8', port: '443', password: 'PRIVATE-password',
+    sni: 'any.example.com', alpn: 'h2, http/1.1', fingerprint: 'chrome',
+  })) await f.set(k, v);
   await f.controller.validate();
+  const check = f.calls.find(c => c.route.endsWith('/vpn/validate'));
+  assert.ok(check, 'controller.validate() must POST to /api/preinstall/vpn/validate');
+  assert.equal(check.options.body.allow_resolve, false);
+  assert.deepEqual(check.options.body.submission, {
+    input_mode: 'fields',
+    nodes: [{
+      type: 'anytls',
+      server: '8.8.8.8',
+      port: 443,
+      udp: true,
+      password: 'PRIVATE-password',
+      'skip-cert-verify': false,
+      sni: 'any.example.com',
+      alpn: ['h2', 'http/1.1'],
+      'client-fingerprint': 'chrome',
+    }],
+  });
   assert.match(f.n('summary').textContent, /1 个节点 \/ 1 个端点 · anytls/);
 });

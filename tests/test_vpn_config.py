@@ -1246,43 +1246,53 @@ class AnyTLSTests(unittest.TestCase):
 
     def test_t04_t05_t06_phase1_static_rejections_trigger_zero_dns(self):
         never = Mock(side_effect=AssertionError('resolver must not run on invalid AnyTLS config'))
-        invalid_cases = []
+        cases = []
         # T-04: out-of-range or wrong-type session pool options (including <=5s rejected per Mihomo client.go:50-55).
         for key in ('idle-session-check-interval', 'idle-session-timeout'):
-            for val in (0, 5, -1, 3601, '30', True, False, None, 1.5):
-                invalid_cases.append(node('anytls', server='edge.example.com', **{key: val}))
-        for val in (-1, 65, '0', True, False, None, 1.5):
-            invalid_cases.append(node('anytls', server='edge.example.com', **{'min-idle-session': val}))
+            for val in (0, 5, -1, 3601, '30', True, False, None):
+                cases.append((node('anytls', server='edge.example.com', **{key: val}), 'Proxy integer option is invalid'))
+            cases.append((node('anytls', server='edge.example.com', **{key: 1.5}), 'unsupported value types'))
+        for val in (-1, 65, '0', True, False, None):
+            cases.append((node('anytls', server='edge.example.com', **{'min-idle-session': val}), 'Proxy integer option is invalid'))
+        cases.append((node('anytls', server='edge.example.com', **{'min-idle-session': 1.5}), 'unsupported value types'))
         # T-05: insecure TLS, invalid SNI, ALPN, client-fingerprint, missing/bad password.
-        for bad in (
-            {'skip-cert-verify': True}, {'skip-cert-verify': 'false'}, {'skip-cert-verify': 0},
-            {'disable-sni': True}, {'disable-sni': False},
-            {'sni': 'localhost'}, {'sni': '127.0.0.1'}, {'sni': '*.example.com'}, {'sni': ''}, {'sni': None},
-            {'alpn': 'h2'}, {'alpn': []}, {'alpn': ['a b']},
-            {'client-fingerprint': 'random'}, {'client-fingerprint': 1}, {'client-fingerprint': None},
-            {'password': ''}, {'password': None}, {'password': 123},
-        ):
-            invalid_cases.append(node('anytls', server='edge.example.com', **bad))
-        # T-06: unreviewed / disallowed options and wrong protocol case.
+        cases.append((node('anytls', server='edge.example.com', **{'skip-cert-verify': True}), 'Insecure TLS'))
+        for val in ('false', 0):
+            cases.append((node('anytls', server='edge.example.com', **{'skip-cert-verify': val}), 'Proxy boolean option has invalid type'))
+        for val in (True, False):
+            cases.append((node('anytls', server='edge.example.com', **{'disable-sni': val}), 'Unsupported proxy options'))
+        for bad_sni in ('localhost', '127.0.0.1', '*.example.com', '', None):
+            cases.append((node('anytls', server='edge.example.com', sni=bad_sni), 'globally routable unicast IPv4'))
+        for bad_alpn in ('h2', [], ['a b']):
+            cases.append((node('anytls', server='edge.example.com', alpn=bad_alpn), 'Proxy ALPN option is invalid'))
+        for bad_fp in ('random', 1, None):
+            cases.append((node('anytls', server='edge.example.com', **{'client-fingerprint': bad_fp}), 'Proxy TLS fingerprint is unsupported'))
+        for bad_pw in ('', None, 123):
+            cases.append((node('anytls', server='edge.example.com', password=bad_pw), 'Proxy text option is invalid'))
+        # T-06: unreviewed / disallowed options, dangerous directives, and wrong protocol case (incl. N-4).
         for key, val in (
             ('tls', True), ('network', 'tcp'), ('fingerprint', 'deadbeef'),
             ('shadow-tls-opts', {'host': 'a.com'}), ('restls-opts', {}), ('jls-opts', {}),
             ('ech-opts', {'enable': True}), ('name-cert-verify', 'a.com'),
             ('client-metadata', 'x'), ('disable-reuse', True), ('smux', {'enabled': True}),
-            ('tfo', True), ('mptcp', True), ('ca', '/etc/ssl/cert.pem'), ('uuid', DUMMY_UUID),
-            ('flow', 'xtls-rprx-vision'),
+            ('tfo', True), ('mptcp', True), ('ip-version', 'ipv4'),
+            ('interface-name', 'en0'), ('routing-mark', 1234),
+            ('uuid', DUMMY_UUID), ('flow', 'xtls-rprx-vision'),
         ):
-            invalid_cases.append(node('anytls', server='edge.example.com', **{key: val}))
+            cases.append((node('anytls', server='edge.example.com', **{key: val}), 'Unsupported proxy options'))
+        cases.append((node('anytls', server='edge.example.com', ca='/etc/ssl/cert.pem'), 'Scripts, providers, downloads and file directives'))
         bad_case = node('anytls', server='edge.example.com')
         bad_case['type'] = 'AnyTLS'
-        invalid_cases.append(bad_case)
+        cases.append((bad_case, 'Unsupported proxy type'))
 
-        for idx, raw in enumerate(invalid_cases):
-            with self.subTest(case=idx):
+        for idx, (raw, expected_msg) in enumerate(cases):
+            with self.subTest(case=idx, expected=expected_msg):
+                never.reset_mock()
                 with self.assertRaises(vpn.VPNConfigurationError) as err:
                     fields(raw, resolver=never)
+                self.assertIn(expected_msg, str(err.exception))
                 self.assertNotIn(DUMMY_PASSWORD, str(err.exception))
-        never.assert_not_called()
+                never.assert_not_called()
 
     def test_t07_domain_pinning_preserves_sni(self):
         resolver = Mock(return_value=['9.9.9.9', '8.8.4.4'])
@@ -1303,13 +1313,14 @@ class AnyTLSTests(unittest.TestCase):
         with self.assertRaises(vpn.VPNConfigurationError):
             fields(raw_default)
 
-    def test_t08_t09_chained_entry_and_exit_with_anytls(self):
-        # T-08: AnyTLS as chain entry for socks5 / http(tls=True) / vless / ss(udp=False).
+    def test_t08_t09_chained_entry_transit_exit_and_mixed_rules(self):
+        # T-08: AnyTLS as chain entry for socks5 / http(tls=True) / vless / ss(udp=False) / anytls.
         for exit_node, expect_reject in (
             (self._socks5('A', username='u', password=DUMMY_PASSWORD), True),
             (self._http('A', tls=True, sni='exit.example.com'), True),
             (node('vless', name='B', server='1.1.1.4', port=443, **{'dialer-proxy': 'A'}), False),
             (node('ss', name='B', server='1.1.1.5', port=8388, udp=False, **{'dialer-proxy': 'A'}), True),
+            (node('anytls', name='B', server='1.1.1.7', port=443, **{'dialer-proxy': 'A'}), False),
         ):
             with self.subTest(exit_type=exit_node['type']):
                 res = fields(node('anytls', name='A', server='8.8.8.8', port=443), exit_node)
@@ -1318,6 +1329,9 @@ class AnyTLSTests(unittest.TestCase):
                 self.assertEqual(res.private_config['proxies'][1]['dialer-proxy'], 'proxy-1')
                 self.assertEqual(res.private_config['rules'],
                                  ['MATCH,PROXY', 'MATCH,REJECT'] if expect_reject else ['MATCH,PROXY'])
+                reparsed = fields(*res.private_config['proxies'])
+                self.assertEqual(reparsed.private_json, res.private_json)
+                self.assertEqual(reparsed.endpoints, res.endpoints)
         # T-09: AnyTLS as chained exit behind trojan / ss(udp=False) / tuic.
         for entry_node, exit_udp, expect_reject in (
             (node('trojan', name='A', server='8.8.8.8', port=443), True, False),
@@ -1333,9 +1347,30 @@ class AnyTLSTests(unittest.TestCase):
                 self.assertEqual(res.private_config['proxy-groups'][0]['proxies'], ['proxy-2'])
                 self.assertEqual(res.private_config['rules'],
                                  ['MATCH,PROXY', 'MATCH,REJECT'] if expect_reject else ['MATCH,PROXY'])
+                reparsed = fields(*res.private_config['proxies'])
+                self.assertEqual(reparsed.private_json, res.private_json)
+                self.assertEqual(reparsed.endpoints, res.endpoints)
+        # CR-L3: AnyTLS as intermediate transit node (trojan -> anytls -> socks5) + byte-for-byte idempotency.
+        transit = fields(
+            node('trojan', name='T1', server='8.8.8.8', port=443),
+            node('anytls', name='T2', server='1.1.1.2', port=443, **{'dialer-proxy': 'T1'}),
+            self._socks5('T2', name='T3', server='1.1.1.3', port=1080),
+        )
+        self.assertEqual(transit.endpoints, (('tcp', '8.8.8.8', 443),))
+        self.assertEqual(transit.private_config['proxy-groups'][0]['proxies'], ['proxy-3'])
+        self.assertEqual(transit.private_config['rules'], ['MATCH,PROXY', 'MATCH,REJECT'])
+        self.assertEqual(fields(*transit.private_config['proxies']).private_json, transit.private_json)
+        # CR-L3: P1-1 mixed exits & transit anytls(udp=False) -> vless(udp=True).
+        mixed = fields(node('anytls', server='8.8.8.8', udp=False), node('trojan', server='8.8.4.4', udp=True))
+        self.assertEqual(mixed.private_config['rules'], ['MATCH,PROXY', 'MATCH,REJECT'])
+        transit_no_udp = fields(
+            node('anytls', name='E', server='8.8.8.8', udp=False),
+            node('vless', name='X', server='1.1.1.8', udp=True, **{'dialer-proxy': 'E'}),
+        )
+        self.assertEqual(transit_no_udp.private_config['rules'], ['MATCH,PROXY'])
 
     def test_t10_udp_dependent_downstream_rejects_anytls_upstream(self):
-        # P1-2 conservative v1 rule: UDP-dependent chained nodes cannot use AnyTLS as dialer-proxy upstream.
+        # P1-2 / CR-L2 conservative v1 rule: UDP-dependent chained nodes cannot use AnyTLS to carry their UDP.
         bad_chains = [
             [node('anytls', name='A', server='8.8.8.8', udp=True),
              node('hysteria2', name='B', server='1.1.1.2', **{'dialer-proxy': 'A'})],
@@ -1343,6 +1378,9 @@ class AnyTLSTests(unittest.TestCase):
              node('tuic', name='B', server='1.1.1.2', **{'dialer-proxy': 'A'})],
             [node('anytls', name='A', server='8.8.8.8', udp=True),
              node('ss', name='B', server='1.1.1.2', udp=True, **{'dialer-proxy': 'A'})],
+            # CR-L2: ss defaults to udp=True when omitted -> rejected behind anytls.
+            [node('anytls', name='A', server='8.8.8.8', udp=True),
+             node('ss', name='B', server='1.1.1.2', **{'dialer-proxy': 'A'})],
             [node('anytls', name='A', server='8.8.8.8', udp=False),
              node('hysteria2', name='B', server='1.1.1.2', **{'dialer-proxy': 'A'})],
             [node('vless', name='A', server='8.8.8.8', udp=True),
@@ -1351,24 +1389,37 @@ class AnyTLSTests(unittest.TestCase):
         ]
         never = Mock(side_effect=AssertionError('no DNS'))
         for idx, chain in enumerate(bad_chains):
-            with self.subTest(chain=idx), self.assertRaises(vpn.VPNConfigurationError):
-                fields(*chain, resolver=never)
-        never.assert_not_called()
+            with self.subTest(chain=idx):
+                never.reset_mock()
+                with self.assertRaises(vpn.VPNConfigurationError) as err:
+                    fields(*chain, resolver=never)
+                self.assertIn('AnyTLS as a dialer-proxy upstream', str(err.exception))
+                never.assert_not_called()
+        # CR-L2: separated by vless/trojan(udp=True) UoT hop -> anytls only carries TCP, so accepted.
+        separated = fields(
+            node('anytls', name='A', server='8.8.8.8', udp=True),
+            node('vless', name='B', server='1.1.1.2', udp=True, **{'dialer-proxy': 'A'}),
+            node('hysteria2', name='C', server='1.1.1.3', **{'dialer-proxy': 'B'}),
+        )
+        self.assertEqual(separated.endpoints, (('tcp', '8.8.8.8', 443),))
+        self.assertEqual(separated.private_config['proxy-groups'][0]['proxies'], ['proxy-3'])
 
     def test_t11_same_address_fence_bypass_combinations(self):
         # 1. Chained anytls sharing (ip, port) with root tuic (UDP) -> rejected.
-        with self.assertRaises(vpn.VPNConfigurationError):
+        with self.assertRaises(vpn.VPNConfigurationError) as err1:
             fields(
                 node('tuic', name='R', server='8.8.8.8', port=443),
                 node('anytls', name='E', server='8.8.8.8', port=443, **{'dialer-proxy': 'R'}),
             )
+        self.assertIn('must not share an endpoint', str(err1.exception))
         # 2. Root anytls sharing (ip, port) with chained hysteria2 (via another root) -> rejected.
-        with self.assertRaises(vpn.VPNConfigurationError):
+        with self.assertRaises(vpn.VPNConfigurationError) as err2:
             fields(
                 node('anytls', name='R1', server='8.8.8.8', port=443),
                 node('tuic', name='R2', server='8.8.4.4', port=443),
                 node('hysteria2', name='E', server='8.8.8.8', port=443, **{'dialer-proxy': 'R2'}),
             )
+        self.assertIn('must not share an endpoint', str(err2.exception))
         # 3. Two standalone roots (anytls + tuic) sharing (ip, port) -> accepted with both TCP & UDP endpoints.
         both = fields(
             node('anytls', server='8.8.8.8', port=443),
@@ -1404,8 +1455,9 @@ class AnyTLSTests(unittest.TestCase):
             mac_cfg = vpn.parse_submission({'input_mode': 'yaml', 'yaml_text': sample})
             self.assertEqual(mac_cfg.private_json, win_cfg.private_json)
             self.assertEqual(mac_cfg.endpoints, win_cfg.endpoints)
-        # P2-3: non-canonical integer notations are fail-closed rejected by Windows safe_yaml.py.
-        for bad_int in ('030', '0x1E', '1_0', '1:30', '0b11'):
+        # P2-3 / CR-L4: non-canonical integer notations rejected on Windows safe_yaml.py;
+        # macOS Ruby/Psych conversions are pinned so Ruby upgrades cannot shift behavior silently.
+        for bad_int, mac_expected in (('030', 24), ('0x1E', 30), ('1_0', 10), ('1:30', None), ('0b11', None)):
             bad_yaml = (
                 'proxies:\n'
                 '  - type: anytls\n'
@@ -1415,16 +1467,26 @@ class AnyTLSTests(unittest.TestCase):
                 '    sni: sg.example.com\n'
                 f'    idle-session-timeout: {bad_int}\n'
             )
-            with self.subTest(bad_int=bad_int), patch.object(vpn.sys, 'platform', 'win32'):
+            with self.subTest(bad_int=bad_int, parser='win32'), patch.object(vpn.sys, 'platform', 'win32'):
                 with self.assertRaises(vpn.VPNConfigurationError) as err:
                     vpn.parse_submission({'input_mode': 'yaml', 'yaml_text': bad_yaml})
                 self.assertNotIn(DUMMY_PASSWORD, str(err.exception))
+            if os.path.isfile('/usr/bin/ruby'):
+                with self.subTest(bad_int=bad_int, parser='ruby'):
+                    if mac_expected is None:
+                        with self.assertRaises(vpn.VPNConfigurationError):
+                            vpn.parse_submission({'input_mode': 'yaml', 'yaml_text': bad_yaml})
+                    else:
+                        parsed = vpn.parse_submission({'input_mode': 'yaml', 'yaml_text': bad_yaml})
+                        self.assertEqual(parsed.private_config['proxies'][0]['idle-session-timeout'], mac_expected)
 
     def test_t17_optional_local_mihomo_validates_anytls_configs(self):
-        candidates = [
+        env_bin = os.environ.get('GOLD_MIHOMO_BIN')
+        candidates = [Path(env_bin)] if env_bin else []
+        candidates.extend([
             Path('/Applications/Clash Verge.app/Contents/MacOS/verge-mihomo'),
             Path('/usr/local/bin/mihomo'),
-        ]
+        ])
         mihomo = next((p for p in candidates if p.is_file() and os.access(p, os.X_OK)), None)
         if mihomo is None:
             self.skipTest('Local Mihomo binary is not installed')
@@ -1446,6 +1508,50 @@ class AnyTLSTests(unittest.TestCase):
                 proc = subprocess.run([str(mihomo), '-t', '-d', tmp, '-f', str(path)],
                                       capture_output=True, text=True, timeout=15)
                 self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+    def test_t18_legacy_protocols_and_chain_golden_compatibility(self):
+        # CR-L6: locked SHA-256 of canonical private_json captured from v1.7.15 baseline (fabfbec).
+        import hashlib
+        golden = {
+            'tuic': (
+                [{'type': 'tuic', 'server': '8.8.8.8', 'port': 443, 'uuid': DUMMY_UUID,
+                  'password': DUMMY_PASSWORD, 'sni': 'vpn.example.com', 'congestion-controller': 'bbr'}],
+                '4be6106dda9db85dd76e026c25b0d1adbd45f8ace945341bd9f4b79054b6ab3a',
+            ),
+            'vless_reality': (
+                [{'type': 'vless', 'server': '8.8.8.8', 'port': 443, 'uuid': DUMMY_UUID,
+                  'network': 'tcp', 'tls': True, 'servername': 'vpn.example.com',
+                  'flow': 'xtls-rprx-vision', 'reality-opts': {'public-key': DUMMY_KEY, 'short-id': '0a'}}],
+                '8b3a5d7f017e8b52f7aa90a4c92bdf584fce1c9979e280a15bdd86bbea8ce794',
+            ),
+            'trojan_no_udp': (
+                [{'type': 'trojan', 'server': '8.8.8.8', 'port': 443, 'password': DUMMY_PASSWORD,
+                  'sni': 'vpn.example.com', 'udp': False}],
+                '9d11e6b5b8e297f9fb46c1381421a8743983dada8ff845ae797c9ee0c895ee01',
+            ),
+            'ss_no_udp': (
+                [{'type': 'ss', 'server': '8.8.8.8', 'port': 8388, 'cipher': 'aes-128-gcm',
+                  'password': DUMMY_PASSWORD, 'udp': False}],
+                'c94416f4f410e428e2300946ce46b2dc740c87766efa2a71ff6aa845ef17d45f',
+            ),
+            'hysteria2': (
+                [{'type': 'hysteria2', 'server': '8.8.8.8', 'port': 443, 'password': DUMMY_PASSWORD,
+                  'sni': 'vpn.example.com', 'up': 50, 'down': 100, 'obfs': 'salamander', 'obfs-password': 'obfs'}],
+                'd90ff562829d0b235a6a2aee7401b7745cbb166413aa9ca670ee447faa04278d',
+            ),
+            'vless_to_socks5': (
+                [{'name': 'entry', 'type': 'vless', 'server': '8.8.8.8', 'port': 443, 'uuid': DUMMY_UUID,
+                  'network': 'tcp', 'tls': True, 'servername': 'vpn.example.com'},
+                 {'name': 'exit', 'type': 'socks5', 'server': '1.1.1.2', 'port': 1080,
+                  'username': 'u', 'password': DUMMY_PASSWORD, 'dialer-proxy': 'entry'}],
+                'db7f326b5cd397782d1792aa7782c3d7c6540411cff619cf59d29d4175343275',
+            ),
+        }
+        for label, (nodes, expected_sha) in golden.items():
+            with self.subTest(golden=label):
+                res = fields(*nodes)
+                actual_sha = hashlib.sha256(res.private_json.encode('utf-8')).hexdigest()
+                self.assertEqual(actual_sha, expected_sha)
 
 
 if __name__ == '__main__':
