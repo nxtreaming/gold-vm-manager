@@ -49,7 +49,7 @@ else:
     oneclick = None
 
 APP = 'gold-vm-manager'
-VERSION = '1.7.15'
+VERSION = '1.7.16'
 VPN_VALIDATE_PATH = '/api/preinstall/vpn/validate'
 # Cover JSON escaping for the 256 KiB input limit without raising other routes' caps.
 VPN_VALIDATE_MAX_WIRE = 6 * 256 * 1024 + 16384
