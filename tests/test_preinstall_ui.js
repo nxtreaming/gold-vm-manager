@@ -1176,3 +1176,54 @@ test('PLAN_006 T-15: preinstall UI supports AnyTLS manual fields, label, visibil
   });
   assert.match(f.n('summary').textContent, /1 个节点 \/ 1 个端点 · anytls/);
 });
+
+// PLAN_009: skip-cert-verify: true is shown pinned at the top and needs its own default-unchecked box.
+function insecureValidated() {
+  const result = validated(true);
+  result.summary.warnings = [ui.INSECURE_TLS_WARNING];
+  return result;
+}
+
+test('PLAN_009: reusing a VM whose nodes disable certificate checks pins the risk and needs the separate box', async () => {
+  const f = fixture(); f.context.nodeSources = ['first VM'];
+  f.handlers['/api/preinstall/vpn/validate'] = () => insecureValidated();
+  await f.controller.open(); await f.set('name', 'new VM');
+  assert.equal(f.n('insecure-tls').hidden, true);
+  await f.controller.validate();
+  const box = f.n('insecure-tls');
+  assert.equal(box.hidden, false);
+  assert.equal(f.n('dialog').children[0].children.indexOf(box), 2, 'pinned right after the heading and description');
+  assert.match(box.textContent, /密码\/UUID/); assert.match(box.textContent, /全部目标/); assert.match(box.textContent, /非 HTTPS/);
+  assert.match(box.textContent, /指纹钉扎/);
+  assert.equal(f.n('ackInsecureTls').checked, false);
+  assert.equal(f.n('submit').disabled, true, 'the final button alone never implies the certificate risk');
+  await f.n('submit').click();
+  assert.equal(f.calls.filter(c => c.route.endsWith('/create')).length, 0);
+  await f.set('ackInsecureTls', true, 'change');
+  assert.equal(f.n('submit').disabled, false);
+  await f.n('submit').click();
+  const body = f.calls.find(c => c.route.endsWith('/create')).options.body;
+  assert.equal(body.acknowledge_insecure_tls, true);
+  assert.equal(body.acknowledge_normalization, true);
+});
+
+test('PLAN_009: resume also needs the separate box, and any input change clears it', async () => {
+  const f = fixture(); f.wait();
+  f.handlers['/api/preinstall/vpn/validate'] = () => insecureValidated();
+  await f.controller.openResume(JOB_ID);
+  await f.set('yamlPath', YAML_PATH); await f.n('validate').click();
+  await f.set('ackInsecureTls', true, 'change');
+  assert.equal(f.n('submit').disabled, false);
+  await f.set('yamlPath', '/private/changed.yml');
+  assert.equal(f.n('ackInsecureTls').checked, false);
+  assert.equal(f.n('insecure-tls').hidden, true);
+  await f.n('validate').click();
+  assert.equal(f.n('submit').disabled, true);
+  await f.set('ackInsecureTls', true, 'change');
+  await f.n('submit').click();
+  const body = f.calls.find(c => c.route.endsWith('/resume')).options.body;
+  assert.deepEqual(body, { job_id: JOB_ID, vpn_configuration_id: ID, acknowledge_network_policy: true,
+    acknowledge_normalization: true, acknowledge_insecure_tls: true });
+  assert.throws(() => ui.resumePayload({ id: JOB_ID, name: 'new VM' }, { id: ID, expires: Infinity, normalization: true, insecureTls: true },
+    { connected: true, waitingJob: waitingJob() }, 0, true, false), /证书校验/);
+});

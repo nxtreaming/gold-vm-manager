@@ -27,7 +27,7 @@ if not pcompat.IS_WINDOWS:
     import fcntl
 from vpn_config import (MAX_INPUT_BYTES, SUPPORTED_TYPES, VPNConfigurationError,
                         _CHAIN_PLAINTEXT_HOP_WARNING, _CHAIN_WARNING, _hostname,
-                        _NAME_WARNING, _PIN_WARNING, _POLICY_WARNING,
+                        _INSECURE_TLS_WARNING, _NAME_WARNING, _PIN_WARNING, _POLICY_WARNING,
                         _public_ipv4, _WARNINGS, parse_submission)
 
 MAX_AGE_SECONDS = 3600
@@ -45,7 +45,7 @@ _RECORD_KEYS = {'version', 'configuration_id', 'created_unix', 'consent',
 _SUMMARY_KEYS = {'node_count', 'endpoint_count', 'protocols', 'warnings', 'normalization_required'}
 _SAFE_WARNINGS = frozenset((
     *_WARNINGS.values(), _NAME_WARNING, _PIN_WARNING, _POLICY_WARNING,
-    _CHAIN_WARNING, _CHAIN_PLAINTEXT_HOP_WARNING,
+    _CHAIN_WARNING, _CHAIN_PLAINTEXT_HOP_WARNING, _INSECURE_TLS_WARNING,
 ))
 _DEFAULT_RESOLVER = object()
 
@@ -447,6 +447,26 @@ def _check_summary(summary, normalized):
           and all(type(w) is str and w in _SAFE_WARNINGS for w in warnings)
           and warnings == sorted(set(warnings)), _INVALID_RECORD)
     _need(summary['normalization_required'] is bool(warnings), _INVALID_RECORD)
+    # PLAN_009 consistency check (both directions): the summary carries the
+    # disabled-certificate-verification warning exactly when replaying the
+    # pinned nodes produces it. Like _record_digest, this catches corruption or
+    # a mismatched record; it is not authentication against a same-UID writer.
+    _need((_INSECURE_TLS_WARNING in warnings) is (_INSECURE_TLS_WARNING in normalized['warnings']),
+          _INVALID_RECORD)
+
+
+def insecure_tls_required(stored):
+    """True when this ticket disables TLS certificate verification for any node.
+
+    Callers must then require the separate acknowledge_insecure_tls consent.
+    Reads the replay-checked summary and, as defense in depth, the nodes.
+    """
+    summary = getattr(stored, 'summary', None)
+    config = getattr(stored, 'private_config', None)
+    proxies = config.get('proxies') if type(config) is dict else None
+    return bool((type(summary) is dict and _INSECURE_TLS_WARNING in (summary.get('warnings') or ()))
+                or (type(proxies) is list and any(type(node) is dict and node.get('skip-cert-verify') is True
+                                                  for node in proxies)))
 
 
 def _check_policy(config, endpoints):
@@ -589,13 +609,17 @@ def store_saved(state_dir, private_config, endpoints, *, now=None):
     so the ticket carries exactly the nodes and endpoints already in use. With
     nothing replaced, warnings (including chain and plaintext-hop notices
     previously acknowledged when the source VM was configured) are intentionally
-    cleared so there is no redundant normalization consent prompt.
+    cleared so there is no redundant normalization consent prompt. The one
+    exception (PLAN_009) is the disabled-certificate-verification warning: it is
+    kept, so normalization_required stays true and the new VM needs both the
+    normalization and the separate insecure-TLS consent again.
     """
     if now is not None:
         _timestamp(now)
     with _private_io():
         normalized = _check_policy(private_config, endpoints)
-        summary = dict(normalized.summary, warnings=[], normalization_required=False)
+        kept = [w for w in normalized.summary['warnings'] if w == _INSECURE_TLS_WARNING]
+        summary = dict(normalized.summary, warnings=kept, normalization_required=bool(kept))
         _check_summary(summary, normalized.summary)
     return _issue(state_dir, normalized.private_config, normalized.endpoints, summary, now)
 

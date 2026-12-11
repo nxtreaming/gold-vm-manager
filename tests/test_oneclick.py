@@ -1679,5 +1679,105 @@ class W3RegressionTests(Fixture):
         self.assertEqual(parsed['StandardOutPath'], log_dir + '/agent.log')
 
 
+class PLAN009InsecureTLSGateTests(Fixture):
+    """PLAN_009: every oneclick gate needs the separate acknowledge_insecure_tls consent."""
+
+    # Reuse the deferred-job fixture helpers without re-running DeferredWorkerTests.
+    pause = DeferredWorkerTests.pause
+    queue_resume = DeferredWorkerTests.queue_resume
+
+    def insecure_ticket(self):
+        ident = self.submission(**{'skip-cert-verify': True})
+        stored = vpn_store.load_configuration(self.state, ident)
+        self.assertTrue(vpn_store.insecure_tls_required(stored))
+        self.assertIs(stored.summary['normalization_required'], True)
+        return ident
+
+    def test_start_gate_requires_literal_insecure_tls_consent_before_claim(self):
+        ident = self.insecure_ticket()
+        for extra, code in (({}, 'explicit-insecure-tls-consent-required'),
+                            ({'acknowledge_insecure_tls': False}, 'explicit-insecure-tls-consent-required'),
+                            ({'acknowledge_insecure_tls': 1}, 'invalid-insecure-tls-consent'),
+                            ({'acknowledge_insecure_tls': 'true'}, 'invalid-insecure-tls-consent'),
+                            ({'acknowledge_insecure_tls': True}, 'explicit-normalization-consent-required')):
+            request = payload(ident, **({'acknowledge_normalization': True} if 'acknowledge_insecure_tls' not in extra
+                                        or extra['acknowledge_insecure_tls'] is not True else {}), **extra)
+            with self.subTest(extra=extra), self.assertRaisesRegex(oneclick.OneClickError, code):
+                self.start(request)
+            self.assertIsNone(vpn_store.load_configuration(self.state, ident).bound_job)
+        self.spawn.assert_not_called()
+        accepted = self.start(payload(ident, acknowledge_normalization=True, acknowledge_insecure_tls=True))
+        self.assertEqual(vpn_store.load_configuration(self.state, ident, job_id=accepted['id']).bound_job, accepted['id'])
+        self.assertIs(registry.read_private(self.jobdir() / 'request.json')['acknowledge_insecure_tls'], True)
+        self.spawn.assert_called_once()
+
+    def test_safe_ticket_and_deferral_are_unchanged(self):
+        # Default behaviour: no new consent needed when certificate checks stay on.
+        self.assertEqual(self.start(payload(self.submission()))['phase'], 'queued')
+        self.assertNotIn('acknowledge_insecure_tls', registry.read_private(self.jobdir() / 'request.json'))
+        base = {'name': NAME, 'defer_vpn': True, 'acknowledge_preinstall': True}
+        with self.assertRaisesRegex(oneclick.OneClickError, 'exclusive-deferred-preinstall-consent-required'):
+            self.validate(dict(base, acknowledge_insecure_tls=True))
+
+    def test_execute_gate_rechecks_the_stored_request(self):
+        ident = self.insecure_ticket()
+        self.keep_worker_lock = True
+        queued = self.start(payload(ident, acknowledge_normalization=True, acknowledge_insecure_tls=True))
+        request = registry.read_private(self.jobdir() / 'request.json')
+        del request['acknowledge_insecure_tls']
+        registry.write_private(self.jobdir() / 'request.json', request)
+        service = mock.Mock()
+        context = oneclick.Context(self.state, self.tart_home, queued['id'], self.worker_fd)
+        result = oneclick.execute(context, services=service)
+        self.assertEqual((result['phase'], result['failure_code']), ('failed', 'explicit-insecure-tls-consent-required'))
+        service.prepare.assert_not_called()
+        service.restore.assert_not_called()
+        self.assertFalse(self.target.exists())
+
+    def test_resume_gate_requires_literal_insecure_tls_consent_before_claim(self):
+        self.pause()
+        ident = self.insecure_ticket()
+        for extra, code in (({'acknowledge_normalization': True}, 'explicit-insecure-tls-consent-required'),
+                            ({'acknowledge_normalization': True, 'acknowledge_insecure_tls': False},
+                             'explicit-insecure-tls-consent-required'),
+                            ({'acknowledge_normalization': True, 'acknowledge_insecure_tls': 'true'},
+                             'explicit-vpn-resume-consent-required'),
+                            ({'acknowledge_insecure_tls': True}, 'explicit-normalization-consent-required')):
+            with self.subTest(extra=extra), self.assertRaisesRegex(oneclick.OneClickError, code):
+                self.queue_resume(ident, **extra)
+            self.assertIsNone(vpn_store.load_configuration(self.state, ident).bound_job)
+            self.assertFalse((self.jobdir() / 'vpn-resume.json').exists())
+        queued = self.queue_resume(ident, acknowledge_normalization=True, acknowledge_insecure_tls=True)
+        self.assertEqual(queued['phase'], oneclick.RESUME_QUEUED)
+        self.assertIs(registry.read_private(self.jobdir() / 'vpn-resume.json')['acknowledge_insecure_tls'], True)
+
+    def test_execute_resume_gate_rechecks_the_resume_record(self):
+        self.pause()
+        ident = self.insecure_ticket()
+        self.queue_resume(ident, acknowledge_normalization=True, acknowledge_insecure_tls=True)
+        marker = self.jobdir() / 'vpn-resume.json'
+        details = registry.read_private(marker)
+        del details['acknowledge_insecure_tls']
+        registry.write_private(marker, details)
+        ctx = oneclick.Context(self.state, self.tart_home, self.context.job_id, self.worker_fd)
+        done = oneclick.execute_resume(ctx, services=self.service)
+        self.assertEqual((done['phase'], done['failure_code']), ('failed', 'explicit-insecure-tls-consent-required'))
+        self.service.load_deferred_materials.assert_not_called()
+        self.service.runtime.assert_not_called()
+        self.service.publish.assert_not_called()
+
+    def test_reusing_a_vms_insecure_nodes_needs_both_consents_again(self):
+        original = vpn_store.load_configuration(self.state, self.insecure_ticket())
+        reissued = vpn_store.store_saved(self.state, original.private_config, original.endpoints)
+        ident = reissued['configuration_id']
+        for request in (payload(ident), payload(ident, acknowledge_normalization=True),
+                        payload(ident, acknowledge_insecure_tls=True)):
+            with self.assertRaises(oneclick.OneClickError):
+                self.start(request)
+            self.assertIsNone(vpn_store.load_configuration(self.state, ident).bound_job)
+        accepted = self.start(payload(ident, acknowledge_normalization=True, acknowledge_insecure_tls=True))
+        self.assertEqual(accepted['phase'], 'queued')
+
+
 if __name__ == '__main__':
     unittest.main()

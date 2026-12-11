@@ -233,15 +233,26 @@ def _check_vpn_normalization(
     configuration_id: str,
     vm_id: str,
     acknowledge_normalization: bool,
+    acknowledge_insecure_tls: bool = False,
 ) -> None:
     try:
         stored = _load_ticket_for_vm(state_dir, configuration_id, vm_id)
     except vpn_store.VPNStoreError as exc:
         raise DebianRegistryError('invalid_vpn_ticket', str(exc), 400) from None
+    # PLAN_009: a ticket that disables TLS certificate verification needs its own
+    # literal consent; the generic normalization consent never covers it.
+    if vpn_store.insecure_tls_required(stored) and acknowledge_insecure_tls is not True:
+        raise DebianRegistryError(
+            'insecure_tls_ack_required',
+            '该 VPN 配置关闭了证书校验（skip-cert-verify: true），链路中间人可冒充节点、'
+            '看到并篡改你的流量；请先阅读风险说明并单独勾选确认后再绑定',
+            409,
+        )
     if isinstance(stored.summary, dict) and stored.summary.get('normalization_required') and not acknowledge_normalization:
         raise DebianRegistryError(
             'normalization_ack_required',
-            '该 VPN 配置包含规则/DNS/TUN 规范化替换，请先勾选确认规范化告警后再绑定',
+            '该 VPN 配置需要规范化（如替换规则/DNS/TUN、节点名称、固定域名解析或关闭证书校验等），'
+            '请先查看并勾选确认列出的变更后再绑定',
             409,
         )
 
@@ -254,6 +265,7 @@ def create_debian_vm(
     memory_gib: int = 4,
     vpn_configuration_id: str | None = None,
     acknowledge_normalization: bool = False,
+    acknowledge_insecure_tls: bool = False,
     existing_other_names: set[str] | None = None,
     source_dir: Path | None = None,
 ) -> dict:
@@ -291,7 +303,8 @@ def create_debian_vm(
 
         vm_id = uuid.uuid4().hex
         if vpn_configuration_id is not None:
-            _check_vpn_normalization(state_dir, vpn_configuration_id, vm_id, acknowledge_normalization)
+            _check_vpn_normalization(state_dir, vpn_configuration_id, vm_id, acknowledge_normalization,
+                                     acknowledge_insecure_tls)
 
         registry.private_dir(artifacts.debian_root(state_dir))
         registry.private_dir(vms_root(state_dir))
@@ -337,7 +350,8 @@ def create_debian_vm(
             claimed_vpn: vpn_store.StoredVPN | None = None
             vpn_summary = None
             if vpn_configuration_id is not None:
-                _check_vpn_normalization(state_dir, vpn_configuration_id, vm_id, acknowledge_normalization)
+                _check_vpn_normalization(state_dir, vpn_configuration_id, vm_id, acknowledge_normalization,
+                                         acknowledge_insecure_tls)
                 try:
                     claimed_vpn = vpn_store.claim_configuration(state_dir, vpn_configuration_id, vm_id)
                 except vpn_store.VPNStoreError as exc:
@@ -390,6 +404,7 @@ def bind_debian_vpn(
     vpn_configuration_id: str,
     *,
     acknowledge_normalization: bool = False,
+    acknowledge_insecure_tls: bool = False,
 ) -> dict:
     """Bind or replace a stopped Debian VM's atomic VPN bundle while holding run.lock."""
     with registry.state_lock(state_dir):
@@ -399,7 +414,8 @@ def bind_debian_vpn(
             raise DebianRegistryError('unknown_vm', '未知 Debian 虚拟机', 404)
         vdir = vm_dir(state_dir, entry['vm_id'])
         with try_vm_run_lock(vdir):
-            _check_vpn_normalization(state_dir, vpn_configuration_id, entry['vm_id'], acknowledge_normalization)
+            _check_vpn_normalization(state_dir, vpn_configuration_id, entry['vm_id'], acknowledge_normalization,
+                                     acknowledge_insecure_tls)
             # Use deterministic vm_id so retrying the same ticket bind is idempotent!
             try:
                 claimed = vpn_store.claim_configuration(state_dir, vpn_configuration_id, entry['vm_id'])
@@ -516,6 +532,29 @@ def save_debian_shares(
         raise
     except (ValueError, OSError):
         raise DebianRegistryError('shares_save_failed', '无法保存 Debian 共享目录配置', 500) from None
+
+
+def insecure_tls_vm_names(state_dir: Path) -> list[str]:
+    """Read-only (PLAN_009 rollback aid): Debian VMs whose stored VPN config disables certificate checks.
+
+    Looks only at each registered VM's private bundle (or legacy config) and
+    returns names, never node data. Unreadable bundles are listed too, since
+    they cannot be shown to be safe.
+    """
+    names = []
+    for name, entry in sorted(load_debian_registry(state_dir)['vms'].items()):
+        if not isinstance(entry, dict) or not entry.get('vpn_configured'):
+            continue
+        try:
+            bundle = read_vpn_bundle(state_dir, entry['vm_id'])
+        except DebianRegistryError:
+            names.append(name)
+            continue
+        proxies = (bundle or {}).get('mihomo_config', {}).get('proxies')
+        if isinstance(proxies, list) and any(
+                isinstance(node, dict) and node.get('skip-cert-verify') is True for node in proxies):
+            names.append(name)
+    return names
 
 
 def read_vpn_summary(state_dir: Path, vm_id: str) -> dict | None:

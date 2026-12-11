@@ -913,5 +913,100 @@ class DebianRegistryAndControllerTests(unittest.TestCase):
                 ctrl.operations.pop('dup-vm', None)
 
 
+class PLAN009DebianInsecureTLSGateTests(unittest.TestCase):
+    """PLAN_009: Debian create (both checks) and bind need the separate insecure-TLS consent."""
+
+    setUp = DebianRegistryAndControllerTests.setUp
+
+    def _insecure_ticket(self) -> str:
+        stored = vpn_store.store_submission(
+            self.state_dir,
+            {'input_mode': 'fields', 'nodes': [{
+                'type': 'trojan', 'server': '8.8.8.8', 'port': 443, 'password': 'test-only-password',
+                'sni': 'vpn.example.com', 'skip-cert-verify': True,
+            }]},
+            allow_resolve=False,
+        )
+        self.assertIs(stored['summary']['normalization_required'], True)
+        return stored['configuration_id']
+
+    def _unbound(self, ticket):
+        return vpn_store.load_configuration(self.state_dir, ticket).bound_job is None
+
+    def test_create_first_check_requires_insecure_tls_ack_before_cloning(self):
+        artifacts.import_golden_template(self.state_dir, self.src_disk, self.src_efi)
+        ctrl = debian_engine.DebianController(self.state_dir, ROOT)
+        ticket = self._insecure_ticket()
+        with patch.object(artifacts, 'apfs_clone_file', side_effect=AssertionError('no clone before consent')):
+            for extra in ({'acknowledge_normalization': True}, {'acknowledge_normalization': True, 'acknowledge_insecure_tls': False}):
+                with self.subTest(extra=extra), self.assertRaises(debian_engine.DebianControllerError) as ctx:
+                    ctrl.create_vm(dict({'name': 'insecure-vm', 'cpus': 2, 'memory_gib': 4, 'vpn_configuration_id': ticket}, **extra))
+                self.assertEqual((ctx.exception.code, ctx.exception.status), ('insecure_tls_ack_required', 409))
+            with self.assertRaises(debian_engine.DebianControllerError) as ctx:
+                ctrl.create_vm({'name': 'insecure-vm', 'cpus': 2, 'memory_gib': 4, 'vpn_configuration_id': ticket,
+                                'acknowledge_insecure_tls': True})
+            self.assertEqual((ctx.exception.code, ctx.exception.status), ('normalization_ack_required', 409))
+            for bad in (1, 'true', None):
+                with self.subTest(bad=bad), self.assertRaises(debian_engine.DebianControllerError) as ctx:
+                    ctrl.create_vm({'name': 'insecure-vm', 'vpn_configuration_id': ticket,
+                                    'acknowledge_normalization': True, 'acknowledge_insecure_tls': bad})
+                self.assertEqual(ctx.exception.status, 400)
+        self.assertTrue(self._unbound(ticket))
+        self.assertEqual(dreg.load_debian_registry(self.state_dir)['vms'], {})
+        created = ctrl.create_vm({'name': 'insecure-vm', 'cpus': 2, 'memory_gib': 4, 'vpn_configuration_id': ticket,
+                                  'acknowledge_normalization': True, 'acknowledge_insecure_tls': True})['vm']
+        bundle = dreg.read_vpn_bundle(self.state_dir, created['vm_id'])
+        self.assertIs(bundle['mihomo_config']['proxies'][0]['skip-cert-verify'], True)
+        self.assertEqual(dreg.insecure_tls_vm_names(self.state_dir), ['insecure-vm'])
+
+    def test_create_second_check_under_publish_lock_also_requires_the_ack(self):
+        artifacts.import_golden_template(self.state_dir, self.src_disk, self.src_efi)
+        ticket = self._insecure_ticket()
+        real = dreg._check_vpn_normalization
+        calls = []
+
+        def first_passes(state_dir, configuration_id, vm_id, ack_norm, ack_insecure=False):
+            calls.append(ack_insecure)
+            if len(calls) == 1:
+                return None  # Simulate the pre-clone check being skipped; the publish check must still refuse.
+            return real(state_dir, configuration_id, vm_id, ack_norm, ack_insecure)
+
+        with patch.object(dreg, '_check_vpn_normalization', side_effect=first_passes):
+            with self.assertRaises(dreg.DebianRegistryError) as ctx:
+                dreg.create_debian_vm(self.state_dir, name='late-vm', cpus=2, memory_gib=4,
+                                      vpn_configuration_id=ticket, acknowledge_normalization=True)
+        self.assertEqual((ctx.exception.code, ctx.exception.status), ('insecure_tls_ack_required', 409))
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(self._unbound(ticket))
+        self.assertEqual(dreg.load_debian_registry(self.state_dir)['vms'], {})
+        self.assertEqual([p.name for p in dreg.vms_root(self.state_dir).iterdir()], [])
+
+    def test_bind_requires_insecure_tls_ack_and_lists_the_vm(self):
+        artifacts.import_golden_template(self.state_dir, self.src_disk, self.src_efi)
+        ctrl = debian_engine.DebianController(self.state_dir, ROOT)
+        ctrl.create_vm({'name': 'bind-vm', 'cpus': 2, 'memory_gib': 4})
+        ctrl.create_vm({'name': 'safe-vm', 'cpus': 2, 'memory_gib': 4, 'vpn_configuration_id': self._safe_ticket()})
+        ticket = self._insecure_ticket()
+        for body in ({'vpn_configuration_id': ticket}, {'vpn_configuration_id': ticket, 'acknowledge_normalization': True},
+                     {'vpn_configuration_id': ticket, 'acknowledge_normalization': True, 'acknowledge_insecure_tls': False}):
+            with self.subTest(body=sorted(body)), self.assertRaises(debian_engine.DebianControllerError) as ctx:
+                ctrl.bind_vpn('bind-vm', body)
+            self.assertEqual((ctx.exception.code, ctx.exception.status), ('insecure_tls_ack_required', 409))
+            self.assertTrue(self._unbound(ticket))
+        with self.assertRaises(debian_engine.DebianControllerError) as ctx:
+            ctrl.bind_vpn('bind-vm', {'vpn_configuration_id': ticket, 'acknowledge_normalization': True,
+                                      'acknowledge_insecure_tls': 'true'})
+        self.assertEqual(ctx.exception.status, 400)
+        self.assertEqual(dreg.insecure_tls_vm_names(self.state_dir), [])
+        res = ctrl.bind_vpn('bind-vm', {'vpn_configuration_id': ticket, 'acknowledge_normalization': True,
+                                        'acknowledge_insecure_tls': True})
+        self.assertTrue(res['ok'])
+        self.assertIn(vpn_store._INSECURE_TLS_WARNING, res['vpn_summary']['warnings'])
+        self.assertEqual(dreg.insecure_tls_vm_names(self.state_dir), ['bind-vm'])
+
+    def _safe_ticket(self):
+        return DebianRegistryAndControllerTests._issue_vpn_ticket(self)
+
+
 if __name__ == '__main__':
     unittest.main()

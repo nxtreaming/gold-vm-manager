@@ -1257,7 +1257,8 @@ class DebianController:
         raise DebianControllerError('不支持的母镜像准备模式（仅支持 import 或 ensure-tools）')
 
     def create_vm(self, payload: dict, *, existing_other_names: set[str] | None = None) -> dict:
-        allowed = {'name', 'cpus', 'memory_gib', 'vpn_configuration_id', 'acknowledge_normalization'}
+        allowed = {'name', 'cpus', 'memory_gib', 'vpn_configuration_id', 'acknowledge_normalization',
+                   'acknowledge_insecure_tls'}
         if type(payload) is not dict or set(payload) - allowed:
             raise DebianControllerError('新建 Debian VM 请求格式错误')
         name = payload.get('name')
@@ -1265,10 +1266,13 @@ class DebianController:
         memory_gib = payload.get('memory_gib', 4)
         vpn_id = payload.get('vpn_configuration_id')
         ack_norm = payload.get('acknowledge_normalization', False)
+        ack_insecure = payload.get('acknowledge_insecure_tls', False)
         if vpn_id is not None and type(vpn_id) is not str:
             raise DebianControllerError('VPN 配置票据格式无效')
         if type(ack_norm) is not bool:
             raise DebianControllerError('规范化确认参数格式无效')
+        if type(ack_insecure) is not bool:
+            raise DebianControllerError('关闭证书校验的确认参数格式无效')
         try:
             registry.validate_name(name)
         except ValueError as exc:
@@ -1288,6 +1292,7 @@ class DebianController:
                     memory_gib=memory_gib,
                     vpn_configuration_id=vpn_id,
                     acknowledge_normalization=ack_norm,
+                    acknowledge_insecure_tls=ack_insecure,
                     existing_other_names=existing_other_names,
                     source_dir=self.source_dir,
                 )
@@ -1303,11 +1308,14 @@ class DebianController:
 
     def bind_vpn(self, name: str, payload: dict) -> dict:
         if (type(payload) is not dict
-                or not {'vpn_configuration_id'} <= set(payload) <= {'vpn_configuration_id', 'acknowledge_normalization'}
+                or not {'vpn_configuration_id'} <= set(payload) <= {'vpn_configuration_id', 'acknowledge_normalization',
+                                                                    'acknowledge_insecure_tls'}
                 or type(payload['vpn_configuration_id']) is not str
-                or type(payload.get('acknowledge_normalization', False)) is not bool):
+                or type(payload.get('acknowledge_normalization', False)) is not bool
+                or type(payload.get('acknowledge_insecure_tls', False)) is not bool):
             raise DebianControllerError('绑定 VPN 节点请求格式错误')
         ack_norm = payload.get('acknowledge_normalization', False) is True
+        ack_insecure = payload.get('acknowledge_insecure_tls', False) is True
 
         with self.lock:
             entry = self._require_entry(name)
@@ -1325,6 +1333,7 @@ class DebianController:
                     name,
                     payload['vpn_configuration_id'],
                     acknowledge_normalization=ack_norm,
+                    acknowledge_insecure_tls=ack_insecure,
                 )
             except dreg.DebianRegistryError as exc:
                 raise DebianControllerError(str(exc), exc.code, exc.status) from None

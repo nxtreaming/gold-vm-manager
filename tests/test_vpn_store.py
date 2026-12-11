@@ -876,5 +876,124 @@ class StoreTests(unittest.TestCase):
         mutate_and_resign(lambda r: r['private_config'].__setitem__('rules', ['MATCH,PROXY']))
 
 
+def _js_string(literal):
+    """Decode one single- or double-quoted JS string literal (only simple escapes are used)."""
+    body = literal[1:-1]
+    out, i = [], 0
+    while i < len(body):
+        if body[i] == '\\':
+            nxt = body[i + 1]
+            out.append({'n': '\n', 't': '\t'}.get(nxt, nxt))
+            i += 2
+        else:
+            out.append(body[i])
+            i += 1
+    return ''.join(out)
+
+
+def _js_warning_table(relative):
+    """Extract the keys of `const WARNINGS = { ... };` and the INSECURE_TLS_WARNING constant."""
+    import re
+    source = (Path(__file__).resolve().parents[1] / relative).read_text(encoding='utf-8')
+    start = source.index('const WARNINGS = {')
+    end = source.index('\n  };', start)
+    block = source[start + len('const WARNINGS = {'):end]
+    literal = r"""('(?:[^'\\\n]|\\.)*'|"(?:[^"\\\n]|\\.)*")"""
+    keys = [_js_string(m.group(1)) for m in re.finditer(r'^\s*' + literal + r'\s*:', block, re.M)]
+    entries = [line for line in block.splitlines() if line.strip()]
+    constant = re.search(r'const INSECURE_TLS_WARNING = ' + literal + ';', source)
+    return keys, len(entries), _js_string(constant.group(1)) if constant else None
+
+
+class PLAN009InsecureTLSStoreTests(unittest.TestCase):
+    """PLAN_009: warning allowlist, two-way consistency, and re-consent when reusing a VM's nodes."""
+
+    # Reuse the StoreTests fixture helpers without re-running its test methods.
+    setUp = StoreTests.setUp
+    cleanup_owned = StoreTests.cleanup_owned
+    start_patch = StoreTests.start_patch
+    submit = StoreTests.submit
+    assert_redacted = StoreTests.assert_redacted
+    reject = StoreTests.reject
+    read = StoreTests.read
+    claim = StoreTests.claim
+
+    def insecure_payload(self, **overrides):
+        return payload(**dict({'skip-cert-verify': True}, **overrides))
+
+    def test_js_translation_keys_exactly_match_the_python_allowlist(self):
+        from vpn_config import _INSECURE_TLS_WARNING
+        for relative in ('static/preinstall.js', 'static/debian.js'):
+            with self.subTest(file=relative):
+                keys, entries, constant = _js_warning_table(relative)
+                self.assertEqual(len(keys), entries, 'every WARNINGS line must be a parsable literal key')
+                self.assertEqual(len(keys), len(set(keys)))
+                self.assertEqual(set(keys), set(store._SAFE_WARNINGS))
+                self.assertEqual(constant, _INSECURE_TLS_WARNING)
+                self.assertIn("node's password/UUID", constant)
+
+    def test_insecure_ticket_round_trips_with_its_warning(self):
+        from vpn_config import _INSECURE_TLS_WARNING
+        self.assertIn(_INSECURE_TLS_WARNING, store._SAFE_WARNINGS)
+        result = self.submit(self.insecure_payload())
+        self.assertIn(_INSECURE_TLS_WARNING, result['summary']['warnings'])
+        self.assertIs(result['summary']['normalization_required'], True)
+        saved = self.read(now=NOW)
+        self.assertIs(saved.private_config['proxies'][0]['skip-cert-verify'], True)
+        self.assertTrue(store.insecure_tls_required(saved))
+        self.submit()
+        self.assertFalse(store.insecure_tls_required(self.read(now=NOW)))
+
+    def test_summary_warning_must_match_the_replay_in_both_directions(self):
+        from vpn_config import _INSECURE_TLS_WARNING
+        def resign(record):
+            record['digest'] = store._digest(record['private_config'], record['endpoints'])
+            record['record_digest'] = store._record_digest(record)
+            self.path.write_bytes(store._json_bytes(record))
+        # Direction 1: the nodes disable verification but the summary hides the warning.
+        self.submit(self.insecure_payload())
+        valid = json.loads(self.path.read_bytes())
+        hidden = [w for w in valid['summary']['warnings'] if w != _INSECURE_TLS_WARNING]
+        resign(dict(copy.deepcopy(valid), summary=dict(valid['summary'], warnings=hidden)))
+        self.reject(self.read, now=NOW)
+        self.reject(self.claim, now=NOW)
+        # Direction 2: the summary claims the warning but no node disables verification.
+        self.submit()
+        valid = json.loads(self.path.read_bytes())
+        claimed = sorted(set(valid['summary']['warnings']) | {_INSECURE_TLS_WARNING})
+        resign(dict(copy.deepcopy(valid), summary=dict(valid['summary'], warnings=claimed, normalization_required=True)))
+        self.reject(self.read, now=NOW)
+        self.reject(self.claim, now=NOW)
+        # Consistent same-user rewrite (nodes + summary changed together) still loads: this is a
+        # consistency check, not authentication against a same-UID writer (see _record_digest).
+        self.submit()
+        valid = json.loads(self.path.read_bytes())
+        record = copy.deepcopy(valid)
+        record['private_config']['proxies'][0]['skip-cert-verify'] = True
+        record['summary'] = dict(valid['summary'], warnings=sorted(set(valid['summary']['warnings']) | {_INSECURE_TLS_WARNING}),
+                                 normalization_required=True)
+        resign(record)
+        self.assertTrue(store.insecure_tls_required(self.read(now=NOW)))
+
+    def test_reusing_a_vms_insecure_nodes_requires_consent_again(self):
+        from vpn_config import _INSECURE_TLS_WARNING
+        self.submit(self.insecure_payload())
+        original = self.read(now=NOW)
+        later = NOW + 2 * store.MAX_AGE_SECONDS
+        reissued = store.store_saved(self.state, copy.deepcopy(original.private_config), list(original.endpoints), now=later)
+        # Name/pin/chain notices are cleared as before; the certificate risk is kept.
+        self.assertEqual(reissued['summary']['warnings'], [_INSECURE_TLS_WARNING])
+        self.assertIs(reissued['summary']['normalization_required'], True)
+        copied = store.load_configuration(self.state, reissued['configuration_id'], now=later)
+        self.assertTrue(store.insecure_tls_required(copied))
+        self.assertEqual(copied.private_config, original.private_config)
+        # A safe VM's nodes are still reissued with no warnings at all.
+        self.submit()
+        safe = self.read(now=NOW)
+        plain = store.store_saved(self.state, safe.private_config, list(safe.endpoints), now=NOW)
+        self.assertEqual(plain['summary']['warnings'], [])
+        self.assertIs(plain['summary']['normalization_required'], False)
+
+
 if __name__ == '__main__':
     unittest.main()

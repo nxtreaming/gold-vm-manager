@@ -210,6 +210,17 @@ _CHAIN_PLAINTEXT_HOP_WARNING = (
     'Chained SOCKS5/HTTP exit nodes without TLS send credentials and target '
     'hosts unencrypted from the upstream proxy to the exit server.'
 )
+# PLAN_009: fixed risk notice for an explicit skip-cert-verify: true. The UI
+# translation tables in static/preinstall.js and static/debian.js must use this
+# exact text as their key (tests compare them); note the ASCII apostrophe.
+_INSECURE_TLS_WARNING = (
+    'TLS certificate verification is disabled (skip-cert-verify: true) for at '
+    'least one node. Anyone on the network path to that node can impersonate '
+    "it, capture the node's password/UUID, see every destination (domain/IP) "
+    'you visit, read or modify all non-HTTPS traffic, and change your exit IP. '
+    'Prefer a certificate that can be verified; certificate fingerprint '
+    'pinning is safer than disabling verification.'
+)
 _DANGEROUS_KEYS = {
     'script', 'scripts', 'proxy-providers', 'rule-providers', 'providers',
     'use', 'url', 'path', 'file', 'external-ui', 'external-ui-url',
@@ -324,14 +335,20 @@ def _validate_fingerprint(value):
     return value
 
 
-def _tls(raw, node, key, default_name):
-    if _boolean(raw, 'skip-cert-verify', False) or _boolean(raw, 'disable-sni', False):
+def _tls(raw, node, key, default_name, warnings):
+    # Each flag is type-checked on its own. disable-sni stays rejected; an
+    # explicit skip-cert-verify: true is kept as submitted and always carries
+    # the fixed risk warning, so it can never pass without explicit consent.
+    insecure = _boolean(raw, 'skip-cert-verify', False)
+    if _boolean(raw, 'disable-sni', False):
         _fail('Insecure TLS or disabled SNI is not supported')
     servername = raw.get(key, default_name)
     if not _hostname(servername):
         _public_ipv4(servername)
     node[key] = servername
-    node['skip-cert-verify'] = False
+    node['skip-cert-verify'] = insecure
+    if insecure:
+        warnings.add(_INSECURE_TLS_WARNING)
     if 'alpn' in raw:
         node['alpn'] = _validate_alpn(raw['alpn'])
     if 'client-fingerprint' in raw:
@@ -368,7 +385,9 @@ def _chain_only_static(raw):
     """Static validation for exit-only SOCKS5/HTTP nodes (runs in Phase 1 before any DNS)."""
     kind = raw['type']
     tls_enabled = _boolean(raw, 'tls', False)
-    if _boolean(raw, 'skip-cert-verify', False):
+    insecure = _boolean(raw, 'skip-cert-verify', False)
+    if insecure and not tls_enabled:
+        # Fail closed: never silently drop a security option that has no effect.
         _fail('Insecure TLS or disabled SNI is not supported')
     has_user = 'username' in raw
     has_pass = 'password' in raw
@@ -391,14 +410,14 @@ def _chain_only_static(raw):
             ipaddress.IPv4Address(raw_server)
         except ValueError:
             _fail('SOCKS5 TLS requires a literal public IPv4 server address')
-    return tls_enabled, username, password
+    return tls_enabled, username, password, insecure
 
 
 def _anytls_static(raw):
     """Static validation for AnyTLS nodes (runs in Phase 1 before any DNS)."""
     password = _text(raw.get('password'))
-    if _boolean(raw, 'skip-cert-verify', False):
-        _fail('Insecure TLS or disabled SNI is not supported')
+    # Type check only; an explicit true is kept and warned about by _tls.
+    _boolean(raw, 'skip-cert-verify', False)
     if 'sni' in raw:
         sni = raw['sni']
         if not _hostname(sni):
@@ -441,6 +460,10 @@ def _plan_chain(raw_nodes, warnings):
             udp = _boolean(raw, 'udp', True)
             if kind == 'anytls':
                 anytls_specs[index] = _anytls_static(raw)
+            if kind == 'vless' and 'reality-opts' in raw and _boolean(raw, 'skip-cert-verify', False):
+                # Reality authenticates with its own public key; how Mihomo treats
+                # skip-cert-verify there is not reviewed, so keep rejecting it.
+                _fail('VLESS Reality does not support skip-cert-verify: true')
         types[index] = kind
         udps[index] = udp
         if 'name' in raw:
@@ -513,16 +536,18 @@ def _node(raw, index, upstream_index, udp, chain_only_spec, anytls_spec, resolve
             'port': port, 'udp': udp}
     transports = ['udp'] if kind in ('tuic', 'hysteria2') else ['tcp']
     if kind in CHAIN_ONLY_TYPES:
-        tls_enabled, username, password = chain_only_spec
+        tls_enabled, username, password, insecure = chain_only_spec
         node['tls'] = tls_enabled
         if username is not None:
             node['username'] = username
             node['password'] = password
         if tls_enabled:
             if kind == 'http':
-                _tls(raw, node, 'sni', default_name)
+                _tls(raw, node, 'sni', default_name, warnings)
             else:
-                node['skip-cert-verify'] = False
+                node['skip-cert-verify'] = insecure
+                if insecure:
+                    warnings.add(_INSECURE_TLS_WARNING)
         else:
             warnings.add(_CHAIN_PLAINTEXT_HOP_WARNING)
     elif kind == 'ss':
@@ -532,7 +557,7 @@ def _node(raw, index, upstream_index, udp, chain_only_spec, anytls_spec, resolve
         if node['udp']:
             transports.append('udp')
     else:
-        _tls(raw, node, 'servername' if kind == 'vless' else 'sni', default_name)
+        _tls(raw, node, 'servername' if kind == 'vless' else 'sni', default_name, warnings)
     if kind in ('tuic', 'vless'):
         node['uuid'] = _identity(raw.get('uuid'))
     if kind in ('tuic', 'trojan', 'hysteria2'):
@@ -569,6 +594,8 @@ def _node(raw, index, upstream_index, udp, chain_only_spec, anytls_spec, resolve
                     _fail('Unsupported VLESS packet encoding')
                 node['packet-encoding'] = 'xudp'
             if 'reality-opts' in raw:
+                if node['skip-cert-verify'] is not False:  # Unreachable after _plan_chain; defense-in-depth.
+                    _fail('VLESS Reality does not support skip-cert-verify: true')
                 reality = raw['reality-opts']
                 if type(reality) is not dict or set(reality) != {'public-key', 'short-id'}:
                     _fail('VLESS Reality requires an explicit public key and short ID')

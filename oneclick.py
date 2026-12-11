@@ -44,9 +44,12 @@ MODE = 'preinstall'
 ID = re.compile(r'[0-9a-f]{32}\Z')
 ACTIVE = lifecycle.PREINSTALL_ACTIVE
 ACKS = ('acknowledge_preinstall', 'acknowledge_network_policy')
+# PLAN_009: acknowledge_insecure_tls is a separate literal consent, required
+# only when the ticket disables TLS certificate verification (skip-cert-verify).
+INSECURE_TLS_ACK = 'acknowledge_insecure_tls'
 KEYS = frozenset(('name', 'cpu', 'memory_gib', 'disk_gib', 'ipsw', 'vpn_configuration_id',
-                  'download_loopback_proxy', 'acknowledge_normalization', 'defer_vpn') + ACKS)
-RESUME_KEYS = frozenset(('job_id', 'vpn_configuration_id', 'acknowledge_normalization') + ACKS[1:])
+                  'download_loopback_proxy', 'acknowledge_normalization', INSECURE_TLS_ACK, 'defer_vpn') + ACKS)
+RESUME_KEYS = frozenset(('job_id', 'vpn_configuration_id', 'acknowledge_normalization', INSECURE_TLS_ACK) + ACKS[1:])
 PAUSE_PHASE = 'awaiting_vpn_configuration'
 RESUME_QUEUED = 'vpn_resume_queued'
 MIB = 1024 ** 2
@@ -235,6 +238,14 @@ def _need(value, code):
         raise OneClickError(code)
 
 
+def _require_vpn_consent(stored, details):
+    """Every gate: separate insecure-TLS consent, then the generic normalization consent."""
+    _need(not vpn_store.insecure_tls_required(stored) or details.get(INSECURE_TLS_ACK) is True,
+          'explicit-insecure-tls-consent-required')
+    _need(not stored.summary['normalization_required'] or details.get('acknowledge_normalization') is True,
+          'explicit-normalization-consent-required')
+
+
 def _now():
     return datetime.now(timezone.utc).isoformat()
 
@@ -306,11 +317,13 @@ def validated_request(payload, known_names, *, host_cpu=None, host_memory=64):
     _need(type(defer) is bool, 'invalid-defer-vpn-choice')
     if defer:
         _need(d.get(ACKS[0]) is True and not any(k in d for k in ACKS[1:] +
-              ('vpn_configuration_id', 'acknowledge_normalization')), 'exclusive-deferred-preinstall-consent-required')
+              ('vpn_configuration_id', 'acknowledge_normalization', INSECURE_TLS_ACK)),
+              'exclusive-deferred-preinstall-consent-required')
     else:
         _need(all(d.get(k) is True for k in ACKS), 'explicit-preinstall-consent-required')
     _need(not any(_name_key(n) == _name_key(d['name']) for n in set(known_names) | set(registry.LEGACY_NAMES)), 'fresh-name-required')
     _need(type(d.get('acknowledge_normalization', False)) is bool, 'invalid-normalization-consent')
+    _need(type(d.get(INSECURE_TLS_ACK, False)) is bool, 'invalid-insecure-tls-consent')
     for key, low, high, default in (
             ('cpu', 2, host_cpu or os.cpu_count() or 2, 2),
             ('memory_gib', 4, host_memory, 4),
@@ -401,8 +414,7 @@ def start(payload, *, state_dir=None, tart_home=None):
     if not defer:
         stored = vpn_store.load_configuration(state, d['vpn_configuration_id'])
         _need(stored.bound_job is None, 'configuration-already-bound')
-        _need(not stored.summary['normalization_required'] or d.get('acknowledge_normalization') is True,
-              'explicit-normalization-consent-required')
+        _require_vpn_consent(stored, d)
     fd = os.open(str(registry.safe_path(state / 'build.lock', False)), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     try:
         _lock(fd, state)
@@ -523,6 +535,7 @@ def _deferred_checkpoint(c, record, current):
 def _resume_fields(payload):
     _need(type(payload) is dict and not set(payload) - RESUME_KEYS and all(payload.get(k) is True for k in ACKS[1:])
           and type(payload.get('acknowledge_normalization', False)) is bool
+          and type(payload.get(INSECURE_TLS_ACK, False)) is bool
           and all(type(payload.get(k)) is str and ID.fullmatch(payload[k]) for k in ('job_id', 'vpn_configuration_id')),
           'explicit-vpn-resume-consent-required')
     return dict(payload)
@@ -548,8 +561,7 @@ def resume(payload, *, state_dir=None, tart_home=None):
         _need(not os.path.lexists(marker), 'vpn-resume-already-requested')
         stored = vpn_store.load_configuration(c.state, details['vpn_configuration_id'])
         _need(stored.bound_job is None, 'configuration-already-bound')
-        _need(not stored.summary['normalization_required'] or details.get('acknowledge_normalization') is True,
-              'explicit-normalization-consent-required')
+        _require_vpn_consent(stored, details)
         vpn_store.claim_configuration(c.state, details['vpn_configuration_id'], c.job_id)
         registry.write_private(marker, details)
         result = _job_update(c, RESUME_QUEUED, '已接收 VPN 配置；重新核验同一暂存盘，不再恢复系统或下载。',
@@ -1213,8 +1225,7 @@ def execute(context, *, services=None):
         if not defer:
             stored = vpn_store.load_configuration(c.state, d['vpn_configuration_id'], job_id=c.job_id)
             _need(stored.bound_job == c.job_id, 'unclaimed-vpn-configuration')
-            _need(not stored.summary['normalization_required'] or d.get('acknowledge_normalization') is True,
-                  'explicit-normalization-consent-required')
+            _require_vpn_consent(stored, d)
         known = (names_on_disk(c.tart_home) | set(registry.load_registry(c.state / 'registry.json')['vms'])
                  | lifecycle.debian_vm_names(c.state))
         checked = validated_request({k: v for k, v in d.items() if k in KEYS}, known, host_memory=_host_memory())
@@ -1263,6 +1274,8 @@ def execute_resume(context, *, services=None):
         stored = vpn_store.load_configuration(c.state, details['vpn_configuration_id'], job_id=c.job_id)
         _need(stored.bound_job == c.job_id and (not stored.summary['normalization_required']
               or details.get('acknowledge_normalization') is True), 'unconfirmed-vpn-resume-configuration')
+        _need(not vpn_store.insecure_tls_required(stored) or details.get(INSECURE_TLS_ACK) is True,
+              'explicit-insecure-tls-consent-required')
         update('resuming_vpn', '正在复核用于此 VM 的配置和同一批已审查材料；不重新恢复系统或重新下载。')
         service.load_deferred_materials(checkpoint['materials'])
         _require_detached(c.stage / 'disk.img')

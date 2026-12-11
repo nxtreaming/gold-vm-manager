@@ -186,10 +186,15 @@ class FieldContractTests(unittest.TestCase):
             self.assertInvalid(node('tuic', **{'reduce-rtt': value}))
             self.assertInvalid(node('tuic', **{'disable-sni': value}))
 
-    def test_no_insecure_tls_or_disabled_sni(self):
+    def test_insecure_tls_requires_warning_and_disabled_sni_stays_rejected(self):
+        # PLAN_009 (old -> new expectation, see plan §6.1): skip-cert-verify: true used to be
+        # rejected; it is now kept as submitted and always carries the fixed risk warning.
         for kind in ('tuic', 'trojan', 'vless', 'hysteria2', 'anytls'):
             with self.subTest(kind=kind):
-                self.assertInvalid(node(kind, **{'skip-cert-verify': True}), 'Insecure TLS')
+                insecure = fields(node(kind, **{'skip-cert-verify': True}))
+                self.assertIs(insecure.private_config['proxies'][0]['skip-cert-verify'], True)
+                self.assertIn(vpn._INSECURE_TLS_WARNING, insecure.summary['warnings'])
+                self.assertIs(insecure.summary['normalization_required'], True)
                 self.assertFalse(fields(node(kind)).private_config['proxies'][0]['skip-cert-verify'])
         self.assertInvalid(node('tuic', **{'disable-sni': True}), 'Insecure TLS')
 
@@ -938,8 +943,9 @@ class ProxyChainTests(unittest.TestCase):
             self._socks5('Entry', tls=True, udp=True),
             self._http('Entry', udp=True),
             self._socks5('Entry', **{'skip-cert-verify': True}),
-            self._socks5('Entry', tls=True, **{'skip-cert-verify': True}),
-            self._http('Entry', tls=True, sni='x.example.com', **{'skip-cert-verify': True}),
+            # PLAN_009: socks5/http with tls: true and skip-cert-verify: true are now accepted
+            # with the risk warning (asserted in PLAN009InsecureTLSTests); without TLS they stay rejected.
+            self._http('Entry', **{'skip-cert-verify': True}),
             self._http('Entry', tls=False, sni='x.example.com'),
             self._socks5('Entry', tls=True, server='exit.example.com'),
             self._socks5('Entry', username='only-user'),
@@ -1255,8 +1261,9 @@ class AnyTLSTests(unittest.TestCase):
         for val in (-1, 65, '0', True, False, None):
             cases.append((node('anytls', server='edge.example.com', **{'min-idle-session': val}), 'Proxy integer option is invalid'))
         cases.append((node('anytls', server='edge.example.com', **{'min-idle-session': 1.5}), 'unsupported value types'))
-        # T-05: insecure TLS, invalid SNI, ALPN, client-fingerprint, missing/bad password.
-        cases.append((node('anytls', server='edge.example.com', **{'skip-cert-verify': True}), 'Insecure TLS'))
+        # T-05: invalid TLS option types, invalid SNI, ALPN, client-fingerprint, missing/bad password.
+        # PLAN_009: an explicit skip-cert-verify: true is no longer a phase-1 rejection; it is
+        # accepted with the risk warning (PLAN009InsecureTLSTests). Wrong types still fail here.
         for val in ('false', 0):
             cases.append((node('anytls', server='edge.example.com', **{'skip-cert-verify': val}), 'Proxy boolean option has invalid type'))
         for val in (True, False):
@@ -1552,6 +1559,175 @@ class AnyTLSTests(unittest.TestCase):
                 res = fields(*nodes)
                 actual_sha = hashlib.sha256(res.private_json.encode('utf-8')).hexdigest()
                 self.assertEqual(actual_sha, expected_sha)
+
+
+class PLAN009InsecureTLSTests(unittest.TestCase):
+    """PLAN_009: explicit skip-cert-verify: true needs a fixed warning; every other guard stays."""
+
+    # sha256 of {private_json, endpoints, summary} computed with the unmodified
+    # 89ac6e4 parser: default (absent/false) output must stay byte-identical.
+    DEFAULT_OUTPUT_SHA256 = {
+        'anytls-absent': '63b7dbd7826d9d8fc54f66618e8f6de446680255490e90d2891a67df2fc6a216',
+        'anytls-false': '63b7dbd7826d9d8fc54f66618e8f6de446680255490e90d2891a67df2fc6a216',
+        'http-tlsFalse-False': '435c26c612884ba4b700952b030f64b74048b8abe6cbbba4a59c9e685b808b0e',
+        'http-tlsFalse-absent': '435c26c612884ba4b700952b030f64b74048b8abe6cbbba4a59c9e685b808b0e',
+        'http-tlsTrue-False': '495359e0ce2156c2dd05f4b57bb5b2dd79a0b905dd34d597bd8c232a2d4deeb0',
+        'http-tlsTrue-absent': '495359e0ce2156c2dd05f4b57bb5b2dd79a0b905dd34d597bd8c232a2d4deeb0',
+        'hysteria2-absent': '374254990849491e3ee5e894df6aad3d266fe54a233fe078d70834b73ea59557',
+        'hysteria2-false': '374254990849491e3ee5e894df6aad3d266fe54a233fe078d70834b73ea59557',
+        'socks5-tlsFalse-False': 'c54e6eb3d9b40c5e3b3a7a2001b977e1c06a558c058460c4a87f475b7e3d4d25',
+        'socks5-tlsFalse-absent': 'c54e6eb3d9b40c5e3b3a7a2001b977e1c06a558c058460c4a87f475b7e3d4d25',
+        'socks5-tlsTrue-False': 'c2ac141a33b3d118be2545a1e80d1cbd1114d568a1957c365e43c16ad49b94e0',
+        'socks5-tlsTrue-absent': 'c2ac141a33b3d118be2545a1e80d1cbd1114d568a1957c365e43c16ad49b94e0',
+        'ss-absent': 'e05db94ab14c91593f6e47f7c9887b33a75758f579d7ff9ef8662f179f92bcfd',
+        'trojan-absent': '64d8c87caf0a4187c0e75cd8336c4c98fe275ced1fd6d364d3cc5ca77ed0e1bd',
+        'trojan-false': '64d8c87caf0a4187c0e75cd8336c4c98fe275ced1fd6d364d3cc5ca77ed0e1bd',
+        'tuic-absent': '2be5bfd7750d44a1bb0056f41df111bac8da6c8c7d97caafd4acefe910fa2abe',
+        'tuic-disable-sni-false': '2be5bfd7750d44a1bb0056f41df111bac8da6c8c7d97caafd4acefe910fa2abe',
+        'tuic-false': '2be5bfd7750d44a1bb0056f41df111bac8da6c8c7d97caafd4acefe910fa2abe',
+        'vless-absent': '57bf24ae8b0699c59f5ddd60e5661dd13d442eeb9d87ec93c8be883165dcf85a',
+        'vless-false': '57bf24ae8b0699c59f5ddd60e5661dd13d442eeb9d87ec93c8be883165dcf85a',
+        'vless-reality': 'f9abe0d56bc37a338d02f211ec2d00d9eab3d1f1479a00bc0c014e470c530663',
+        'vless-reality-false': '3a55689fa8beb9a4004e197886dcb4c2174a8b477b02f92e67f79541f8ba82b7',
+    }
+
+    @staticmethod
+    def _default_cases():
+        cases = {}
+        for kind in ('anytls', 'hysteria2', 'ss', 'trojan', 'tuic', 'vless'):
+            cases[kind + '-absent'] = [node(kind)]
+            if kind != 'ss':
+                cases[kind + '-false'] = [node(kind, **{'skip-cert-verify': False})]
+        cases['tuic-disable-sni-false'] = [node('tuic', **{'disable-sni': False, 'skip-cert-verify': False})]
+        cases['vless-reality'] = [node('vless', flow='xtls-rprx-vision',
+                                       **{'reality-opts': {'public-key': DUMMY_KEY, 'short-id': '0a'}})]
+        cases['vless-reality-false'] = [node('vless', **{'skip-cert-verify': False,
+                                                         'reality-opts': {'public-key': DUMMY_KEY, 'short-id': ''}})]
+        entry = node('vless', name='E')
+        for tls in (False, True):
+            for skip in ('absent', False):
+                extra = {} if skip == 'absent' else {'skip-cert-verify': False}
+                cases[f'socks5-tls{tls}-{skip}'] = [entry, dict({'type': 'socks5', 'server': '1.1.1.2', 'port': 1080,
+                                                                  'dialer-proxy': 'E', 'tls': tls}, **extra)]
+                http = dict({'type': 'http', 'server': '1.1.1.3', 'port': 8080, 'dialer-proxy': 'E', 'tls': tls}, **extra)
+                if tls:
+                    http['sni'] = 'exit.example.com'
+                cases[f'http-tls{tls}-{skip}'] = [entry, http]
+        return cases
+
+    def test_default_output_is_byte_identical_to_the_previous_release(self):
+        import hashlib
+        cases = self._default_cases()
+        self.assertEqual(sorted(cases), sorted(self.DEFAULT_OUTPUT_SHA256))
+        for name, nodes in cases.items():
+            with self.subTest(case=name):
+                result = fields(*nodes)
+                blob = json.dumps({'private': result.private_json, 'endpoints': result.endpoints,
+                                   'summary': result.summary}, sort_keys=True).encode()
+                self.assertEqual(hashlib.sha256(blob).hexdigest(), self.DEFAULT_OUTPUT_SHA256[name])
+                self.assertNotIn(vpn._INSECURE_TLS_WARNING, result.summary['warnings'])
+
+    def test_warning_text_names_every_reviewed_risk(self):
+        text = vpn._INSECURE_TLS_WARNING
+        for phrase in ('skip-cert-verify: true', 'impersonate', "node's password/UUID", 'every destination (domain/IP)',
+                       'read or modify all non-HTTPS traffic', 'exit IP', 'certificate fingerprint pinning'):
+            self.assertIn(phrase, text)
+        self.assertNotIn(text, vpn._WARNINGS.values())
+
+    def test_explicit_true_is_kept_with_warning_and_same_endpoints(self):
+        for kind in ('anytls', 'hysteria2', 'trojan', 'tuic', 'vless'):
+            with self.subTest(kind=kind):
+                safe = fields(node(kind, **{'skip-cert-verify': False}))
+                insecure = fields(node(kind, **{'skip-cert-verify': True}))
+                self.assertEqual(insecure.endpoints, safe.endpoints)
+                self.assertEqual(insecure.summary['warnings'], [vpn._INSECURE_TLS_WARNING])
+                self.assertIs(insecure.summary['normalization_required'], True)
+                expected = copy.deepcopy(safe.private_config)
+                expected['proxies'][0]['skip-cert-verify'] = True
+                self.assertEqual(insecure.private_config, expected)
+                # Replay of the stored output reproduces it and the warning (store consistency check).
+                replay = fields(*insecure.private_config['proxies'])
+                self.assertEqual(replay.private_json, insecure.private_json)
+                self.assertIn(vpn._INSECURE_TLS_WARNING, replay.summary['warnings'])
+        tuic = fields(node('tuic', **{'skip-cert-verify': True})).private_config['proxies'][0]
+        self.assertIs(tuic['disable-sni'], False)
+
+    def test_tls_chained_exits_keep_explicit_true_with_warning(self):
+        entry = node('vless', name='E')
+        socks = fields(entry, {'type': 'socks5', 'server': '1.1.1.2', 'port': 1080, 'dialer-proxy': 'E',
+                               'tls': True, 'skip-cert-verify': True})
+        http = fields(entry, {'type': 'http', 'server': '1.1.1.3', 'port': 8080, 'dialer-proxy': 'E',
+                              'tls': True, 'sni': 'exit.example.com', 'skip-cert-verify': True})
+        for result in (socks, http):
+            exit_node = result.private_config['proxies'][1]
+            self.assertIs(exit_node['tls'], True)
+            self.assertIs(exit_node['skip-cert-verify'], True)
+            self.assertIn(vpn._INSECURE_TLS_WARNING, result.summary['warnings'])
+            self.assertEqual(result.endpoints, (('tcp', '8.8.8.8', 443),))
+            self.assertEqual(fields(*result.private_config['proxies']).private_json, result.private_json)
+
+    def test_other_guards_still_reject_even_with_explicit_consent_flag(self):
+        never = Mock(side_effect=AssertionError('static rejections must not resolve'))
+        entry = node('vless', name='E', server='entry.example.com')
+        static_cases = [
+            # No TLS on socks5/http: a skip-cert-verify: true would be silently meaningless (fail closed).
+            [entry, {'type': 'socks5', 'server': '1.1.1.2', 'port': 1080, 'dialer-proxy': 'E', 'skip-cert-verify': True}],
+            [entry, {'type': 'socks5', 'server': '1.1.1.2', 'port': 1080, 'dialer-proxy': 'E', 'tls': False,
+                     'skip-cert-verify': True}],
+            [entry, {'type': 'http', 'server': '1.1.1.3', 'port': 8080, 'dialer-proxy': 'E', 'skip-cert-verify': True}],
+            [entry, {'type': 'http', 'server': '1.1.1.3', 'port': 8080, 'dialer-proxy': 'E', 'tls': False,
+                     'skip-cert-verify': True}],
+            # VLESS Reality: behaviour of skip-cert-verify under Reality is not reviewed.
+            [node('vless', server='reality.example.com', **{'skip-cert-verify': True,
+                  'reality-opts': {'public-key': DUMMY_KEY, 'short-id': ''}})],
+        ]
+        for nodes in static_cases:
+            with self.subTest(nodes=nodes), self.assertRaises(vpn.VPNConfigurationError):
+                fields(*nodes, resolver=never)
+        never.assert_not_called()
+        with self.assertRaisesRegex(vpn.VPNConfigurationError, 'Reality'):
+            fields(node('vless', **{'skip-cert-verify': True, 'reality-opts': {'public-key': DUMMY_KEY, 'short-id': ''}}))
+        rejected = [
+            (node('tuic', **{'skip-cert-verify': True, 'disable-sni': True}), 'Insecure TLS or disabled SNI'),
+            (node('trojan', server='10.0.0.1', **{'skip-cert-verify': True}), 'globally routable'),
+            (node('trojan', server='192.168.1.1', **{'skip-cert-verify': True}), 'globally routable'),
+            (node('trojan', server='100.64.1.1', **{'skip-cert-verify': True}), 'globally routable'),
+            (node('trojan', port=53, **{'skip-cert-verify': True}), 'port 53'),
+            (node('trojan', **{'skip-cert-verify': True, 'ca': 'x'}), 'Scripts, providers'),
+            (node('trojan', **{'skip-cert-verify': True, 'fingerprint': 'aa'}), 'Unsupported proxy options'),
+        ]
+        for raw, message in rejected:
+            with self.subTest(raw=raw), self.assertRaises(vpn.VPNConfigurationError) as caught:
+                fields(raw)
+            self.assertIn(message, str(caught.exception))
+        for upload in ({'proxies': [node('trojan', **{'skip-cert-verify': True})], 'rule-providers': {}},
+                       {'proxies': [node('trojan', **{'skip-cert-verify': True})], 'script': {'code': 'x'}}):
+            with self.subTest(upload=sorted(upload)), self.assertRaises(vpn.VPNConfigurationError):
+                imported(upload)
+
+    def test_skip_cert_verify_must_be_a_real_boolean_everywhere(self):
+        entry = node('vless', name='E')
+        for value in ('true', 'yes', 'on', 1, 0, None, 'false'):
+            for raw in [node(kind, **{'skip-cert-verify': value}) for kind in ('anytls', 'hysteria2', 'trojan', 'tuic', 'vless')]:
+                with self.subTest(kind=raw['type'], value=value), self.assertRaisesRegex(
+                        vpn.VPNConfigurationError, 'invalid type'):
+                    fields(raw)
+            for exit_node in ({'type': 'socks5', 'server': '1.1.1.2', 'port': 1080, 'dialer-proxy': 'E', 'tls': True},
+                              {'type': 'http', 'server': '1.1.1.3', 'port': 8080, 'dialer-proxy': 'E', 'tls': True}):
+                with self.subTest(kind=exit_node['type'], value=value), self.assertRaisesRegex(
+                        vpn.VPNConfigurationError, 'invalid type'):
+                    fields(entry, dict(exit_node, **{'skip-cert-verify': value}))
+        for value in ('true', 1, None):
+            with self.subTest(disable_sni=value), self.assertRaisesRegex(vpn.VPNConfigurationError, 'invalid type'):
+                fields(node('tuic', **{'disable-sni': value}))
+
+    def test_yaml_upload_keeps_other_warnings_and_adds_the_risk_warning(self):
+        result = imported({'proxies': [node('hysteria2', name='self-signed', **{'skip-cert-verify': True})],
+                           'rules': ['MATCH,DIRECT']})
+        self.assertEqual(set(result.summary['warnings']), {vpn._INSECURE_TLS_WARNING, vpn._WARNINGS['rules'],
+                                                           vpn._NAME_WARNING})
+        self.assertEqual(result.summary['warnings'], sorted(result.summary['warnings']))
+        self.assertIs(result.private_config['proxies'][0]['skip-cert-verify'], True)
 
 
 if __name__ == '__main__':

@@ -107,6 +107,9 @@
     }
   }
 
+  // PLAN_009: exact text of vpn_config._INSECURE_TLS_WARNING (ASCII apostrophe; tests compare it).
+  const INSECURE_TLS_WARNING = "TLS certificate verification is disabled (skip-cert-verify: true) for at least one node. Anyone on the network path to that node can impersonate it, capture the node's password/UUID, see every destination (domain/IP) you visit, read or modify all non-HTTPS traffic, and change your exit IP. Prefer a certificate that can be verified; certificate fingerprint pinning is safer than disabling verification.";
+  const INSECURE_TLS_TEXT = '有节点关闭了证书校验（skip-cert-verify: true）。到该节点的网络链路上的任何中间人都可以冒充节点、截获节点密码/UUID、看到你访问的全部目标（域名/IP）、读取或篡改所有非 HTTPS 流量，并改变你的出口 IP。仅在服务商只提供自签证书、且你接受这些风险时使用；更安全的做法是请服务商提供可校验的证书，证书指纹钉扎也比关闭校验安全（本版本尚不支持钉扎）。';
   // Same translations as preinstall.js (not exported there).
   const WARNINGS = {
     'Uploaded routing rules were replaced by MATCH,PROXY.': '原路由规则将替换为固定的代理路由。',
@@ -119,6 +122,7 @@
     'Submitted node names were replaced by generated private identifiers.': '节点名称将替换为中性私有编号。',
     'Chained proxy dependencies were preserved; only entry nodes are allowed through the guest fence, PROXY selects chained exits first, and UDP is rejected when a chained exit disables UDP.': '已保留链式代理跳转关系：网络围栏仅放行入口节点，PROXY 选择器仅列出出口节点且优先使用首个链式出口；若落地节点不支持 UDP，客机内 UDP 流量将被直接拒绝。',
     'Chained SOCKS5/HTTP exit nodes without TLS send credentials and target hosts unencrypted from the upstream proxy to the exit server.': '未启用 TLS 的 SOCKS5/HTTP 落地节点将在中转服务器到落地服务器之间明文传输节点凭据与访问目标（客机到中转仍走加密隧道）。',
+    "TLS certificate verification is disabled (skip-cert-verify: true) for at least one node. Anyone on the network path to that node can impersonate it, capture the node's password/UUID, see every destination (domain/IP) you visit, read or modify all non-HTTPS traffic, and change your exit IP. Prefer a certificate that can be verified; certificate fingerprint pinning is safer than disabling verification.": INSECURE_TLS_TEXT,
   };
 
   // ---------- small helpers ----------
@@ -1170,12 +1174,22 @@
 
     const warnBox = el('div', 'write-warning');
     warnBox.hidden = true;
+    // PLAN_009: pinned first, with its own default-unchecked box.
+    const insecureBox = el('div', '');
+    insecureBox.hidden = true;
+    insecureBox.setAttribute('role', 'alert');
+    const insecureLabel = el('label', 'checkbox-label');
+    const insecureInput = el('input', '');
+    insecureInput.type = 'checkbox';
+    insecureLabel.append(insecureInput, el('span', '', '我已阅读上述风险，确认这些节点不校验证书'));
+    insecureBox.append(el('strong', '', '风险：此配置关闭了 TLS 证书校验'), el('p', '', INSECURE_TLS_TEXT), insecureLabel);
     const warnList = el('ul', '');
     const normLabel = el('label', 'checkbox-label');
     const normInput = el('input', '');
     normInput.type = 'checkbox';
     normLabel.append(normInput, el('span', '', '我知道这些设置会被替换，继续保存'));
-    warnBox.append(el('strong', '', '为了保证只走代理，下面这些设置会被替换：'), warnList, normLabel);
+    const warnHeading = el('strong', '', '为了保证只走代理，下面这些设置会被替换：');
+    warnBox.append(insecureBox, warnHeading, warnList, normLabel);
 
     const errorEl = el('p', 'form-error', '');
     errorEl.hidden = true;
@@ -1191,10 +1205,14 @@
 
     let pendingTicket = null;
     let pendingNormalization = false;
+    let pendingInsecureTls = false;
     function resetTicket() {
       pendingTicket = null;
       pendingNormalization = false;
+      pendingInsecureTls = false;
       warnBox.hidden = true;
+      insecureBox.hidden = true;
+      insecureInput.checked = false;
       normInput.checked = false;
       submitBtn.textContent = '检查并保存';
     }
@@ -1333,18 +1351,33 @@
           const warnings = validated.summary?.warnings || [];
           pendingTicket = validated.configuration_id;
           pendingNormalization = Boolean(validated.summary?.normalization_required);
+          pendingInsecureTls = Array.isArray(warnings) && warnings.includes(INSECURE_TLS_WARNING);
+          if (pendingInsecureTls) pendingNormalization = true;
           if (pendingNormalization && warnings.length) {
             warnList.replaceChildren();
             for (const w of warnings.slice(0, 32)) {
+              if (w === INSECURE_TLS_WARNING) continue; // Shown pinned above with its own checkbox.
               const translated = typeof w === 'string' && Object.hasOwn(WARNINGS, w) ? WARNINGS[w] : '另有固定策略变更，请重新核对配置文件。';
               warnList.append(el('li', '', translated));
             }
+            insecureBox.hidden = !pendingInsecureTls;
+            insecureInput.checked = false;
+            // With nothing else replaced, the dedicated box is the only consent shown.
+            const otherChanges = warnList.childElementCount > 0;
+            warnHeading.hidden = !otherChanges;
+            warnList.hidden = !otherChanges;
+            normLabel.hidden = !otherChanges;
             warnBox.hidden = false;
             submitBtn.textContent = '确认并保存';
             submitBtn.disabled = false;
             return;
           }
-        } else if (!normInput.checked) {
+        } else if (pendingInsecureTls && !insecureInput.checked) {
+          errorEl.textContent = '此配置关闭了证书校验：请先阅读风险说明并勾选单独的确认';
+          errorEl.hidden = false;
+          submitBtn.disabled = false;
+          return;
+        } else if (!normLabel.hidden && !normInput.checked) {
           errorEl.textContent = '请先勾选上面的确认';
           errorEl.hidden = false;
           submitBtn.disabled = false;
@@ -1354,6 +1387,7 @@
         const bindBody = pendingNormalization
           ? { vpn_configuration_id: ticket, acknowledge_normalization: true }
           : { vpn_configuration_id: ticket };
+        if (pendingInsecureTls) bindBody.acknowledge_insecure_tls = true;
         try {
           await req(`/api/debian/vms/${encodeURIComponent(vm.name)}/vpn`, 'POST', bindBody);
         } catch (bindErr) {

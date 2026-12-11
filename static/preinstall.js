@@ -11,6 +11,9 @@
   const SUMMARY_PROTOCOLS = [...PROTOCOLS, 'socks5', 'http'];
   const APPS = ['CCBaga-A.app', 'CCBaga-B.app', 'Clash Verge.app', 'Claude.app'];
   const CIPHERS = ['aes-128-gcm', 'aes-256-gcm', 'chacha20-ietf-poly1305'];
+  // PLAN_009: exact text of vpn_config._INSECURE_TLS_WARNING (ASCII apostrophe; tests compare it).
+  const INSECURE_TLS_WARNING = "TLS certificate verification is disabled (skip-cert-verify: true) for at least one node. Anyone on the network path to that node can impersonate it, capture the node's password/UUID, see every destination (domain/IP) you visit, read or modify all non-HTTPS traffic, and change your exit IP. Prefer a certificate that can be verified; certificate fingerprint pinning is safer than disabling verification.";
+  const INSECURE_TLS_TEXT = '有节点关闭了证书校验（skip-cert-verify: true）。到该节点的网络链路上的任何中间人都可以冒充节点、截获节点密码/UUID、看到你访问的全部目标（域名/IP）、读取或篡改所有非 HTTPS 流量，并改变你的出口 IP。仅在服务商只提供自签证书、且你接受这些风险时使用；更安全的做法是请服务商提供可校验的证书，证书指纹钉扎也比关闭校验安全（本版本尚不支持钉扎）。';
   const WARNINGS = {
     'Uploaded routing rules were replaced by MATCH,PROXY.': '原路由规则将替换为固定的代理路由。',
     'Uploaded DNS settings were replaced by tunneled guest DNS.': '原 DNS 设置将替换为经代理访问的客机 DNS。',
@@ -22,6 +25,7 @@
     'Submitted node names were replaced by generated private identifiers.': '节点名称将替换为中性私有编号。',
     'Chained proxy dependencies were preserved; only entry nodes are allowed through the guest fence, PROXY selects chained exits first, and UDP is rejected when a chained exit disables UDP.': '已保留链式代理跳转关系：网络围栏仅放行入口节点，PROXY 选择器仅列出出口节点且优先使用首个链式出口；若落地节点不支持 UDP，客机内 UDP 流量将被直接拒绝。',
     'Chained SOCKS5/HTTP exit nodes without TLS send credentials and target hosts unencrypted from the upstream proxy to the exit server.': '未启用 TLS 的 SOCKS5/HTTP 落地节点将在中转服务器到落地服务器之间明文传输节点凭据与访问目标（客机到中转仍走加密隧道）。',
+    "TLS certificate verification is disabled (skip-cert-verify: true) for at least one node. Anyone on the network path to that node can impersonate it, capture the node's password/UUID, see every destination (domain/IP) you visit, read or modify all non-HTTPS traffic, and change your exit IP. Prefer a certificate that can be verified; certificate fingerprint pinning is safer than disabling verification.": INSECURE_TLS_TEXT,
   };
   function need(ok, message) { if (!ok) throw new Error(message); }
   function text(value) { return typeof value === 'string' ? value : ''; }
@@ -124,10 +128,13 @@
       path.slice(1).split('/').every(part => part && part !== '.' && part !== '..') && /\.ya?ml$/i.test(path), '请填写指向 .yaml 或 .yml 文件的规范本地绝对路径。');
     return { input_mode: 'yaml_path', path };
   }
-  function vpnConsentFields(validated, now) {
+  function vpnConsentFields(validated, now, insecureTlsAck) {
     need(validated && /^[0-9a-f]{32}$/.test(validated.id) && validated.expires > now, '节点校验已失效，请重新校验。');
+    // The separate, default-unchecked box is required; the final button never implies it.
+    need(validated.insecureTls !== true || insecureTlsAck === true, '此配置关闭了证书校验：请先阅读顶部的风险说明，并勾选单独的确认。');
     return { vpn_configuration_id: validated.id, acknowledge_network_policy: true,
-      ...(validated.normalization ? { acknowledge_normalization: true } : {}) };
+      ...(validated.normalization ? { acknowledge_normalization: true } : {}),
+      ...(validated.insecureTls === true ? { acknowledge_insecure_tls: true } : {}) };
   }
   function creationFields(v, context) {
     need(context.connected && !context.active, '本机服务不可用或已有任务，请先刷新状态。');
@@ -148,7 +155,7 @@
   function createPayload(v, validated, context, now, confirmed) {
     need(confirmed === true, '请阅读说明并明确确认开始。');
     return { ...creationFields(v, context), acknowledge_preinstall: true,
-      ...(v.deferVpn === true ? { defer_vpn: true } : vpnConsentFields(validated, now)) };
+      ...(v.deferVpn === true ? { defer_vpn: true } : vpnConsentFields(validated, now, v.insecureTlsAck)) };
   }
   function isWaitingVpnJob(job) {
     return job?.mode === 'preinstall' && job.phase === 'awaiting_vpn_configuration' && job.published === false &&
@@ -157,10 +164,10 @@
   function sameWaitingJob(job, target) {
     return isWaitingVpnJob(job) && job.id === target.id && job.name === target.name;
   }
-  function resumePayload(target, validated, context, now, confirmed) {
+  function resumePayload(target, validated, context, now, confirmed, insecureTlsAck) {
     need(confirmed === true, '请阅读说明并明确确认继续。');
     need(context.connected && target && sameWaitingJob(context.waitingJob, target), '待配置任务已变化，请刷新状态并从当前任务重新打开。');
-    return { job_id: target.id, ...vpnConsentFields(validated, now) };
+    return { job_id: target.id, ...vpnConsentFields(validated, now, insecureTlsAck) };
   }
   function validateResponse(result, now) {
     const s = result?.summary;
@@ -168,7 +175,9 @@
       Number.isInteger(result.expires_in_seconds) && result.expires_in_seconds > 0 && s &&
       Number.isInteger(s.node_count) && s.node_count >= 1 && s.node_count <= 16 && Number.isInteger(s.endpoint_count) && s.endpoint_count >= 1 && s.endpoint_count <= 32 &&
       Array.isArray(s.protocols) && s.protocols.length > 0 && s.protocols.every(p => SUMMARY_PROTOCOLS.includes(p)) && Array.isArray(s.warnings) && typeof s.normalization_required === 'boolean', '本机服务未返回有效的私有节点校验凭据。');
-    return { id: result.configuration_id, expires: now + Math.min(3600, result.expires_in_seconds) * 1000, normalization: s.normalization_required };
+    const insecureTls = s.warnings.includes(INSECURE_TLS_WARNING);
+    need(!insecureTls || s.normalization_required === true, '本机服务未返回有效的私有节点校验凭据。');
+    return { id: result.configuration_id, expires: now + Math.min(3600, result.expires_in_seconds) * 1000, normalization: s.normalization_required, insecureTls };
   }
   async function defaultSave(document, content, filename, mime) {
     const view = document?.defaultView || (typeof window === 'object' ? window : globalThis);
@@ -196,6 +205,11 @@
     const description = node('p', 'modal-description');
     description.id = 'preinstall-description';
     heading.append(title, close); form.append(heading, description);
+    // PLAN_009: pinned at the top whenever the validated nodes disable certificate checks.
+    const insecureBox = node('section', 'write-warning'); insecureBox.id = 'preinstall-insecure-tls'; insecureBox.hidden = true;
+    insecureBox.setAttribute('role', 'alert');
+    insecureBox.append(node('strong', '', '风险：此配置关闭了 TLS 证书校验'), node('p', '', INSECURE_TLS_TEXT));
+    form.append(insecureBox);
     const capabilityBox = node('section', 'preinstall-capabilities');
     capabilityBox.id = 'preinstall-capability-blockers'; capabilityBox.hidden = true;
     capabilityBox.setAttribute('aria-live', 'polite'); form.append(capabilityBox);
@@ -286,18 +300,19 @@
     const dnsSettings = node('details', 'preinstall-disclosure');
     dnsSettings.append(node('summary', '', '节点使用域名时的设置')); vpnInputs.append(dnsSettings);
     check(dnsSettings, 'allowResolve', '允许本机解析节点域名（含链式代理的入口与落地节点域名）并固定到校验过的公网 IPv4。此操作不会连接 VPN。');
+    check(insecureBox, 'ackInsecureTls', '我已阅读上述风险，确认这些节点不校验证书（单独确认，不含在最终按钮里）');
     const validateButton = action('校验并私有保存节点', () => validate(), 'button button-primary');
     validateButton.id = 'preinstall-validate'; vpnInputs.append(validateButton);
     const summary = node('section', 'preinstall-summary'); summary.id = 'preinstall-summary'; summary.setAttribute('aria-live', 'polite'); vpnInputs.append(summary);
     const consent = node('p', 'form-note');
     consent.id = 'preinstall-operation-note'; form.append(consent);
-    const normalizationNotice = node('p', 'form-note', '本次配置需要归一化：请查看上方校验结果；点击确认也表示同意列出的变更。');
+    const normalizationNotice = node('p', 'form-note', '本次配置需要归一化：请查看上方校验结果；点击确认也表示同意列出的变更。关闭证书校验的风险不在此列，须在顶部单独勾选确认。');
     normalizationNotice.id = 'preinstall-normalization-note'; normalizationNotice.hidden = true; form.append(normalizationNotice);
     const error = node('p', 'form-error'); error.id = 'preinstall-error'; error.hidden = true; error.setAttribute('role', 'alert'); form.append(error);
     const footer = node('div', 'modal-footer');
     const cancel = node('button', 'button button-secondary preinstall-close', '取消'); cancel.type = 'button';
     const submitButton = node('button', 'button button-primary', '同意并开始预装'); submitButton.type = 'button'; submitButton.id = 'preinstall-submit';
-    submitButton.setAttribute('aria-describedby', 'preinstall-operation-note preinstall-normalization-note');
+    submitButton.setAttribute('aria-describedby', 'preinstall-insecure-tls preinstall-operation-note preinstall-normalization-note');
     footer.append(cancel, submitButton); form.append(footer); dialog.append(form); document.body.append(dialog);
     const defaults = Object.fromEntries(Object.entries(controls).map(([key, input]) => [key, input.type === 'checkbox' ? input.checked : input.value]));
     const vpnKeys = new Set(['nodeSource', 'yamlPath', 'protocol', 'nodeName', 'server', 'port', 'uuid', 'password', 'sni', 'alpn', 'cipher', 'congestion', 'relay', 'security', 'flow', 'fingerprint', 'realityKey', 'shortId', 'up', 'down', 'obfs', 'obfsPassword', 'udp', 'allowResolve']);
@@ -313,6 +328,7 @@
     function showError(message) { error.textContent = message; error.hidden = false; }
     function invalidate(message = '配置尚未校验；任何修改都需重新校验。') {
       revision += 1; validated = null; normalizationNotice.hidden = true;
+      insecureBox.hidden = true; controls.ackInsecureTls.checked = false;
       summary.replaceChildren(node('p', 'form-note', message));
     }
     function clearVpnInputs() {
@@ -342,8 +358,9 @@
       return context.connected && (resumeTarget ? !resumeStale && sameWaitingJob(context.waitingJob, resumeTarget) : !context.active);
     }
     function finalPayload(context, confirmed) {
-      return resumeTarget ? resumePayload(resumeTarget, validated, context, clock(), confirmed) :
-        createPayload({ ...values(machineKeys), deferVpn: deferred() }, validated, context, clock(), confirmed);
+      const insecureTlsAck = controls.ackInsecureTls.checked === true;
+      return resumeTarget ? resumePayload(resumeTarget, validated, context, clock(), confirmed, insecureTlsAck) :
+        createPayload({ ...values(machineKeys), deferVpn: deferred(), insecureTlsAck }, validated, context, clock(), confirmed);
     }
     function visibility() {
       const p = controls.protocol.value;
@@ -362,6 +379,7 @@
         up: p === 'hysteria2', down: p === 'hysteria2', obfs: p === 'hysteria2', obfsPassword: p === 'hysteria2' && controls.obfs.value === 'salamander' };
       Object.entries(visible).forEach(([key, shown]) => { rows[key].hidden = !shown; });
       normalizationNotice.hidden = !validated?.normalization;
+      insecureBox.hidden = !(validated?.insecureTls === true && !deferred());
     }
     function update() {
       const context = getContext();
@@ -394,6 +412,7 @@
       allControls.forEach(input => { input.disabled = busy; });
       for (const key of machineKeys) controls[key].disabled = busy || resuming;
       for (const key of vpnKeys) controls[key].disabled = unavailable || skip;
+      controls.ackInsecureTls.disabled = unavailable || skip || validated?.insecureTls !== true;
       controls.deferVpn.disabled = unavailable || resuming;
       validateButton.disabled = unavailable || skip || capabilities?.ready !== true;
       checkButton.disabled = unavailable;
@@ -476,7 +495,9 @@
         summary.replaceChildren(node('strong', '', mode === 'vm' ? `已沿用「${source}」的 ${counts}` : `已私有保存 ${counts}`),
           node('p', '', mode === 'vm' ? '与那台 VM 是同一组节点和端点，已重新核对，未连接 VPN。改选节点来源后须重新校验。'
             : '仅通过格式与端点校验，未连接 VPN。最终确认只发送不透明配置编号；修改输入后须重新校验。'));
-        const list = node('ul'); s.warnings.slice(0, 32).forEach(w => list.append(node('li', '', (typeof w === 'string' && Object.hasOwn(WARNINGS, w)) ? WARNINGS[w] : '另有固定策略变更，请重新核对输入支持范围。'))); summary.append(list);
+        // The certificate-verification risk is listed first; it also stays pinned at the top.
+        const ordered = s.warnings.slice(0, 32).sort((a, b) => (b === INSECURE_TLS_WARNING) - (a === INSECURE_TLS_WARNING));
+        const list = node('ul'); ordered.forEach(w => list.append(node('li', '', (typeof w === 'string' && Object.hasOwn(WARNINGS, w)) ? WARNINGS[w] : '另有固定策略变更，请重新核对输入支持范围。'))); summary.append(list);
       } catch (_) {
         if (!stillValidating()) return;
         invalidate('校验未完成，未获得可用的配置编号。');
@@ -534,5 +555,5 @@
     invalidate(); update();
     return { open, openResume, update, validate, downloadExample, checkCapabilities };
   }
-  return { mount, fieldSubmission, submission, nodeSources, createPayload, resumePayload, isWaitingVpnJob, validateResponse, defaultSave, MAX_BYTES, PROTOCOLS, SUMMARY_PROTOCOLS, APPS };
+  return { mount, fieldSubmission, submission, nodeSources, createPayload, resumePayload, isWaitingVpnJob, validateResponse, defaultSave, MAX_BYTES, PROTOCOLS, SUMMARY_PROTOCOLS, APPS, INSECURE_TLS_WARNING };
 });
