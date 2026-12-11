@@ -4,7 +4,7 @@
 
 #define MyAppName "Gold VM Manager"
 #ifndef MyAppVersion
-#define MyAppVersion "1.7.16"
+#define MyAppVersion "1.7.17"
 #endif
 #ifndef MyAppSourceDir
 #define MyAppSourceDir "..\dist\GoldVMManager"

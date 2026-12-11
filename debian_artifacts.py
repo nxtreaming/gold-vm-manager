@@ -29,7 +29,7 @@ import urllib.request
 import uuid
 
 _HEX_RE = re.compile(r'^[0-9a-f]+$')
-USER_AGENT = 'GoldVMManager/1.7.16'
+USER_AGENT = 'GoldVMManager/1.7.17'
 
 import diagnostics as diag
 import managed_registry as registry
