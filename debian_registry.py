@@ -550,7 +550,10 @@ def insecure_tls_vm_names(state_dir: Path) -> list[str]:
         except DebianRegistryError:
             names.append(name)
             continue
-        proxies = (bundle or {}).get('mihomo_config', {}).get('proxies')
+        if not isinstance(bundle, dict):
+            names.append(name)
+            continue
+        proxies = bundle.get('mihomo_config', {}).get('proxies')
         if isinstance(proxies, list) and any(
                 isinstance(node, dict) and node.get('skip-cert-verify') is True for node in proxies):
             names.append(name)
