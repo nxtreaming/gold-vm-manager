@@ -376,6 +376,7 @@ def _read_yaml_path_windows_with_meta(path):
                 'file_index': int(before_id[1]),
                 'st_size': int(st.st_size),
                 'st_mtime_ns': int(st.st_mtime_ns),
+                'content_sha256': hashlib.sha256(raw).hexdigest(),
             }
         finally:
             os.close(fd)
@@ -414,6 +415,7 @@ def _read_yaml_path_with_meta(path):
                     'st_ino': int(f_st_after.st_ino),
                     'st_size': int(f_st_after.st_size),
                     'st_mtime_ns': int(f_st_after.st_mtime_ns),
+                    'content_sha256': hashlib.sha256(raw).hexdigest(),
                 }
             finally:
                 os.close(fd)

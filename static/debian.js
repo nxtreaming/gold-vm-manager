@@ -152,6 +152,8 @@
     yaml_file_unsafe: '无法安全读取指定的 YAML 文件，请检查权限、链接及文件大小。',
     yaml_file_changed: '指定的 YAML 文件自检查后已发生变化，请重新检查确认后再保存。',
     too_many_nodes: '配置中节点数量超过 16 个上限，请在下方勾选最多 16 个节点后继续。',
+    too_many_nodes_for_inspect: '配置文件节点总数超过单次体检上限（128 个），请裁剪配置文件后重试。',
+    invalid_selection: '节点筛选索引无效、未按顺序排列或与当前模式不匹配。',
     invalid_node_type: 'proxies 列表中存在非对象类型的条目，请检查缩进。',
     unsupported_directive: '不支持 script / provider / path / file 等外部下载或脚本指令。',
     unsupported_proxy_type: '节点协议不受支持（仅支持 tuic、vless、trojan、ss、hysteria2、anytls 及链式 socks5/http）。',
@@ -196,6 +198,7 @@
     dialer_proxy_reserved: 'dialer-proxy 不能引用 direct / reject 等内置出站名称。',
     dialer_proxy_target_missing: 'dialer-proxy 引用的上游节点未在本次选中节点中找到，请检查拼写或勾选该上游节点。',
     dialer_proxy_target_duplicate: 'dialer-proxy 引用的上游节点名称存在重复，请改为唯一名称。',
+    dialer_proxy_unselected: 'dialer-proxy 引用的上游节点未被当前选中，请一并勾选该上游节点。',
     chain_only_requires_dialer: 'SOCKS5 / HTTP 节点必须通过 dialer-proxy 指定加密上游，不能直接作为入口节点。',
     chain_only_cannot_be_upstream: 'SOCKS5 / HTTP 节点只能作为落地出口，不能充当其他节点的 dialer-proxy 上游。',
     dialer_proxy_loop: 'dialer-proxy 链路存在环路，请修正依赖关系。',
@@ -209,6 +212,18 @@
     store_replay_failed: '私有配置策略复核未通过，请重新检查配置文件。',
   };
 
+  const ALLOWED_ISSUE_KEYPATHS = new Set([
+    'name', 'type', 'server', 'port', 'udp', 'dialer-proxy',
+    'uuid', 'password', 'sni', 'disable-sni', 'reduce-rtt',
+    'congestion-controller', 'udp-relay-mode', 'request-timeout',
+    'heartbeat-interval', 'max-udp-relay-packet-size', 'alpn', 'skip-cert-verify',
+    'tls', 'network', 'servername', 'flow', 'reality-opts', 'packet-encoding',
+    'reality-opts.public-key', 'reality-opts.short-id', 'client-fingerprint',
+    'cipher', 'up', 'down', 'obfs', 'obfs-password',
+    'idle-session-check-interval', 'idle-session-timeout', 'min-idle-session',
+    'username', 'root', 'proxies', 'proxies[i]', 'submission', 'yaml_text',
+  ]);
+
   function formatVpnIssueText(iss) {
     const code = typeof iss?.code === 'string' ? iss.code : '';
     const msg = Object.hasOwn(VPN_ISSUE_MESSAGES, code)
@@ -221,7 +236,7 @@
     if (Number.isInteger(iss?.yaml_line) && iss.yaml_line >= 1) {
       prefix.push(`第 ${iss.yaml_line} 行`);
     }
-    if (typeof iss?.keypath === 'string' && iss.keypath) {
+    if (typeof iss?.keypath === 'string' && ALLOWED_ISSUE_KEYPATHS.has(iss.keypath)) {
       prefix.push(`字段 ${iss.keypath}`);
     }
     return prefix.length ? `[${prefix.join(' · ')}] ${msg}` : msg;
@@ -1409,7 +1424,10 @@
       const curSet = new Set(
         Array.isArray(selectedIndices) && selectedIndices.length
           ? selectedIndices
-          : nodes.filter((nd) => nd.selectable && !nd.issue_codes?.length).slice(0, maxSel).map((nd) => nd.index),
+          : nodes.filter((nd) => {
+            const errs = Array.isArray(nd.error_codes) ? nd.error_codes : (Array.isArray(nd.issue_codes) ? nd.issue_codes : []);
+            return nd.selectable && errs.length === 0;
+          }).slice(0, maxSel).map((nd) => nd.index),
       );
       if (curSet.size === 0) {
         for (const nd of nodes.slice(0, maxSel)) curSet.add(nd.index);
@@ -1447,8 +1465,9 @@
         const tags = [];
         if (nd.yaml_line) tags.push(`第 ${nd.yaml_line} 行`);
         if (nd.chain_exit_only) tags.push('仅作链式出口（不可作上游）');
-        if (Array.isArray(nd.issue_codes) && nd.issue_codes.length) {
-          tags.push(`异常(${nd.issue_codes.length})`);
+        const errList = Array.isArray(nd.error_codes) ? nd.error_codes : (Array.isArray(nd.issue_codes) ? nd.issue_codes : []);
+        if (errList.length) {
+          tags.push(`异常(${errList.length})`);
         }
         const suffix = tags.length ? ` · ${tags.join(' · ')}` : '';
         row.append(cb, el('span', '', `${nd.display_label} · ${protoLabel}${suffix}`));
@@ -1621,7 +1640,7 @@
             });
             if (typeof preInsp.inspect_token === 'string') inspectToken = preInsp.inspect_token;
             renderVpnDiagnostics(preInsp);
-            if (!preInsp.valid && !preInsp.ok) {
+            if (!preInsp.valid) {
               errorEl.textContent = '所选节点存在静态配置问题，请按上方提示修正或调整选择。';
               errorEl.hidden = false;
               submitBtn.disabled = false;
@@ -1687,6 +1706,7 @@
         close();
         await refresh(true);
       } catch (err) {
+        inspectToken = null;
         if (err && err.details && (Array.isArray(err.details.issues) || err.details.requires_subset_selection)) {
           let details = err.details;
           if (details.requires_subset_selection && (!Array.isArray(details.nodes) || !details.nodes.length)) {
@@ -1702,7 +1722,10 @@
             ? '当前 YAML 超过 16 个节点，请在上方勾选最多 16 个节点后再次点「检查并保存」。'
             : '配置检查未通过，请查看上方逐项诊断提示并修正后重试。';
         } else {
-          errorEl.textContent = err?.message || '设置代理节点失败';
+          const code = typeof err?.code === 'string' ? err.code : '';
+          errorEl.textContent = Object.hasOwn(VPN_ISSUE_MESSAGES, code)
+            ? VPN_ISSUE_MESSAGES[code]
+            : (Object.hasOwn(ERROR_HINTS, code) ? ERROR_HINTS[code] : '设置代理节点失败，请核对配置路径、字段与权限后重试。');
         }
         errorEl.hidden = false;
         submitBtn.disabled = false;
@@ -1728,7 +1751,11 @@
         if (typeof insp.inspect_token === 'string') inspectToken = insp.inspect_token;
         renderVpnDiagnostics(insp);
       } catch (err) {
-        errorEl.textContent = err?.message || '检查配置失败';
+        inspectToken = null;
+        const code = typeof err?.code === 'string' ? err.code : '';
+        errorEl.textContent = Object.hasOwn(VPN_ISSUE_MESSAGES, code)
+          ? VPN_ISSUE_MESSAGES[code]
+          : '无法检查指定的本地 YAML 文件或配置内容。';
         errorEl.hidden = false;
       } finally {
         inspectBtn.disabled = false;

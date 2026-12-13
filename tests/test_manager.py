@@ -1460,13 +1460,13 @@ class HTTPSecurityTests(unittest.TestCase):
                     self.assertEqual(len(r1['nodes']), 19)
                     self.assertNotIn('secret-node', json.dumps(r1))
 
-                    # 2. Validate yaml_path + selected_indices WITHOUT inspect_token -> rejected!
+                    # 2. Validate yaml_path + selected_indices WITHOUT inspect_token -> 409 yaml_file_changed (M3)!
                     st_no_tok, r_no_tok, _ = self.request(
                         '/api/preinstall/vpn/validate', 'POST',
                         {'submission': {'input_mode': 'yaml_path', 'path': str(yfile)}, 'allow_resolve': False, 'selected_indices': [1, 2]},
                         self.mutation_headers(),
                     )
-                    self.assertEqual((st_no_tok, r_no_tok['code']), (400, 'vpn_validation_failed'))
+                    self.assertEqual((st_no_tok, r_no_tok['code']), (409, 'yaml_file_changed'))
 
                     # 3. Inspect with selected_indices=[1, 2] -> signed inspect_token -> validate succeeds!
                     st2, r2, _ = self.request(
@@ -1477,16 +1477,23 @@ class HTTPSecurityTests(unittest.TestCase):
                     self.assertEqual(st2, 200)
                     self.assertTrue(r2['ok'])
                     self.assertTrue(r2['valid'])
+                    self.assertEqual(len(r2['nodes']), 19)  # M4: full node list retained in subset mode!
                     tok = r2.get('inspect_token')
                     self.assertTrue(isinstance(tok, str) and '.' in tok)
 
-                    # Tampered selected_indices fails token verification cleanly
-                    st_bad, _, _ = self.request(
+                    # Tampered selected_indices or non-ASCII token -> 409 yaml_file_changed (never 500!)
+                    st_bad, r_bad, _ = self.request(
                         '/api/preinstall/vpn/validate', 'POST',
                         {'submission': {'input_mode': 'yaml_path', 'path': str(yfile)}, 'allow_resolve': False, 'selected_indices': [1, 3], 'inspect_token': tok},
                         self.mutation_headers(),
                     )
-                    self.assertEqual(st_bad, 400)
+                    self.assertEqual((st_bad, r_bad['code']), (409, 'yaml_file_changed'))
+                    st_nonascii, r_na, _ = self.request(
+                        '/api/preinstall/vpn/validate', 'POST',
+                        {'submission': {'input_mode': 'yaml_path', 'path': str(yfile)}, 'allow_resolve': False, 'selected_indices': [1, 2], 'inspect_token': '非ascii.tok'},
+                        self.mutation_headers(),
+                    )
+                    self.assertEqual((st_nonascii, r_na['code']), (409, 'yaml_file_changed'))
 
                     # Valid token succeeds
                     st_ok, r_ok, _ = self.request(
@@ -1497,16 +1504,43 @@ class HTTPSecurityTests(unittest.TestCase):
                     self.assertEqual(st_ok, 200)
                     self.assertEqual(r_ok['summary']['node_count'], 2)
 
-                    # 4. Issues capped at 32 & unknown keypaths stripped by _sanitize_validation_details
+                    # M3: Server restart (rotated secret) & file mutation both return 409 yaml_file_changed
+                    ctrl._vpn_inspect_secret = m.secrets.token_bytes(32)
+                    st_rot, r_rot, _ = self.request(
+                        '/api/preinstall/vpn/validate', 'POST',
+                        {'submission': {'input_mode': 'yaml_path', 'path': str(yfile)}, 'allow_resolve': False, 'selected_indices': [1, 2], 'inspect_token': tok},
+                        self.mutation_headers(),
+                    )
+                    self.assertEqual((st_rot, r_rot['code']), (409, 'yaml_file_changed'))
+
+                    st_f2, r_f2, _ = self.request(
+                        '/api/preinstall/vpn/inspect', 'POST',
+                        {'submission': {'input_mode': 'yaml_path', 'path': str(yfile)}, 'selected_indices': [1, 2]},
+                        self.mutation_headers(),
+                    )
+                    tok2 = r_f2['inspect_token']
+                    yfile.write_text(yaml_body + '# modified\n', encoding='utf-8')
+                    yfile.chmod(0o600)
+                    st_chg, r_chg, _ = self.request(
+                        '/api/preinstall/vpn/validate', 'POST',
+                        {'submission': {'input_mode': 'yaml_path', 'path': str(yfile)}, 'allow_resolve': False, 'selected_indices': [1, 2], 'inspect_token': tok2},
+                        self.mutation_headers(),
+                    )
+                    self.assertEqual((st_chg, r_chg['code']), (409, 'yaml_file_changed'))
+
+                    # 4. Issues capped at 32, nodes capped at 128, unknown keypaths stripped, malicious message replaced (M1, M2)
                     raw_many = {
-                        'ok': False, 'total_nodes': 5, 'requires_subset_selection': False,
-                        'issues': [{'severity': 'error', 'code': 'invalid_port', 'node_index': 1, 'keypath': 'evil-key', 'yaml_line': i, 'message': 'x'} for i in range(1, 45)],
-                        'nodes': [],
+                        'ok': False, 'total_nodes': 135, 'requires_subset_selection': False,
+                        'issues': [{'severity': 'error', 'code': 'invalid_port', 'node_index': 1, 'keypath': 'evil-key', 'yaml_line': i, 'message': 'sk-SECRET 1.2.3.4'} for i in range(1, 45)],
+                        'nodes': [{'index': i, 'protocol': 'anytls', 'selectable': True, 'error_codes': []} for i in range(1, 136)],
                     }
                     sanitized = ctrl._sanitize_validation_details(raw_many)
                     self.assertEqual(len(sanitized['issues']), 32)
                     self.assertTrue(sanitized['issues_truncated'])
                     self.assertIsNone(sanitized['issues'][0]['keypath'])
+                    self.assertNotIn('sk-SECRET', sanitized['issues'][0]['message'])
+                    self.assertNotIn('1.2.3.4', sanitized['issues'][0]['message'])
+                    self.assertEqual(len(sanitized['nodes']), 128)
 
                     # 5. input_mode='vm' rejects selected_indices with uniform error & no details
                     with patch.object(ctrl, '_vm', side_effect=AssertionError('must reject before vm lookup')):

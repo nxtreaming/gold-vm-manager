@@ -208,6 +208,7 @@ class Controller:
         self.children = {}
         self.picker_lock = threading.Lock()
         self.diagnostics_lock = threading.Lock()
+        self.summary_lock = threading.Lock()
         self._diagnostics_last_export_at = None
         self._diagnostics_last_reveal_at = None
         self._diagnostics_summary_cache = None
@@ -264,8 +265,15 @@ class Controller:
             readiness = {}
         return readiness, vm_counts
 
+    def _get_summary_lock(self):
+        lock = getattr(self, 'summary_lock', None)
+        if lock is None:
+            lock = threading.Lock()
+            self.summary_lock = lock
+        return lock
+
     def diagnostics_summary(self):
-        with self.diagnostics_lock:
+        with self._get_summary_lock():
             now_mono = time.monotonic()
             cached = self._diagnostics_summary_cache
             if cached is not None and (now_mono - cached[0]) < 1.0:
@@ -627,6 +635,91 @@ class Controller:
         vpn_config.ALLOWED_ISSUE_KEYPATH_OPTIONS
         | frozenset({'root', 'proxies', 'proxies[i]', 'type', 'submission', 'yaml_text'})
     )
+    _VPN_ISSUE_MESSAGES = {
+        'yaml_empty': 'YAML 内容为空或未读取到有效文档。',
+        'yaml_size_exceeded': 'YAML 文件大小超出 256 KiB 上限。',
+        'yaml_control_chars': 'YAML 包含不允许的控制字符，请重新导出纯文本配置。',
+        'yaml_tab_indentation': 'YAML 缩进不能使用 Tab 制表符，请改为空格缩进。',
+        'yaml_unterminated_quote': 'YAML 存在未闭合的引号字符串，请检查引号配对。',
+        'yaml_directive_disallowed': '不允许使用 YAML 指令（%），请移除文件头指令行。',
+        'yaml_multi_document': '仅支持单个 YAML 文档，请去掉多余的分隔符。',
+        'yaml_duplicate_key': '同一对象下存在重复的键名，请删除或合并重复项。',
+        'yaml_anchor_alias': '为保证安全，不支持 YAML 锚点（&）与别名（*），请展开节点配置。',
+        'yaml_tag_disallowed': '为保证安全，不支持自定义 YAML 标签（!）。',
+        'yaml_merge_key': '不支持 YAML 合并键（<<），请直接写出完整字段。',
+        'yaml_disallowed_class': 'YAML 包含不受支持的对象类型或未经允许的标量格式。',
+        'yaml_ambiguous_boolean': '检测到易歧义布尔写法，请改用 true/false 或加上引号。',
+        'yaml_float_disallowed': '不支持浮点数取值，请检查端口或数值字段是否为整数。',
+        'yaml_date_disallowed': '检测到未加引号的日期时间标量，请改为带引号的字符串。',
+        'yaml_invalid_key': '映射键名必须是有效字符串且不超过 256 字节。',
+        'yaml_depth_limit': 'YAML 嵌套层级或节点数量超出安全限制。',
+        'yaml_syntax_error': 'YAML 语法解析失败，请检查缩进、冒号和引号配对。',
+        'yaml_path_invalid': 'YAML 文件路径格式无效。',
+        'yaml_file_unsafe': '无法安全读取指定的 YAML 文件，请检查权限、链接及文件大小。',
+        'yaml_file_changed': '指定的 YAML 文件自检查后已发生变化或服务已重启，请重新检查确认后再保存。',
+        'too_many_nodes': '配置中节点数量超过 16 个上限，请勾选最多 16 个节点后继续。',
+        'too_many_nodes_for_inspect': '配置文件节点总数超过单次体检上限（128 个），请裁剪配置文件后重试。',
+        'invalid_selection': '节点筛选索引无效、未严格递增或与提交模式不匹配。',
+        'invalid_node_type': 'proxies 列表中存在非对象类型的条目，请检查缩进。',
+        'unsupported_directive': '不支持外部下载、脚本或路径指令。',
+        'unsupported_proxy_type': '节点协议不受支持。',
+        'unsupported_proxy_options': '节点包含未审核的扩展字段。',
+        'chain_only_proxy_type': 'SOCKS5 / HTTP 仅能作为链式出口节点，不可用作上游节点。',
+        'invalid_server': '服务器地址为空或格式无效。',
+        'private_ip_forbidden': '服务器地址不能是本机、内网、保留网段或 IPv6 地址。',
+        'invalid_server_syntax': '服务器地址格式无效。',
+        'domain_resolver_required': '节点使用了域名地址，请勾选允许本机解析节点域名。',
+        'domain_requires_dns_consent': '该节点使用域名地址，保存时需勾选本机 DNS 解析确认。',
+        'invalid_port': '端口号无效，请修改为 1–65535 之间的整数。',
+        'port_53_forbidden': '不允许使用 53 端口。',
+        'invalid_boolean': '布尔字段类型错误。',
+        'chain_only_udp_unsupported': '链式 SOCKS5 / HTTP 出口节点不支持开启 UDP。',
+        'chain_only_option_invalid': 'SOCKS5 / HTTP 出口节点参数格式无效。',
+        'insecure_tls_without_tls': '未开启 TLS 时不能设置 skip-cert-verify: true。',
+        'missing_credentials': 'SOCKS5 / HTTP 节点认证需同时提供用户名和密码。',
+        'http_sni_requires_tls': 'HTTP 节点仅在启用 TLS 时支持配置 SNI。',
+        'socks5_tls_requires_ipv4': 'SOCKS5 启用 TLS 时服务器地址必须为公网 IPv4 字面量。',
+        'anytls_session_option_invalid': 'AnyTLS 会话保活参数超出允许整数范围。',
+        'vless_reality_insecure_tls': 'VLESS Reality 模式不支持设置 skip-cert-verify: true。',
+        'disable_sni_forbidden': '不允许启用 disable-sni: true。',
+        'invalid_sni': 'SNI / servername 格式无效。',
+        'invalid_alpn': 'ALPN 参数格式无效。',
+        'invalid_fingerprint': 'client-fingerprint 不在支持列表中。',
+        'unsupported_ss_cipher': 'Shadowsocks 仅支持受审核的 AEAD 加密算法。',
+        'invalid_password': '密码字段缺失或格式无效。',
+        'invalid_uuid': 'UUID 格式无效。',
+        'tuic_enum_invalid': 'TUIC 枚举参数无效。',
+        'tuic_integer_invalid': 'TUIC 数值参数超出允许范围。',
+        'unsupported_network_transport': 'VLESS 与 Trojan 仅支持 TCP 传输。',
+        'tls_required': 'VLESS 与 Trojan 必须启用 TLS。',
+        'unsupported_vless_flow': '不支持的 VLESS flow 参数。',
+        'unsupported_packet_encoding': '不支持的 packet-encoding 参数。',
+        'reality_opts_invalid': 'VLESS Reality 参数映射无效。',
+        'reality_public_key_invalid': 'VLESS Reality 公钥格式无效。',
+        'reality_short_id_invalid': 'VLESS Reality short-id 格式无效。',
+        'hysteria2_bandwidth_invalid': 'Hysteria2 速率参数超出允许整数范围。',
+        'hysteria2_obfs_invalid': 'Hysteria2 混淆配置无效。',
+        'invalid_node_name': '节点名称无效。',
+        'dialer_proxy_invalid': 'dialer-proxy 格式无效。',
+        'dialer_proxy_reserved': 'dialer-proxy 不能引用内置出站名称。',
+        'dialer_proxy_target_missing': 'dialer-proxy 引用的上游节点在配置文件中不存在。',
+        'dialer_proxy_target_duplicate': 'dialer-proxy 引用的上游节点名称存在重复，无法唯一匹配。',
+        'dialer_proxy_unselected': 'dialer-proxy 引用的上游节点未被当前选中，请一并勾选该上游节点。',
+        'chain_only_requires_dialer': 'SOCKS5 / HTTP 节点必须指定 dialer-proxy 上游。',
+        'chain_only_cannot_be_upstream': 'SOCKS5 / HTTP 节点不能充当其他节点的上游。',
+        'dialer_proxy_loop': 'dialer-proxy 链路存在环路。',
+        'dialer_proxy_depth_exceeded': 'dialer-proxy 链式跳转最多支持 4 跳。',
+        'udp_upstream_incompatible': '需要 UDP 的落地节点不能使用 AnyTLS 或关闭 UDP 的上游节点。',
+        'chain_empty_root_or_exit': '代理链缺少入口节点或出口节点。',
+        'dns_resolution_failed': '节点域名解析失败或解析结果非公网单播 IPv4。',
+        'dns_failed': '域名 DNS 查询失败。',
+        'shared_root_and_chain_endpoint': '链式节点与入口节点不能共用相同的服务器地址与端口。',
+        'empty_entry_endpoints': '至少需要一个入口节点。',
+        'store_io_failed': '无法写入本机私有配置存储。',
+        'store_replay_failed': '私有配置策略复核未通过。',
+        'node_validation_failed': '节点静态或域名校验未通过。',
+        'vpn_validation_failed': '配置校验未通过',
+    }
     _ALLOWED_ISSUE_CODE_RE = re.compile(r'^[a-z0-9_]{1,48}$')
     _INSPECT_TOKEN_TTL_SECONDS = 600
 
@@ -640,9 +733,17 @@ class Controller:
     def _sign_inspect_token(self, *, path_str, file_meta, selected_indices):
         if not isinstance(path_str, str) or not isinstance(file_meta, dict) or selected_indices is None:
             return None
+        meta_norm = {}
+        for k, v in sorted(file_meta.items()):
+            if type(k) is not str:
+                continue
+            if k == 'content_sha256' and type(v) is str:
+                meta_norm[k] = v
+            elif type(v) is int:
+                meta_norm[k] = int(v)
         payload_obj = {
             'path_sha256': hashlib.sha256(path_str.encode('utf-8')).hexdigest(),
-            'meta': {k: int(v) for k, v in sorted(file_meta.items()) if type(k) is str and type(v) is int},
+            'meta': meta_norm,
             'selected': [int(i) for i in selected_indices],
             'exp': int(time.time()) + self._INSPECT_TOKEN_TTL_SECONDS,
         }
@@ -655,7 +756,7 @@ class Controller:
         return f'{body}.{sig}'
 
     def _verify_inspect_token(self, token, *, path_str, selected_indices):
-        if type(token) is not str or '.' not in token or len(token) > 2048:
+        if type(token) is not str or not token.isascii() or '.' not in token or len(token) > 2048:
             return None
         parts = token.split('.')
         if len(parts) != 2:
@@ -664,7 +765,7 @@ class Controller:
         expected_sig = base64.urlsafe_b64encode(
             hmac.new(self._get_vpn_inspect_secret(), body_b64.encode('ascii'), hashlib.sha256).digest()
         ).rstrip(b'=').decode('ascii')
-        if not hmac.compare_digest(sig_b64, expected_sig):
+        if not hmac.compare_digest(sig_b64.encode('ascii'), expected_sig.encode('ascii')):
             return None
         try:
             padded = body_b64 + '=' * (-len(body_b64) % 4)
@@ -681,7 +782,11 @@ class Controller:
         if decoded.get('selected') != [int(i) for i in selected_indices]:
             return None
         meta = decoded.get('meta')
-        if type(meta) is not dict or not meta or not all(type(k) is str and type(v) is int for k, v in meta.items()):
+        if (type(meta) is not dict or not meta
+                or not all(
+                    type(k) is str and ((k == 'content_sha256' and type(v) is str) or (k != 'content_sha256' and type(v) is int))
+                    for k, v in meta.items()
+                )):
             return None
         return meta
 
@@ -702,13 +807,13 @@ class Controller:
                 if type(code) is not str or not self._ALLOWED_ISSUE_CODE_RE.fullmatch(code):
                     code = 'vpn_validation_failed'
                 nidx = iss.get('node_index')
-                nidx = nidx if (type(nidx) is int and 1 <= nidx <= vpn_config.MAX_TREE_NODES) else None
+                nidx = nidx if (type(nidx) is int and 1 <= nidx <= vpn_config.MAX_INSPECT_NODES) else None
                 kp = iss.get('keypath')
                 kp = kp if (type(kp) is str and kp in self._ALLOWED_DETAILS_KEYPATHS) else None
                 ln = iss.get('yaml_line')
                 ln = ln if (type(ln) is int and 1 <= ln <= 999999) else None
-                msg = iss.get('message')
-                msg = str(msg)[:300] if type(msg) is str and msg else '配置校验未通过'
+                # Double-layer defense: always resolve constant message from _VPN_ISSUE_MESSAGES, never trust raw message.
+                msg = self._VPN_ISSUE_MESSAGES.get(code, '配置校验未通过')
                 clean_issues.append({
                     'severity': sev, 'code': code, 'node_index': nidx,
                     'keypath': kp, 'yaml_line': ln, 'message': msg,
@@ -716,20 +821,24 @@ class Controller:
         clean_nodes = []
         raw_nodes = raw_details.get('nodes')
         if isinstance(raw_nodes, list):
-            for nd in raw_nodes:
+            for nd in raw_nodes[:vpn_config.MAX_INSPECT_NODES]:
                 if type(nd) is not dict:
                     continue
                 idx = nd.get('index')
-                if type(idx) is not int or not 1 <= idx <= vpn_config.MAX_TREE_NODES:
+                if type(idx) is not int or not 1 <= idx <= vpn_config.MAX_INSPECT_NODES:
                     continue
                 proto = nd.get('protocol')
                 proto = proto if (type(proto) is str and proto in vpn_config.KNOWN_SUPPORTED_TYPES) else None
                 dp_idx = nd.get('dialer_proxy_index')
-                dp_idx = dp_idx if (type(dp_idx) is int and 1 <= dp_idx <= vpn_config.MAX_TREE_NODES) else None
+                dp_idx = dp_idx if (type(dp_idx) is int and 1 <= dp_idx <= vpn_config.MAX_INSPECT_NODES) else None
                 yl = nd.get('yaml_line')
                 yl = yl if (type(yl) is int and 1 <= yl <= 999999) else None
-                icodes = [
-                    c for c in (nd.get('issue_codes') or [])
+                ecodes = [
+                    c for c in (nd.get('error_codes') if 'error_codes' in nd else (nd.get('issue_codes') or []))
+                    if type(c) is str and self._ALLOWED_ISSUE_CODE_RE.fullmatch(c)
+                ][:16]
+                infocodes = [
+                    c for c in (nd.get('info_codes') or [])
                     if type(c) is str and self._ALLOWED_ISSUE_CODE_RE.fullmatch(c)
                 ][:16]
                 clean_nodes.append({
@@ -740,7 +849,9 @@ class Controller:
                     'chain_exit_only': bool(nd.get('chain_exit_only')),
                     'selectable': bool(nd.get('selectable')),
                     'yaml_line': yl,
-                    'issue_codes': icodes,
+                    'issue_codes': ecodes,
+                    'error_codes': ecodes,
+                    'info_codes': infocodes,
                 })
         sel = raw_details.get('selected_indices')
         clean_sel = [i for i in sel if type(i) is int and i >= 1][:vpn_config.MAX_NODES] if isinstance(sel, list) else None
@@ -748,6 +859,7 @@ class Controller:
             'ok': bool(raw_details.get('ok')),
             'total_nodes': int(raw_details.get('total_nodes')) if type(raw_details.get('total_nodes')) is int else 0,
             'max_selectable_nodes': vpn_config.MAX_NODES,
+            'max_inspect_nodes': vpn_config.MAX_INSPECT_NODES,
             'requires_subset_selection': bool(raw_details.get('requires_subset_selection')),
             'selected_indices': clean_sel,
             'issues_truncated': truncated,
@@ -758,6 +870,26 @@ class Controller:
             out['inspect_token'] = inspect_token
         return out
 
+    def _single_issue_details(self, code):
+        clean_code = code if (type(code) is str and self._ALLOWED_ISSUE_CODE_RE.fullmatch(code)) else 'vpn_validation_failed'
+        return {
+            'total_nodes': 0,
+            'max_selectable_nodes': vpn_config.MAX_NODES,
+            'max_inspect_nodes': vpn_config.MAX_INSPECT_NODES,
+            'requires_subset_selection': False,
+            'selected_indices': None,
+            'issues_truncated': False,
+            'issues': [{
+                'severity': 'error',
+                'code': clean_code,
+                'node_index': None,
+                'keypath': None,
+                'yaml_line': None,
+                'message': self._VPN_ISSUE_MESSAGES.get(clean_code, '配置校验未通过'),
+            }],
+            'nodes': [],
+        }
+
     def inspect_vpn(self, payload):
         from vpn_config import VPNConfigurationError
         if type(payload) is not dict or not {'submission'} <= set(payload) <= {'submission', 'selected_indices'}:
@@ -765,7 +897,7 @@ class Controller:
         submission = payload['submission']
         selected_indices = payload.get('selected_indices')
         if selected_indices is not None and type(selected_indices) is not list:
-            raise AppError('节点筛选索引格式无效', 'vpn_validation_failed')
+            raise AppError('节点筛选索引格式无效', 'invalid_selection')
         if type(submission) is dict and submission.get('input_mode') == 'vm':
             raise AppError('沿用既有 VM 配置无需重新检查结构', 'vpn_validation_failed')
         try:
@@ -775,23 +907,11 @@ class Controller:
         except VPNConfigurationError as exc:
             details = self._sanitize_validation_details(exc.details)
             if details is None:
-                err_code = exc.code if self._ALLOWED_ISSUE_CODE_RE.fullmatch(getattr(exc, 'code', '') or '') else 'vpn_validation_failed'
-                details = {
-                    'total_nodes': 0, 'max_selectable_nodes': vpn_config.MAX_NODES,
-                    'requires_subset_selection': False, 'selected_indices': None, 'issues_truncated': False,
-                    'issues': [{'severity': 'error', 'code': err_code, 'node_index': None, 'keypath': None, 'yaml_line': None, 'message': '节点或 YAML 未通过校验'}],
-                    'nodes': [],
-                }
+                details = self._single_issue_details(getattr(exc, 'code', 'vpn_validation_failed'))
             details.pop('ok', None)
             return {'ok': True, 'valid': False, **details}
         except vpn_store.VPNStoreError as exc:
-            err_code = exc.code if self._ALLOWED_ISSUE_CODE_RE.fullmatch(getattr(exc, 'code', '') or '') else 'vpn_validation_failed'
-            details = self._sanitize_validation_details(exc.details) or {
-                'total_nodes': 0, 'max_selectable_nodes': vpn_config.MAX_NODES,
-                'requires_subset_selection': False, 'selected_indices': None, 'issues_truncated': False,
-                'issues': [{'severity': 'error', 'code': err_code, 'node_index': None, 'keypath': None, 'yaml_line': None, 'message': '无法读取本地 YAML 文件'}],
-                'nodes': [],
-            }
+            details = self._sanitize_validation_details(exc.details) or self._single_issue_details(getattr(exc, 'code', 'vpn_validation_failed'))
             details.pop('ok', None)
             return {'ok': True, 'valid': False, **details}
         tok = None
@@ -813,9 +933,9 @@ class Controller:
         selected_indices = payload.get('selected_indices')
         inspect_token = payload.get('inspect_token')
         if selected_indices is not None and type(selected_indices) is not list:
-            raise AppError('节点校验请求无效', 'vpn_validation_failed')
+            raise AppError('节点筛选索引无效', 'invalid_selection', 400, details=self._single_issue_details('invalid_selection'))
         if inspect_token is not None and type(inspect_token) is not str:
-            raise AppError('节点校验请求无效', 'vpn_validation_failed')
+            raise AppError('检查令牌格式无效', 'vpn_validation_failed')
         if type(submission) is dict and submission.get('input_mode') == 'vm':
             if selected_indices is not None or inspect_token is not None:
                 raise AppError('节点校验请求无效', 'vpn_validation_failed')
@@ -826,13 +946,32 @@ class Controller:
         if (type(submission) is dict and submission.get('input_mode') == 'yaml_path'
                 and selected_indices is not None):
             path_str = submission.get('path')
-            if type(path_str) is not str or not inspect_token:
-                raise AppError('请先检查 YAML 配置并确认所选节点后再提交', 'vpn_validation_failed')
+            if type(path_str) is not str:
+                raise AppError('配置文件路径无效', 'yaml_path_invalid', 400, details=self._single_issue_details('yaml_path_invalid'))
+            if not inspect_token:
+                raise AppError(
+                    '文件已在检查后发生变动或服务曾重启，请重新检查订阅后再导入',
+                    'yaml_file_changed',
+                    409,
+                    details=self._single_issue_details('yaml_file_changed'),
+                )
+            valid_sel_shape = (
+                1 <= len(selected_indices) <= vpn_config.MAX_NODES
+                and all(type(i) is int and 1 <= i <= vpn_config.MAX_INSPECT_NODES for i in selected_indices)
+                and selected_indices == sorted(set(selected_indices))
+            )
+            if not valid_sel_shape:
+                raise AppError('节点筛选索引无效', 'invalid_selection', 400, details=self._single_issue_details('invalid_selection'))
             expected_file_meta = self._verify_inspect_token(
                 inspect_token, path_str=path_str, selected_indices=selected_indices,
-            ) if all(type(i) is int and 1 <= i <= vpn_config.MAX_TREE_NODES for i in selected_indices) and 1 <= len(selected_indices) <= vpn_config.MAX_NODES else None
+            )
             if expected_file_meta is None:
-                raise AppError('检查令牌无效或已过期，请重新检查配置文件', 'vpn_validation_failed')
+                raise AppError(
+                    '文件已在检查后发生变动或服务曾重启，请重新检查订阅后再导入',
+                    'yaml_file_changed',
+                    409,
+                    details=self._single_issue_details('yaml_file_changed'),
+                )
         try:
             stored = vpn_store.store_submission(
                 STATE_DIR,
@@ -841,20 +980,29 @@ class Controller:
                 selected_indices=selected_indices,
                 expected_file_meta=expected_file_meta,
             )
-        except (VPNConfigurationError, vpn_store.VPNStoreError) as exc:
-            details = self._sanitize_validation_details(getattr(exc, 'details', None))
-            if details is None and isinstance(exc, vpn_store.VPNStoreError):
-                err_code = exc.code if self._ALLOWED_ISSUE_CODE_RE.fullmatch(getattr(exc, 'code', '') or '') else 'vpn_validation_failed'
-                details = {
-                    'ok': False, 'total_nodes': 0, 'max_selectable_nodes': vpn_config.MAX_NODES,
-                    'requires_subset_selection': False, 'selected_indices': None, 'issues_truncated': False,
-                    'issues': [{'severity': 'error', 'code': err_code, 'node_index': None, 'keypath': None, 'yaml_line': None, 'message': '无法安全读取或校验提交的 YAML'}],
-                    'nodes': [],
-                }
-            # No submitted value or underlying parser/OS output crosses the API boundary.
+        except vpn_store.VPNStoreError as exc:
+            err_code = getattr(exc, 'code', 'vpn_validation_failed') or 'vpn_validation_failed'
+            details = self._sanitize_validation_details(getattr(exc, 'details', None)) or self._single_issue_details(err_code)
+            if err_code == 'yaml_file_changed':
+                raise AppError(
+                    '文件已在检查后发生变动或服务曾重启，请重新检查订阅后再导入',
+                    'yaml_file_changed',
+                    409,
+                    details=details,
+                ) from None
             raise AppError(
                 '节点或 YAML 未通过校验；请检查本地文件路径、权限及模板中的协议和节点字段。',
                 'vpn_validation_failed',
+                400,
+                details=details,
+            ) from None
+        except VPNConfigurationError as exc:
+            details = self._sanitize_validation_details(getattr(exc, 'details', None))
+            top_code = 'invalid_selection' if getattr(exc, 'code', None) == 'invalid_selection' else 'vpn_validation_failed'
+            # No submitted value or underlying parser/OS output crosses the API boundary.
+            raise AppError(
+                '节点或 YAML 未通过校验；请检查本地文件路径、权限及模板中的协议和节点字段。',
+                top_code,
                 400,
                 details=details,
             ) from None

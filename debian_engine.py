@@ -1924,7 +1924,7 @@ class DebianController:
             launcher_source = launcher.read_text(encoding='utf-8', errors='ignore')
         except OSError:
             launcher_source = ''
-        if headless and '--headless' not in launcher_source:
+        if headless and not re.search(r"^LAUNCHER_CAPABILITIES\s*=\s*\([^)]*'headless'", launcher_source, re.M):
             raise DebianControllerError('当前内置启动器版本不支持无桌面后台运行模式', 'launcher_outdated', 409)
         launcher_supports_no_clip = (not clipboard_enabled) and ('--no-clipboard' in launcher_source)
         status_reservation = {

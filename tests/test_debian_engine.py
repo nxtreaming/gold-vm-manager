@@ -1071,10 +1071,10 @@ class PLAN010HeadlessEngineTests(unittest.TestCase):
                     ctrl.action('hl-vm', {'action': blocked_act})
                 self.assertEqual((ctx.exception.code, ctx.exception.status), ('headless_mode_no_desktop', 409))
 
-        # Outdated launcher without --headless must fail closed (launcher_outdated, 409).
+        # Outdated launcher without LAUNCHER_CAPABILITIES = ('headless', ...) (even if '--headless' appears in a comment) fails closed (launcher_outdated, 409).
         stale_src = self.state_dir / 'stale-src'
         stale_src.mkdir()
-        (stale_src / 'debian_launcher.py').write_text('def run_vm(): pass\n', encoding='utf-8')
+        (stale_src / 'debian_launcher.py').write_text('# comment mentioning --headless only\ndef run_vm(): pass\n', encoding='utf-8')
         ctrl.source_dir = stale_src
         with patch.object(artifacts, 'golden_status', return_value={
             'gvproxy_ready': True, 'mihomo_ready': True, 'golden_ready': True, 'helper_ready': True,

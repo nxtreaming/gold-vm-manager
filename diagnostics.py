@@ -11,6 +11,7 @@ import hashlib
 import io
 import ipaddress
 import json
+import math
 import os
 from pathlib import Path
 import platform
@@ -1325,7 +1326,11 @@ def collect_redacted_summary_only(
         'dns_fake_ip_suspected': None,
         'debian_readiness': summary_obj['debian_readiness'],
         'golden_build': {
-            k: v for k, v in golden_summary.items()
+            k: (
+                v if k != 'progress'
+                else (v if (isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)) else None)
+            )
+            for k, v in golden_summary.items()
             if k in ('phase', 'progress', 'apt_mirror', 'apt_mirror_effective', 'error')
         } if isinstance(golden_summary, dict) else None,
         'vm_counts': dict(vm_counts) if isinstance(vm_counts, dict) else None,

@@ -93,8 +93,14 @@
 
   async function copySummary() {
     const noteEl = $('diagnostics-summary-note');
-    const text = lastSummaryText || ($('diagnostics-summary-text')?.textContent || '');
-    if (!text) return false;
+    const text = typeof lastSummaryText === 'string' ? lastSummaryText : '';
+    if (!text) {
+      if (noteEl) {
+        noteEl.textContent = '尚无有效脱敏摘要，请先点击「刷新摘要」';
+        noteEl.hidden = false;
+      }
+      return false;
+    }
     try {
       if (navigator?.clipboard && typeof navigator.clipboard.writeText === 'function') {
         await navigator.clipboard.writeText(text);

@@ -265,3 +265,40 @@ test('G12: GoldDiagnostics fetches redacted summary and copies to clipboard with
   assert.deepEqual(copied, ['GoldVM v1.7.17 (macOS arm64)\nRecentErrors: none']);
   assert.equal(elements['diagnostics-summary-note'].hidden, false);
 });
+
+test('L1 & L2: summary section has zero inline styles and copy refuses error text when fetch failed', async () => {
+  const html = fs.readFileSync(path.join(ROOT, 'static', 'index.html'), 'utf8');
+  const start = html.indexOf('id="diagnostics-summary-section"');
+  const end = html.indexOf('id="diag-include-runtime-logs"', start);
+  assert.equal(html.slice(start, end).includes('style='), false, 'diagnostics summary HTML must contain zero inline style= (CSP style-src self)');
+
+  const elements = {};
+  const makeEl = (id) => ({
+    id, hidden: false, disabled: false, value: '', textContent: '', checked: false, listeners: {},
+    addEventListener(ev, fn) { this.listeners[ev] = fn; },
+    showModal() {}, close() {}, setAttribute() {}, removeAttribute() {},
+  });
+  for (const id of [
+    'export-diagnostics-btn', 'diagnostics-dialog', 'diagnostics-status', 'diagnostics-result',
+    'diagnostics-error', 'diagnostics-reveal-btn', 'diagnostics-path', 'diagnostics-meta',
+    'diagnostics-fallback-note', 'diagnostics-export-desktop-btn', 'diagnostics-private-btn',
+    'diagnostics-close-btn', 'diagnostics-close-icon', 'addon-export-diag-btn',
+    'diagnostics-summary-text', 'diagnostics-summary-note', 'diagnostics-summary-refresh-btn',
+    'diagnostics-copy-summary-btn',
+  ]) elements[id] = makeEl(id);
+  const copied = [];
+  const sandbox = {
+    window: null,
+    navigator: { clipboard: { writeText: async (t) => { copied.push(t); } } },
+    document: { readyState: 'complete', getElementById: (id) => elements[id] || null, addEventListener: () => {} },
+    sessionStorage: { getItem: () => 'tok' },
+    fetch: async () => ({ ok: false, status: 500, json: async () => ({ ok: false, error: 'backend_err_secret' }) }),
+  };
+  sandbox.window = sandbox; sandbox.addEventListener = () => {};
+  vm.runInNewContext(fs.readFileSync(path.join(ROOT, 'static', 'diagnostics.js'), 'utf8'), sandbox);
+
+  await elements['diagnostics-summary-refresh-btn'].listeners.click();
+  await elements['diagnostics-copy-summary-btn'].listeners.click();
+  assert.deepEqual(copied, [], 'copySummary must never copy error text when summary fetch failed');
+  assert.match(elements['diagnostics-summary-note'].textContent, /尚无有效脱敏摘要/);
+});

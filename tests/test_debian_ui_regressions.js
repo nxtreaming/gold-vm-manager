@@ -692,4 +692,17 @@ test('G01: debian bind VPN modal inspects YAML, renders multi-issue table, and c
   assert.ok(valReq);
   assert.ok(Array.isArray(valReq.body.selected_indices) && valReq.body.selected_indices.length <= 16);
   assert.equal(valReq.body.inspect_token, 'deb.tok');
+
+  // M4: all 18 checkboxes remain in subsetBox after pre-inspect so user can toggle unselected node 17 in.
+  const allRows = subsetBox.querySelectorAll('label');
+  assert.equal(allRows.length, 18);
+  const firstCb = allRows[0].children[0];
+  const row17Cb = allRows[16].children[0];
+  assert.equal(firstCb.checked, true);
+  assert.equal(row17Cb.checked, false);
+  firstCb.checked = false;
+  for (const fn of firstCb.listeners.change || []) fn({ target: firstCb });
+  row17Cb.checked = true;
+  for (const fn of row17Cb.listeners.change || []) fn({ target: row17Cb });
+  assert.equal(row17Cb.checked, true);
 });

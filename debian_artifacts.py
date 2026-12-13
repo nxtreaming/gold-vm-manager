@@ -47,6 +47,7 @@ _CACHE_PART_PATTERNS = (
     re.compile(r'^\.debian13-(?:arm64|amd64)-[a-z0-9_-]+\.(?:tar\.xz|qcow2)\.part(?:\.json)?$'),
     re.compile(r'^\.debian13-[a-z0-9_]{6,16}\.(?:tar\.xz|qcow2)\.part$'),
     re.compile(r'^\.(?:mihomo|gvproxy)-[a-z0-9._-]+\.part(?:\.json)?$'),
+    re.compile(r'^\._meta-[A-Za-z0-9._-]+\.tmp$'),
 )
 _SAFE_SOURCE_KEY_RE = re.compile(r'^[a-z0-9_-]{1,32}$')
 
@@ -631,12 +632,33 @@ def _is_owned_single_link_regular(path: Path) -> os.stat_result | None:
 
 
 def _read_part_meta(meta_path: Path, *, artifact: PinnedArtifact, source_key: str) -> dict | None:
-    if _is_owned_single_link_regular(meta_path) is None:
+    if pcompat.is_reparse_or_symlink(meta_path):
         return None
     try:
-        doc = json.loads(meta_path.read_text(encoding='utf-8'))
-    except (OSError, ValueError):
+        mfd = pcompat.open_nofollow(meta_path, os.O_RDONLY)
+    except OSError:
         return None
+    try:
+        info = os.fstat(mfd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not 0 < info.st_size <= 65536:
+            return None
+        if pcompat.IS_WINDOWS:
+            if not pcompat.verify_windows_owner(meta_path, is_dir=False):
+                return None
+        elif info.st_uid != os.getuid():
+            return None
+        with os.fdopen(mfd, 'rb', closefd=False) as f:
+            raw = f.read(65537)
+        if len(raw) != info.st_size or len(raw) > 65536:
+            return None
+        doc = json.loads(raw.decode('utf-8'))
+    except (OSError, UnicodeError, ValueError):
+        return None
+    finally:
+        try:
+            os.close(mfd)
+        except OSError:
+            pass
     if not isinstance(doc, dict):
         return None
     if doc.get('version') != 1:
@@ -674,7 +696,7 @@ def _write_part_meta_atomic(
         'downloaded_bytes': downloaded_bytes,
         'updated_at': datetime.now(timezone.utc).isoformat(),
     }
-    fd, tmp_name = tempfile.mkstemp(prefix='.meta-', suffix='.tmp', dir=str(meta_path.parent))
+    fd, tmp_name = tempfile.mkstemp(prefix='._meta-', suffix='.tmp', dir=str(meta_path.parent))
     tmp = Path(tmp_name)
     try:
         with os.fdopen(fd, 'w', encoding='utf-8') as f:
@@ -708,7 +730,10 @@ def valid_partial_bytes(part_path: Path, meta_path: Path, *, artifact: PinnedArt
     meta = _read_part_meta(meta_path, artifact=artifact, source_key=source_key)
     if meta is None:
         return 0
-    return min(info.st_size, int(meta['downloaded_bytes']))
+    checkpoint = int(meta['downloaded_bytes'])
+    if info.st_size < checkpoint:
+        return 0
+    return checkpoint
 
 
 def prioritize_resumable_candidates(
@@ -824,23 +849,25 @@ def _bounded_dir_size_nosymlink(root: Path, *, max_depth: int = 32, max_entries:
 def inspect_or_clear_download_cache(state_dir: Path, *, dry_run: bool = False) -> dict:
     """Count or safely remove only unverified .part/.part.json files and unlocked stale builder workdirs."""
     cdir = cache_dir(state_dir)
+    bin_dir = debian_root(state_dir) / 'bin'
     part_files_count = 0
     part_bytes = 0
-    if cdir.is_dir() and not pcompat.is_reparse_or_symlink(cdir):
-        for entry in sorted(cdir.iterdir()):
-            if not any(pat.fullmatch(entry.name) for pat in _CACHE_PART_PATTERNS):
-                continue
-            info = _is_owned_single_link_regular(entry)
-            if info is None:
-                continue
-            part_files_count += 1
-            part_bytes += info.st_size
-            if not dry_run:
-                try:
-                    entry.unlink()
-                except OSError:
-                    part_files_count -= 1
-                    part_bytes -= info.st_size
+    for scan_dir in (cdir, bin_dir):
+        if scan_dir.is_dir() and not pcompat.is_reparse_or_symlink(scan_dir):
+            for entry in sorted(scan_dir.iterdir()):
+                if not any(pat.fullmatch(entry.name) for pat in _CACHE_PART_PATTERNS):
+                    continue
+                info = _is_owned_single_link_regular(entry)
+                if info is None:
+                    continue
+                part_files_count += 1
+                part_bytes += info.st_size
+                if not dry_run:
+                    try:
+                        entry.unlink()
+                    except OSError:
+                        part_files_count -= 1
+                        part_bytes -= info.st_size
 
     tdir = debian_root(state_dir) / 'tmp'
     stale_dirs_count = 0
@@ -922,7 +949,29 @@ def download_artifact_resumable(
         if pcompat.is_reparse_or_symlink(p):
             raise DebianArtifactError('unsafe_staged_file', '本地下载缓存路径不安全')
 
-    def _open_verified_part_fd() -> tuple[int, int, str | None, str | None]:
+    if not skip_disk_check:
+        existing_part = valid_partial_bytes(part_path, meta_path, artifact=artifact, source_key=source_key)
+        check_disk_space(
+            cdir,
+            max(0, artifact.size_bytes - existing_part) + DOWNLOAD_HEADROOM_BYTES,
+            state_dir=state_dir,
+            purpose=diag_component,
+            allow_macos_important_usage=True,
+        )
+
+    def _write_all(target_fd: int, data_bytes: bytes) -> None:
+        view = memoryview(data_bytes)
+        written = 0
+        while written < len(view):
+            try:
+                n = os.write(target_fd, view[written:])
+            except OSError as exc:
+                raise DebianArtifactError('debian_disk_write_failed', f'写入本地缓存盘失败（{exc.errno or type(exc).__name__}）') from None
+            if n <= 0:
+                raise DebianArtifactError('debian_disk_write_failed', '写入本地缓存盘返回空字节数')
+            written += n
+
+    def _open_verified_part_fd() -> tuple[int, int, str | None, str | None, bool]:
         fd = pcompat.open_nofollow(part_path, os.O_RDWR | os.O_CREAT, 0o600)
         try:
             st = os.fstat(fd)
@@ -939,32 +988,28 @@ def download_artifact_resumable(
             if meta is None or st.st_size <= 0 or st.st_size > artifact.size_bytes:
                 os.lseek(fd, 0, os.SEEK_SET)
                 os.ftruncate(fd, 0)
-                return fd, 0, None, None
+                return fd, 0, None, None, False
             checkpoint = int(meta['downloaded_bytes'])
+            if st.st_size < checkpoint:
+                _unlink_part_pair(Path('/nonexistent'), meta_path)
+                os.lseek(fd, 0, os.SEEK_SET)
+                os.ftruncate(fd, 0)
+                return fd, 0, None, None, False
             if st.st_size > checkpoint:
                 os.ftruncate(fd, checkpoint)
             os.lseek(fd, checkpoint, os.SEEK_SET)
-            return fd, checkpoint, meta.get('etag'), meta.get('last_modified')
+            return fd, checkpoint, meta.get('etag'), meta.get('last_modified'), True
         except Exception:
             os.close(fd)
             raise
 
-    fd, offset, meta_etag, meta_lm = _open_verified_part_fd()
+    fd, offset, meta_etag, meta_lm, meta_valid = _open_verified_part_fd()
     fd_open = True
-    retain_part = False
+    retain_part = bool(meta_valid and offset >= RESUME_MIN_KEEP_BYTES)
     checkpoint_bytes = offset
     resp_status: int | None = None
     redir_count = 0
     try:
-        if not skip_disk_check:
-            check_disk_space(
-                cdir,
-                max(0, artifact.size_bytes - offset) + DOWNLOAD_HEADROOM_BYTES,
-                state_dir=state_dir,
-                purpose=diag_component,
-                allow_macos_important_usage=False,
-            )
-
         # Already complete in .part (e.g., interrupted right after full transfer): verify directly first!
         if offset == artifact.size_bytes:
             os.close(fd)
@@ -975,9 +1020,11 @@ def download_artifact_resumable(
                 if pcompat.IS_WINDOWS:
                     pcompat.harden_private_path(target_path, is_dir=False)
                 _unlink_part_pair(Path('/nonexistent'), meta_path)
+                retain_part = True
                 return target_path, 200, 0
+            retain_part = False
             _unlink_part_pair(part_path, meta_path)
-            fd, offset, meta_etag, meta_lm = _open_verified_part_fd()
+            fd, offset, meta_etag, meta_lm, meta_valid = _open_verified_part_fd()
             fd_open = True
             checkpoint_bytes = 0
 
@@ -1008,11 +1055,13 @@ def download_artifact_resumable(
                         if pcompat.IS_WINDOWS:
                             pcompat.harden_private_path(target_path, is_dir=False)
                         _unlink_part_pair(Path('/nonexistent'), meta_path)
+                        retain_part = True
                         return target_path, 416, 0
+                    retain_part = False
                     _unlink_part_pair(part_path, meta_path)
                     if attempt_fresh:
                         raise
-                    fd, offset, meta_etag, meta_lm = _open_verified_part_fd()
+                    fd, offset, meta_etag, meta_lm, meta_valid = _open_verified_part_fd()
                     fd_open = True
                     checkpoint_bytes = 0
                     continue
@@ -1020,8 +1069,6 @@ def download_artifact_resumable(
 
             with resp:
                 if callable(cancel_check) and cancel_check():
-                    if checkpoint_bytes >= RESUME_MIN_KEEP_BYTES:
-                        retain_part = True
                     raise DebianArtifactError('golden_build_cancelled', 'Debian 13 母镜像构建已取消')
                 status = getattr(resp, 'status', 200)
                 resp_status = status if isinstance(status, int) else 200
@@ -1030,11 +1077,13 @@ def download_artifact_resumable(
                 if isinstance(final_url, str) and final_url:
                     pf = urllib.parse.urlparse(final_url)
                     if pf.scheme != 'https' or not _host_allowed(pf.hostname or '', artifact.allowed_hosts):
+                        retain_part = False
                         raise DebianArtifactError('disallowed_redirect', '下载重定向到未授权地址，已拒绝')
 
                 headers = getattr(resp, 'headers', None)
                 if extra_headers is not None and resp_status == 206:
                     if not _parse_strict_content_range(headers, expected_offset=offset, expected_size=artifact.size_bytes):
+                        retain_part = False
                         _unlink_part_pair(part_path, meta_path)
                         raise DebianArtifactError('debian_bad_response', '镜像返回的 Content-Range 无效')
                 elif resp_status == 200:
@@ -1043,14 +1092,17 @@ def download_artifact_resumable(
                         try:
                             cl_val = int(str(cl_raw).strip())
                         except ValueError:
+                            retain_part = False
                             raise DebianArtifactError('debian_bad_response', '镜像返回的 Content-Length 无效') from None
                         if cl_val != artifact.size_bytes:
+                            retain_part = False
                             raise DebianArtifactError('debian_bad_response', '镜像返回的体积与预期不一致')
                     if offset > 0:
                         os.lseek(fd, 0, os.SEEK_SET)
                         os.ftruncate(fd, 0)
                         offset = 0
                         checkpoint_bytes = 0
+                        retain_part = False
                 else:
                     raise DebianArtifactError('debian_bad_response', f'镜像返回状态码 {resp_status}')
 
@@ -1090,15 +1142,14 @@ def download_artifact_resumable(
                         chunk = read_fn(64 * 1024)
                         if not chunk:
                             break
-                        total += len(chunk)
-                        if total > artifact.size_bytes:
+                        if total + len(chunk) > artifact.size_bytes:
+                            retain_part = False
                             raise DebianArtifactError('debian_size_exceeded', '下载体积超出预期')
-                        try:
-                            os.write(fd, chunk)
-                        except OSError as exc:
-                            raise DebianArtifactError('debian_disk_write_failed', f'写入本地缓存盘失败（{exc.errno or type(exc).__name__}）') from None
+                        _write_all(fd, chunk)
+                        total += len(chunk)
                         if (total - last_checkpoint) >= RESUME_CHECKPOINT_BYTES:
                             _flush_checkpoint(total)
+                            retain_part = True
                         now = time.monotonic()
                         if slow_window_seconds is not None and min_rate_bytes is not None:
                             if slow_since is None:
@@ -1146,8 +1197,11 @@ def download_artifact_resumable(
                             downloaded_bytes=total,
                         )
                         retain_part = True
+                    else:
+                        retain_part = False
                     raise DebianArtifactError('debian_short_read', '下载不完整（连接提前中断）')
                 if not verify_digest(artifact, part_path):
+                    retain_part = False
                     raise DebianArtifactError('debian_digest_mismatch', '下载文件校验和不匹配，已拒绝使用')
                 try:
                     pcompat.harden_private_path(part_path, is_dir=False)
@@ -1751,6 +1805,14 @@ def ensure_debian_gvproxy(
             raise DebianArtifactError('invalid_proxy_port', '下载代理端口必须在 1024..65535 之间')
         if type(deadline_seconds) is not int or not 0 < deadline_seconds <= host_artifacts.MAX_DEADLINE_SECONDS:
             raise DebianArtifactError('invalid_deadline', '下载超时上限参数无效')
+        if not skip_disk_check:
+            check_disk_space(
+                bin_dir,
+                64 * 1024 * 1024 + DOWNLOAD_HEADROOM_BYTES,
+                state_dir=state_dir,
+                purpose='gvproxy',
+                allow_macos_important_usage=True,
+            )
         loopback_proxy = f'http://127.0.0.1:{proxy_port}' if proxy_port is not None else None
         try:
             package = host_artifacts.acquire(

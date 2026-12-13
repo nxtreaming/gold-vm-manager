@@ -326,6 +326,84 @@ class DebianArtifactsG06Tests(unittest.TestCase):
             pcompat.unlock_fd(lock_fd)
             os.close(lock_fd)
 
+    def test_download_artifact_resumable_retains_part_on_preconnect_5xx_and_disk_preflight_and_handles_short_write(self):
+        body = (b'C' * 70000) + (b'D' * 50000)
+        art = self._make_artifact(body)
+        cdir = artifacts.cache_dir(self.state_dir)
+        artifacts.registry.private_dir(artifacts.debian_root(self.state_dir))
+        artifacts.registry.private_dir(cdir)
+        part_p, meta_p = artifacts.part_paths_for_debian_image(cdir, arch='arm64', source_key='official')
+        target_p = cdir / art.filename
+
+        part_p.write_bytes(body[:70000])
+        artifacts._write_part_meta_atomic(meta_p, artifact=art, source_key='official', etag='"e1"', last_modified=None, downloaded_bytes=70000)
+
+        # G06-H1: Pre-connection URLError & HTTPError 503 MUST NOT delete existing >=64KiB .part or .part.json!
+        with patch.object(artifacts, 'pinned_urlopen', side_effect=urllib.error.URLError('connect timed out')):
+            with self.assertRaises(urllib.error.URLError):
+                artifacts.download_artifact_resumable(
+                    art, state_dir=self.state_dir, cdir=cdir, part_path=part_p, meta_path=meta_p,
+                    target_path=target_p, source_key='official', skip_disk_check=True,
+                )
+        self.assertTrue(part_p.is_file() and meta_p.is_file())
+        self.assertEqual(artifacts.valid_partial_bytes(part_p, meta_p, artifact=art, source_key='official'), 70000)
+
+        with patch.object(artifacts, 'pinned_urlopen', side_effect=urllib.error.HTTPError(art.url, 503, 'Busy', {}, None)):
+            with self.assertRaises(urllib.error.HTTPError):
+                artifacts.download_artifact_resumable(
+                    art, state_dir=self.state_dir, cdir=cdir, part_path=part_p, meta_path=meta_p,
+                    target_path=target_p, source_key='official', skip_disk_check=True,
+                )
+        self.assertTrue(part_p.is_file() and meta_p.is_file())
+
+        # G06-H1: Disk preflight failure BEFORE opening fd MUST NOT delete existing >=64KiB .part!
+        with patch.object(artifacts, 'check_disk_space', side_effect=artifacts.DebianArtifactError('insufficient_disk_space', 'low')):
+            with self.assertRaises(artifacts.DebianArtifactError) as ctx_disk:
+                artifacts.download_artifact_resumable(
+                    art, state_dir=self.state_dir, cdir=cdir, part_path=part_p, meta_path=meta_p,
+                    target_path=target_p, source_key='official', skip_disk_check=False,
+                )
+        self.assertEqual(ctx_disk.exception.code, 'insufficient_disk_space')
+        self.assertTrue(part_p.is_file() and meta_p.is_file())
+
+        # G06-M5: Short write retries loop cleanly and finishes resume via 206!
+        real_write = artifacts.os.write
+
+        def short_once_write(fd, data):
+            if len(data) > 100:
+                return real_write(fd, bytes(data)[:100])
+            return real_write(fd, data)
+
+        with patch.object(artifacts, 'pinned_urlopen', return_value=_RangeResp(
+            body[70000:], status=206, headers={'Content-Range': f'bytes 70000-{len(body)-1}/{len(body)}', 'ETag': '"e1"'}, url=art.url,
+        )), patch.object(artifacts.os, 'write', side_effect=short_once_write):
+            out_p, st, _ = artifacts.download_artifact_resumable(
+                art, state_dir=self.state_dir, cdir=cdir, part_path=part_p, meta_path=meta_p,
+                target_path=target_p, source_key='official', skip_disk_check=True,
+            )
+        self.assertEqual(st, 206)
+        self.assertEqual(out_p.read_bytes(), body)
+        target_p.unlink()
+
+        # G06-M5: Truncated .part (st_size < checkpoint) resets cleanly instead of creating hole!
+        part_p.write_bytes(body[:1000])
+        artifacts._write_part_meta_atomic(meta_p, artifact=art, source_key='official', etag='"e1"', last_modified=None, downloaded_bytes=70000)
+        self.assertEqual(artifacts.valid_partial_bytes(part_p, meta_p, artifact=art, source_key='official'), 0)
+        calls = []
+
+        def open_fresh(a, **kw):
+            calls.append(kw.get('extra_headers'))
+            return _RangeResp(body, status=200, headers={'Content-Length': str(len(body))}, url=a.url)
+
+        with patch.object(artifacts, 'pinned_urlopen', side_effect=open_fresh):
+            out_p2, st2, _ = artifacts.download_artifact_resumable(
+                art, state_dir=self.state_dir, cdir=cdir, part_path=part_p, meta_path=meta_p,
+                target_path=target_p, source_key='official', skip_disk_check=True,
+            )
+        self.assertEqual(calls, [None])
+        self.assertEqual(st2, 200)
+        self.assertEqual(out_p2.read_bytes(), body)
+
 
 if __name__ == '__main__':
     unittest.main()

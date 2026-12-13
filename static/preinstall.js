@@ -50,6 +50,8 @@
     yaml_file_unsafe: '无法安全读取指定的 YAML 文件，请检查权限、链接及文件大小。',
     yaml_file_changed: '指定的 YAML 文件自检查后已发生变化，请重新检查确认后再保存。',
     too_many_nodes: '配置中节点数量超过 16 个上限，请在下方勾选最多 16 个节点后继续。',
+    too_many_nodes_for_inspect: '配置文件节点总数超过单次体检上限（128 个），请裁剪配置文件后重试。',
+    invalid_selection: '节点筛选索引无效、未按顺序排列或与当前模式不匹配。',
     invalid_node_type: 'proxies 列表中存在非对象类型的条目，请检查缩进。',
     unsupported_directive: '不支持 script / provider / path / file 等外部下载或脚本指令。',
     unsupported_proxy_type: '节点协议不受支持（仅支持 tuic、vless、trojan、ss、hysteria2、anytls 及链式 socks5/http）。',
@@ -94,6 +96,7 @@
     dialer_proxy_reserved: 'dialer-proxy 不能引用 direct / reject 等内置出站名称。',
     dialer_proxy_target_missing: 'dialer-proxy 引用的上游节点未在本次选中节点中找到，请检查拼写或勾选该上游节点。',
     dialer_proxy_target_duplicate: 'dialer-proxy 引用的上游节点名称存在重复，请改为唯一名称。',
+    dialer_proxy_unselected: 'dialer-proxy 引用的上游节点未被当前选中，请一并勾选该上游节点。',
     chain_only_requires_dialer: 'SOCKS5 / HTTP 节点必须通过 dialer-proxy 指定加密上游，不能直接作为入口节点。',
     chain_only_cannot_be_upstream: 'SOCKS5 / HTTP 节点只能作为落地出口，不能充当其他节点的 dialer-proxy 上游。',
     dialer_proxy_loop: 'dialer-proxy 链路存在环路，请修正依赖关系。',
@@ -106,13 +109,24 @@
     store_io_failed: '无法写入本机私有配置存储，请检查目录权限。',
     store_replay_failed: '私有配置策略复核未通过，请重新检查配置文件。',
   };
+  const ALLOWED_ISSUE_KEYPATHS = new Set([
+    'name', 'type', 'server', 'port', 'udp', 'dialer-proxy',
+    'uuid', 'password', 'sni', 'disable-sni', 'reduce-rtt',
+    'congestion-controller', 'udp-relay-mode', 'request-timeout',
+    'heartbeat-interval', 'max-udp-relay-packet-size', 'alpn', 'skip-cert-verify',
+    'tls', 'network', 'servername', 'flow', 'reality-opts', 'packet-encoding',
+    'reality-opts.public-key', 'reality-opts.short-id', 'client-fingerprint',
+    'cipher', 'up', 'down', 'obfs', 'obfs-password',
+    'idle-session-check-interval', 'idle-session-timeout', 'min-idle-session',
+    'username', 'root', 'proxies', 'proxies[i]', 'submission', 'yaml_text',
+  ]);
   function formatVpnIssueText(iss) {
     const code = typeof iss?.code === 'string' ? iss.code : '';
     const msg = Object.hasOwn(VPN_ISSUE_MESSAGES, code) ? VPN_ISSUE_MESSAGES[code] : '未知校验项（请核对配置格式与节点字段）。';
     const prefix = [];
     if (Number.isInteger(iss?.node_index) && iss.node_index >= 1) prefix.push(`节点 ${String(iss.node_index).padStart(2, '0')}`);
     if (Number.isInteger(iss?.yaml_line) && iss.yaml_line >= 1) prefix.push(`第 ${iss.yaml_line} 行`);
-    if (typeof iss?.keypath === 'string' && iss.keypath) prefix.push(`字段 ${iss.keypath}`);
+    if (typeof iss?.keypath === 'string' && ALLOWED_ISSUE_KEYPATHS.has(iss.keypath)) prefix.push(`字段 ${iss.keypath}`);
     return prefix.length ? `[${prefix.join(' · ')}] ${msg}` : msg;
   }
   function need(ok, message) { if (!ok) throw new Error(message); }
@@ -438,7 +452,10 @@
       const maxSel = Number.isInteger(details.max_selectable_nodes) ? details.max_selectable_nodes : 16;
       const curSet = new Set(Array.isArray(selectedIndices) && selectedIndices.length
         ? selectedIndices
-        : nodes.filter(nd => nd.selectable && !nd.issue_codes?.length).slice(0, maxSel).map(nd => nd.index));
+        : nodes.filter(nd => {
+          const errs = Array.isArray(nd.error_codes) ? nd.error_codes : (Array.isArray(nd.issue_codes) ? nd.issue_codes : []);
+          return nd.selectable && errs.length === 0;
+        }).slice(0, maxSel).map(nd => nd.index));
       if (curSet.size === 0) nodes.slice(0, maxSel).forEach(nd => curSet.add(nd.index));
       selectedIndices = [...curSet].sort((a, b) => a - b);
       subsetBox.replaceChildren();
@@ -462,7 +479,8 @@
         const tags = [];
         if (nd.yaml_line) tags.push(`第 ${nd.yaml_line} 行`);
         if (nd.chain_exit_only) tags.push('仅作链式出口（不可作上游）');
-        if (Array.isArray(nd.issue_codes) && nd.issue_codes.length) tags.push(`异常(${nd.issue_codes.length})`);
+        const errList = Array.isArray(nd.error_codes) ? nd.error_codes : (Array.isArray(nd.issue_codes) ? nd.issue_codes : []);
+        if (errList.length) tags.push(`异常(${errList.length})`);
         const suffix = tags.length ? ` · ${tags.join(' · ')}` : '';
         row.append(cb, node('span', '', `${nd.display_label} · ${protoLabel}${suffix}`));
         subsetBox.append(row);

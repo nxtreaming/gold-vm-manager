@@ -1981,4 +1981,8 @@ button:disabled,
   margin-bottom: 6px;
 }
 .diagnostics-actions { flex-wrap: wrap; gap: 8px; }
+.diagnostics-summary-header { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; }
+.diagnostics-summary-note { margin: 0; }
+.diagnostics-summary-actions { display: flex; gap: 6px; }
+.diagnostics-summary-pre { margin: 0; white-space: pre-wrap; word-break: break-word; }
 .debian-action-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }

@@ -689,6 +689,17 @@ class TestDiagnosticsRedactionAndSecurity(unittest.TestCase):
                     ctrl.diagnostics_summary()
                     self.assertEqual(len(calls), 2)
 
+    def test_collect_redacted_summary_filters_non_finite_golden_progress(self):
+        with tempfile.TemporaryDirectory() as td:
+            state_dir = Path(td) / 'state'
+            (state_dir / 'debian').mkdir(parents=True)
+            (state_dir / 'debian' / 'golden-build.json').write_text(
+                '{"phase":"failed","progress":NaN,"error":"timeout"}\n', encoding='utf-8',
+            )
+            res = diag.collect_redacted_summary_only(state_dir, app_version='1.7.17', home_dir=Path(td))
+            self.assertIsNone(res['golden_build']['progress'])
+            json.dumps(res, allow_nan=False)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -700,13 +700,15 @@ def ensure_debian_base_image(
         for source_key, cand in candidates:
             pp, mp = artifacts.part_paths_for_debian_image(cdir, arch=target_arch, source_key=source_key)
             best_part = max(best_part, artifacts.valid_partial_bytes(pp, mp, artifact=cand, source_key=source_key))
-        artifacts.check_disk_space(
+        disk_info = artifacts.check_disk_space(
             cdir,
             max(0, artifact.size_bytes - best_part) + artifacts.DOWNLOAD_HEADROOM_BYTES,
             state_dir=state_dir,
             purpose='debian_image',
-            allow_macos_important_usage=False,
+            allow_macos_important_usage=True,
         )
+        if disk_info.get('warning') and callable(progress_cb):
+            progress_cb('downloading_debian', 26, '磁盘严格可用空间紧张，将依赖系统可清理空间继续下载…')
 
     failures: list[str] = []
     arch_label = target_arch.upper()

@@ -8,6 +8,8 @@ on graceful SIGUSR2 shutdown, and never falls back to host networking.
 """
 from __future__ import annotations
 
+LAUNCHER_CAPABILITIES = ('headless', 'no-clipboard')
+
 import argparse
 import base64
 import errno
@@ -448,13 +450,19 @@ rmdir /run/gold-vnc 2>/dev/null || true"""
             vnc_mkdir = ' /home/golduser/.vnc /home/golduser/.config/openbox' if not headless else ''
             secret_preamble = (
                 '# Keep /dev/ttyS0 root-only (never chmod 0666) so unprivileged golduser cannot flood serial.log or spoof markers.\n'
+                'chown root:root /dev/ttyS0 2>/dev/null || true\n'
+                'chmod 0600 /dev/ttyS0 2>/dev/null || true\n'
                 '# Mount private read-only GVMSECRETS ISO once, consume secrets, then unmount.\n'
                 f'mkdir -p /run/gold-secrets /etc/mihomo{vnc_mkdir}\n'
                 f'chmod 0700 /run/gold-secrets /etc/mihomo{(" /home/golduser/.vnc" if not headless else "")}\n'
                 'mount -t iso9660 -o ro LABEL=GVMSECRETS /run/gold-secrets 2>/dev/null || true'
             )
         else:
-            secret_preamble = '# Keep /dev/ttyS0 root-only (never chmod 0666).'
+            secret_preamble = (
+                '# Keep /dev/ttyS0 root-only (never chmod 0666).\n'
+                'chown root:root /dev/ttyS0 2>/dev/null || true\n'
+                'chmod 0600 /dev/ttyS0 2>/dev/null || true'
+            )
         mount_lines = ['mkdir -p /mnt/shared']
         if share_mounts and share_port is not None:
             mount_lines.append(
@@ -1534,14 +1542,17 @@ def _run_vm_windows_qemu(
                         _eject_and_wipe_secrets()
                         _write_status(vdir, status)
                 if headless and not headless_ready:
-                    ready_scan_offset, saw_ready = _scan_serial_for_marker(serial_log, ready_scan_offset, ready_marker)
+                    next_ready_offset, saw_ready = _scan_serial_for_marker(serial_log, ready_scan_offset, ready_marker)
                     if saw_ready and ejected_secrets:
+                        ready_scan_offset = next_ready_offset
                         headless_ready = True
                         status['headless_ready'] = True
                         status['state'] = 'running'
                         _write_status(vdir, status)
                         if self_test and not sent_acpi:
                             graceful_requested = True
+                    elif not saw_ready:
+                        ready_scan_offset = next_ready_offset
 
             if has_secrets_media and not ejected_secrets and not receipt_warning_recorded and (now - t_start > 120.0):
                 receipt_warning_recorded = True
@@ -2059,8 +2070,9 @@ def run_vm(
                         _cleanup_stage_secrets((vnc_pass_file, vpn_config_file))
                         _write_status(vdir, status)
                 if headless and not headless_ready:
-                    ready_scan_offset, saw_ready = _scan_serial_for_marker(serial_log, ready_scan_offset, ready_marker)
+                    next_ready_offset, saw_ready = _scan_serial_for_marker(serial_log, ready_scan_offset, ready_marker)
                     if saw_ready and secrets_wiped:
+                        ready_scan_offset = next_ready_offset
                         headless_ready = True
                         status['headless_ready'] = True
                         if status['state'] == 'starting':
@@ -2069,6 +2081,8 @@ def run_vm(
                         if self_test and not acpi.sent_initial:
                             graceful_requested = True
                             user_requested_stop = True
+                    elif not saw_ready:
+                        ready_scan_offset = next_ready_offset
 
             if has_secrets_media and not secrets_wiped and not receipt_warning_recorded and (now - t_start > 120.0):
                 receipt_warning_recorded = True

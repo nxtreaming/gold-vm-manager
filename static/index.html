@@ -292,14 +292,14 @@
     </div>
     <p id="diagnostics-status" class="modal-description">已自动排除访问令牌、代理节点配置、密码与虚拟机文件；发送前建议自行打开复查。</p>
     <div id="diagnostics-summary-section" class="diagnostics-result-box">
-      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px">
-        <span class="form-note" style="margin:0">轻量脱敏故障摘要（不触碰桌面目录、不主动探测 DNS）：</span>
-        <span style="display:flex;gap:6px">
+      <div class="diagnostics-summary-header">
+        <span class="form-note diagnostics-summary-note">轻量脱敏故障摘要（不触碰桌面目录、不主动探测 DNS）：</span>
+        <span class="diagnostics-summary-actions">
           <button id="diagnostics-summary-refresh-btn" class="button button-secondary" type="button">刷新摘要</button>
           <button id="diagnostics-copy-summary-btn" class="button button-secondary" type="button">复制故障摘要</button>
         </span>
       </div>
-      <pre id="diagnostics-summary-text" class="diagnostics-path" style="margin:0;white-space:pre-wrap;word-break:break-word">点击「刷新摘要」获取轻量故障概况</pre>
+      <pre id="diagnostics-summary-text" class="diagnostics-path diagnostics-summary-pre">点击「刷新摘要」获取轻量故障概况</pre>
       <p id="diagnostics-summary-note" class="form-note" hidden></p>
     </div>
     <label class="checkbox-label">

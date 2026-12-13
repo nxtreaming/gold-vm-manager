@@ -17,6 +17,7 @@ import uuid
 
 MAX_INPUT_BYTES = 256 * 1024
 MAX_NODES = 16
+MAX_INSPECT_NODES = 128
 MAX_CHAIN_NODES = 4
 MAX_TREE_NODES = 8192
 MAX_DEPTH = 16
@@ -56,28 +57,31 @@ begin
       end
     end
   end
-  todo = [[tree, 0]]; count = 0
-  until todo.empty?
-    n, depth = todo.pop
-    count += 1
-    ln = n.respond_to?(:start_line) && n.start_line ? n.start_line + 1 : 0
-    emit_err('yaml_depth_limit', ln) if count > 8192 || depth > 18
-    emit_err('yaml_anchor_alias', ln) if n.is_a?(Psych::Nodes::Alias)
-    emit_err('yaml_anchor_alias', ln) if n.respond_to?(:anchor) && n.anchor
-    emit_err('yaml_tag_disallowed', ln) if n.respond_to?(:tag) && n.tag
-    if n.is_a?(Psych::Nodes::Mapping)
+  count_ref = [0]
+  walk_ast = ->(node, depth) do
+    count_ref[0] += 1
+    ln = node.respond_to?(:start_line) && node.start_line ? node.start_line + 1 : 0
+    emit_err('yaml_depth_limit', ln) if count_ref[0] > 8192 || depth > 18
+    emit_err('yaml_anchor_alias', ln) if node.is_a?(Psych::Nodes::Alias)
+    emit_err('yaml_anchor_alias', ln) if node.respond_to?(:anchor) && node.anchor
+    emit_err('yaml_tag_disallowed', ln) if node.respond_to?(:tag) && node.tag
+    if node.is_a?(Psych::Nodes::Mapping)
       seen_keys = {}
-      n.children.each_slice(2) do |k, _v|
+      node.children.each_slice(2) do |k, v|
         kln = k.respond_to?(:start_line) && k.start_line ? k.start_line + 1 : ln
         emit_err('yaml_invalid_key', kln) unless k.is_a?(Psych::Nodes::Scalar)
         emit_err('yaml_merge_key', kln) if k.value == '<<'
         emit_err('yaml_invalid_key', kln) if k.value.bytesize > 256
         emit_err('yaml_duplicate_key', kln) if seen_keys.key?(k.value)
         seen_keys[k.value] = true
+        walk_ast.call(k, depth + 1)
+        walk_ast.call(v, depth + 1)
       end
+    else
+      (node.children || []).each { |child| walk_ast.call(child, depth + 1) }
     end
-    (n.children || []).reverse_each { |child| todo << [child, depth + 1] }
   end
+  walk_ast.call(tree, 0)
   obj = YAML.safe_load(text, permitted_classes: [], permitted_symbols: [], aliases: false)
   # JSON.generate would silently stringify boolean/numeric/null mapping keys.
   # Validate actual safe_load types before that lossy conversion.
@@ -153,6 +157,8 @@ class VPNNodeReport:
     yaml_line: int | None = None
 
     def to_dict(self) -> dict:
+        err_codes = [iss.code for iss in self.issues if iss.severity == 'error']
+        info_codes = [iss.code for iss in self.issues if iss.severity == 'info']
         return {
             'index': self.index,
             'display_label': self.display_label,
@@ -161,7 +167,9 @@ class VPNNodeReport:
             'chain_exit_only': bool(self.chain_exit_only),
             'selectable': bool(self.selectable),
             'yaml_line': self.yaml_line,
-            'issue_codes': [iss.code for iss in self.issues],
+            'issue_codes': err_codes,
+            'error_codes': err_codes,
+            'info_codes': info_codes,
         }
 
 
@@ -394,21 +402,6 @@ _DANGEROUS_KEYS = {
 }
 
 
-def _reject_directives(value):
-    todo = [value]
-    while todo:
-        item = todo.pop()
-        if type(item) is dict:
-            for key, child in item.items():
-                words = set(key.lower().replace('_', '-').split('-'))
-                if (key.lower() in _DANGEROUS_KEYS or
-                        words & {'script', 'scripts', 'provider', 'providers', 'path', 'file'}):
-                    _fail('Scripts, providers, downloads and file directives are not supported')
-                todo.append(child)
-        elif type(item) is list:
-            todo.extend(item)
-
-
 def _text(value, maximum=4096):
     if type(value) is not str or not 1 <= len(value) <= maximum:
         _fail('Proxy text option is invalid')
@@ -576,122 +569,6 @@ def _chain_only_static(raw):
         except ValueError:
             _fail('SOCKS5 TLS requires a literal public IPv4 server address')
     return tls_enabled, username, password, insecure
-
-
-def _anytls_static(raw):
-    """Static validation for AnyTLS nodes (runs in Phase 1 before any DNS)."""
-    password = _text(raw.get('password'))
-    # Type check only; an explicit true is kept and warned about by _tls.
-    _boolean(raw, 'skip-cert-verify', False)
-    if 'sni' in raw:
-        sni = raw['sni']
-        if not _hostname(sni):
-            _public_ipv4(sni)
-    if 'alpn' in raw:
-        _validate_alpn(raw['alpn'])
-    if 'client-fingerprint' in raw:
-        _validate_fingerprint(raw['client-fingerprint'])
-    session_opts = {}
-    for key in ('idle-session-check-interval', 'idle-session-timeout'):
-        if key in raw:
-            session_opts[key] = _integer(raw[key], 6, 3600)
-    if 'min-idle-session' in raw:
-        session_opts['min-idle-session'] = _integer(raw['min-idle-session'], 0, 64)
-    return password, session_opts
-
-
-def _plan_chain(raw_nodes, warnings):
-    """Phase 1: validate node skeletons, chain-only/AnyTLS static options, and dialer-proxy DAG before any DNS lookup."""
-    count = len(raw_nodes)
-    types = {}
-    udps = {}
-    chain_only_specs = {}
-    anytls_specs = {}
-    name_counts = {}
-    name_to_index = {}
-    raw_dialers = {}
-    for index, raw in enumerate(raw_nodes, 1):
-        if type(raw) is not dict or type(raw.get('type')) is not str or raw['type'] not in SUPPORTED_TYPES:
-            _fail('Unsupported proxy type; supported types are tuic, vless, trojan, ss, hysteria2, anytls, and chained socks5 or http')
-        kind = raw['type']
-        if set(raw) - _OPTIONS[kind]:
-            _fail('Unsupported proxy options; no permissive fallback')
-        if kind in CHAIN_ONLY_TYPES:
-            udp = _boolean(raw, 'udp', False)
-            if udp:
-                _fail('UDP is not supported for chained SOCKS5 or HTTP exit nodes')
-            chain_only_specs[index] = _chain_only_static(raw)
-        else:
-            udp = _boolean(raw, 'udp', True)
-            if kind == 'anytls':
-                anytls_specs[index] = _anytls_static(raw)
-            if kind == 'vless' and 'reality-opts' in raw and _boolean(raw, 'skip-cert-verify', False):
-                # Reality authenticates with its own public key; how Mihomo treats
-                # skip-cert-verify there is not reviewed, so keep rejecting it.
-                _fail('VLESS Reality does not support skip-cert-verify: true')
-        types[index] = kind
-        udps[index] = udp
-        if 'name' in raw:
-            orig_name = _text(raw['name'], 256)
-            warnings.add(_NAME_WARNING)
-            name_counts[orig_name] = name_counts.get(orig_name, 0) + 1
-            name_to_index.setdefault(orig_name, index)
-        if 'dialer-proxy' in raw:
-            dp = raw['dialer-proxy']
-            if type(dp) is not str or not 1 <= len(dp) <= 256 or not dp.strip():
-                _fail('Proxy dialer-proxy must be a non-empty node name')
-            if dp.strip().lower() in _RESERVED_OUTBOUNDS:
-                _fail('Proxy dialer-proxy cannot reference built-in outbound names')
-            raw_dialers[index] = dp
-
-    upstream = {}
-    for index in range(1, count + 1):
-        if index not in raw_dialers:
-            upstream[index] = None
-            continue
-        dp = raw_dialers[index]
-        if dp not in name_counts:
-            _fail('Proxy dialer-proxy must reference an explicit proxy node defined in proxies')
-        if name_counts[dp] > 1:
-            _fail('Proxy dialer-proxy target name is duplicated in proxies')
-        upstream[index] = name_to_index[dp]
-
-    for index in range(1, count + 1):
-        kind = types[index]
-        parent = upstream[index]
-        if kind in CHAIN_ONLY_TYPES and parent is None:
-            _fail('SOCKS5 and HTTP proxies must specify dialer-proxy and cannot be used as entry nodes')
-        if parent is not None and (types[parent] in CHAIN_ONLY_TYPES or types[parent] not in ENCRYPTED_TYPES):
-            _fail('SOCKS5 and HTTP proxies can only be used as exit nodes, not as dialer-proxy upstreams')
-        seen = {index}
-        curr = parent
-        chain_len = 1
-        while curr is not None:
-            if curr in seen:
-                _fail('Proxy dialer-proxy chain must not contain loops')
-            seen.add(curr)
-            chain_len += 1
-            if chain_len > MAX_CHAIN_NODES:
-                _fail('Proxy dialer-proxy chain exceeds maximum length of four nodes')
-            curr = upstream[curr]
-        needs_udp = kind in ('tuic', 'hysteria2') or (kind == 'ss' and udps[index])
-        if needs_udp and parent is not None:
-            curr = parent
-            while curr is not None:
-                if types[curr] == 'anytls':
-                    _fail('UDP-dependent chained proxy cannot use AnyTLS as a dialer-proxy upstream')
-                if not udps[curr]:
-                    _fail('UDP-dependent chained proxy requires upstream nodes with UDP enabled')
-                if types[curr] in ('vless', 'trojan'):
-                    break
-                curr = upstream[curr]
-
-    roots = [i for i in range(1, count + 1) if upstream[i] is None]
-    transits = {u for u in upstream.values() if u is not None}
-    exits = [i for i in range(1, count + 1) if i not in transits]
-    if not roots or not exits:  # Unreachable after DAG check; defense-in-depth against regressions.
-        _fail('Proxy dialer-proxy chain must have at least one entry and one exit node')
-    return upstream, udps, chain_only_specs, anytls_specs
 
 
 def _node(raw, index, upstream_index, udp, chain_only_spec, anytls_spec, resolver, cache, warnings):
@@ -872,13 +749,11 @@ def _validate_selected_indices(selected_indices, total_nodes: int) -> tuple[int,
     if selected_indices is None:
         return None
     if type(selected_indices) not in (list, tuple) or not 1 <= len(selected_indices) <= MAX_NODES:
-        _fail('Selected proxy subset must contain one to sixteen indices')
+        raise VPNConfigurationError('Selected proxy subset indices are invalid or out of range', code='invalid_selection') from None
     out: list[int] = []
-    seen: set[int] = set()
     for item in selected_indices:
-        if type(item) is not int or not 1 <= item <= total_nodes or item in seen:
-            _fail('Selected proxy index is invalid or duplicated')
-        seen.add(item)
+        if type(item) is not int or not 1 <= item <= total_nodes or (out and item <= out[-1]):
+            raise VPNConfigurationError('Selected proxy subset indices must be strictly ascending integers', code='invalid_selection') from None
         out.append(item)
     return tuple(out)
 
@@ -1168,20 +1043,44 @@ def _inspect_node_static(
     }
 
 
+def _compute_global_name_index(raw_nodes: list) -> tuple[dict[str, int], dict[str, int]]:
+    global_name_counts: dict[str, int] = {}
+    global_name_to_orig: dict[str, int] = {}
+    for orig_i, raw in enumerate(raw_nodes, 1):
+        if type(raw) is dict and 'name' in raw:
+            nm = raw.get('name')
+            if type(nm) is str and 1 <= len(nm) <= 256:
+                global_name_counts[nm] = global_name_counts.get(nm, 0) + 1
+                global_name_to_orig.setdefault(nm, orig_i)
+    return global_name_counts, global_name_to_orig
+
+
 def _inspect_chain_subset(
     meta_by_sub: dict[int, dict],
     count: int,
     issues: list[VPNValidationIssue],
+    *,
+    global_name_counts: dict[str, int] | None = None,
+    global_name_to_orig: dict[str, int] | None = None,
+    orig_to_sub: dict[int, int] | None = None,
 ) -> dict[int, int | None]:
-    """Validate dialer-proxy links, loops, max chain length, and UDP compatibility within a subset."""
-    name_counts: dict[str, int] = {}
-    name_to_sub: dict[str, int] = {}
-    for sub_i in range(1, count + 1):
-        meta = meta_by_sub.get(sub_i)
-        if meta and meta['name'] is not None:
-            nm = meta['name']
-            name_counts[nm] = name_counts.get(nm, 0) + 1
-            name_to_sub.setdefault(nm, sub_i)
+    """Validate dialer-proxy links (using full-file name counts), loops, max chain length, and UDP rules."""
+    if global_name_counts is None or global_name_to_orig is None or orig_to_sub is None:
+        g_counts: dict[str, int] = {}
+        g_to_orig: dict[str, int] = {}
+        o_to_sub: dict[int, int] = {}
+        for sub_i in range(1, count + 1):
+            meta = meta_by_sub.get(sub_i)
+            if meta:
+                o_to_sub[meta['orig_index']] = sub_i
+                if meta['name'] is not None:
+                    nm = meta['name']
+                    g_counts[nm] = g_counts.get(nm, 0) + 1
+                    g_to_orig.setdefault(nm, meta['orig_index'])
+    else:
+        g_counts = global_name_counts
+        g_to_orig = global_name_to_orig
+        o_to_sub = orig_to_sub
 
     upstream: dict[int, int | None] = {}
     for sub_i in range(1, count + 1):
@@ -1192,22 +1091,29 @@ def _inspect_chain_subset(
         dp = meta['dialer']
         orig_i = meta['orig_index']
         ln = meta['yaml_line']
-        if dp not in name_counts:
+        if dp not in g_counts:
             issues.append(_make_issue(
                 'error', 'dialer_proxy_target_missing',
                 'Proxy dialer-proxy must reference an explicit proxy node defined in proxies',
                 node_index=orig_i, keypath='dialer-proxy', yaml_line=ln,
             ))
             upstream[sub_i] = None
-        elif name_counts[dp] > 1:
+        elif g_counts[dp] > 1:
             issues.append(_make_issue(
                 'error', 'dialer_proxy_target_duplicate',
                 'Proxy dialer-proxy target name is duplicated in proxies',
                 node_index=orig_i, keypath='dialer-proxy', yaml_line=ln,
             ))
             upstream[sub_i] = None
+        elif g_to_orig[dp] not in o_to_sub:
+            issues.append(_make_issue(
+                'error', 'dialer_proxy_unselected',
+                'Proxy dialer-proxy target node exists in configuration but was not selected',
+                node_index=orig_i, keypath='dialer-proxy', yaml_line=ln,
+            ))
+            upstream[sub_i] = None
         else:
-            upstream[sub_i] = name_to_sub[dp]
+            upstream[sub_i] = o_to_sub[g_to_orig[dp]]
 
     for sub_i in range(1, count + 1):
         meta = meta_by_sub.get(sub_i)
@@ -1338,7 +1244,26 @@ def _inspect_and_optionally_build(
     if type(raw_nodes) is not list or len(raw_nodes) < 1:
         _fail('VPN submission requires one to sixteen explicit proxy nodes')
     total_nodes = len(raw_nodes)
+    if total_nodes > MAX_INSPECT_NODES:
+        over_iss = _make_issue(
+            'error', 'too_many_nodes_for_inspect',
+            'Too many proxy nodes to inspect safely; maximum is 128',
+            node_index=None, keypath='proxies', yaml_line=None,
+        )
+        raise VPNConfigurationError(
+            over_iss.message,
+            code='too_many_nodes_for_inspect',
+            details={
+                'ok': False, 'input_mode': mode, 'total_nodes': total_nodes,
+                'max_selectable_nodes': MAX_NODES, 'max_inspect_nodes': MAX_INSPECT_NODES,
+                'requires_subset_selection': False, 'selected_indices': None,
+                'issues_truncated': False, 'issues': [over_iss.to_dict()], 'nodes': [],
+            },
+        ) from None
+    if mode == 'fields' and selected_indices is not None:
+        raise VPNConfigurationError('Fields submission does not support subset selection', code='invalid_selection') from None
     norm_selected = _validate_selected_indices(selected_indices, total_nodes)
+    global_name_counts, global_name_to_orig = _compute_global_name_index(raw_nodes)
 
     all_issues: list[VPNValidationIssue] = []
     if total_nodes > MAX_NODES and norm_selected is None:
@@ -1357,7 +1282,12 @@ def _inspect_and_optionally_build(
             if meta is not None:
                 preview_metas[orig_i] = meta
         chain_issues: list[VPNValidationIssue] = []
-        upstream_all = _inspect_chain_subset(preview_metas, total_nodes, chain_issues)
+        upstream_all = _inspect_chain_subset(
+            preview_metas, total_nodes, chain_issues,
+            global_name_counts=global_name_counts,
+            global_name_to_orig=global_name_to_orig,
+            orig_to_sub={i: i for i in range(1, total_nodes + 1)},
+        )
         for iss in chain_issues:
             all_issues.append(iss)
             if iss.node_index in node_issues_map:
@@ -1398,6 +1328,7 @@ def _inspect_and_optionally_build(
 
     effective_indices = norm_selected if norm_selected is not None else tuple(range(1, total_nodes + 1))
     effective_count = len(effective_indices)
+    orig_to_sub = {orig_i: sub_i for sub_i, orig_i in enumerate(effective_indices, 1)}
     sub_metas: dict[int, dict] = {}
     node_issues_map = {orig_i: [] for orig_i in effective_indices}
 
@@ -1419,7 +1350,12 @@ def _inspect_and_optionally_build(
             sub_metas[sub_i] = meta
 
     chain_issues = []
-    upstream = _inspect_chain_subset(sub_metas, effective_count, chain_issues)
+    upstream = _inspect_chain_subset(
+        sub_metas, effective_count, chain_issues,
+        global_name_counts=global_name_counts,
+        global_name_to_orig=global_name_to_orig,
+        orig_to_sub=orig_to_sub,
+    )
     roots = [i for i in range(1, effective_count + 1) if upstream.get(i) is None and i in sub_metas]
     transits = {u for u in upstream.values() if u is not None}
     exits = [i for i in range(1, effective_count + 1) if i not in transits and i in sub_metas]
@@ -1434,24 +1370,42 @@ def _inspect_and_optionally_build(
         if iss.node_index in node_issues_map:
             node_issues_map[iss.node_index].append(iss)
 
-    static_errors = [iss for iss in all_issues if iss.severity == 'error']
-    if static_errors or not build:
-        node_reports = []
-        for sub_i, orig_i in enumerate(effective_indices, 1):
-            meta = sub_metas.get(sub_i)
-            up_sub = upstream.get(sub_i)
-            up_orig = sub_metas[up_sub]['orig_index'] if (up_sub is not None and up_sub in sub_metas) else None
+    def _build_all_node_reports() -> list[VPNNodeReport]:
+        # When total_nodes > MAX_NODES, keep returning full 1..total_nodes metadata so UI selector never traps selection.
+        reports: list[VPNNodeReport] = []
+        target_indices = range(1, total_nodes + 1) if total_nodes > MAX_NODES else effective_indices
+        for orig_i in target_indices:
+            if orig_i in orig_to_sub:
+                sub_i = orig_to_sub[orig_i]
+                meta = sub_metas.get(sub_i)
+                up_sub = upstream.get(sub_i)
+                up_orig = sub_metas[up_sub]['orig_index'] if (up_sub is not None and up_sub in sub_metas) else None
+                n_iss = tuple(node_issues_map[orig_i])
+            else:
+                tmp_issues: list[VPNValidationIssue] = []
+                meta = _inspect_node_static(
+                    raw_nodes[orig_i - 1], orig_i,
+                    yaml_line=yaml_lines[orig_i - 1] if orig_i - 1 < len(yaml_lines) else None,
+                    require_resolver=False, resolver_present=False, warnings=set(), issues=tmp_issues,
+                )
+                dp_name = meta['dialer'] if meta else None
+                up_orig = global_name_to_orig.get(dp_name) if (dp_name and global_name_counts.get(dp_name) == 1) else None
+                n_iss = tuple(tmp_issues)
             proto = meta['kind'] if meta else None
-            node_reports.append(VPNNodeReport(
+            reports.append(VPNNodeReport(
                 index=orig_i,
                 display_label=f'节点 {orig_i:02d}',
                 protocol=proto,
                 dialer_proxy_index=up_orig,
                 chain_exit_only=bool(proto in CHAIN_ONLY_TYPES),
                 selectable=proto in KNOWN_SUPPORTED_TYPES,
-                issues=tuple(node_issues_map[orig_i]),
+                issues=n_iss,
                 yaml_line=yaml_lines[orig_i - 1] if orig_i - 1 < len(yaml_lines) else None,
             ))
+        return reports
+
+    static_errors = [iss for iss in all_issues if iss.severity == 'error']
+    if static_errors or not build:
         ok_flag = not any(iss.severity == 'error' for iss in all_issues)
         report = VPNInspectionReport(
             ok=ok_flag,
@@ -1461,7 +1415,7 @@ def _inspect_and_optionally_build(
             requires_subset_selection=total_nodes > MAX_NODES,
             selected_indices=norm_selected,
             issues=tuple(all_issues),
-            nodes=tuple(node_reports),
+            nodes=tuple(_build_all_node_reports()),
             summary=None,
         )
         return report, None
@@ -1515,21 +1469,6 @@ def _inspect_and_optionally_build(
         all_issues.append(err_iss)
 
     if phase2_errors:
-        node_reports = []
-        for sub_i, orig_i in enumerate(effective_indices, 1):
-            meta = sub_metas[sub_i]
-            up_sub = upstream.get(sub_i)
-            up_orig = sub_metas[up_sub]['orig_index'] if (up_sub is not None and up_sub in sub_metas) else None
-            node_reports.append(VPNNodeReport(
-                index=orig_i,
-                display_label=f'节点 {orig_i:02d}',
-                protocol=meta['kind'],
-                dialer_proxy_index=up_orig,
-                chain_exit_only=bool(meta['kind'] in CHAIN_ONLY_TYPES),
-                selectable=True,
-                issues=tuple(node_issues_map[orig_i]),
-                yaml_line=yaml_lines[orig_i - 1] if orig_i - 1 < len(yaml_lines) else None,
-            ))
         report = VPNInspectionReport(
             ok=False,
             input_mode=mode,
@@ -1538,7 +1477,7 @@ def _inspect_and_optionally_build(
             requires_subset_selection=total_nodes > MAX_NODES,
             selected_indices=norm_selected,
             issues=tuple(all_issues),
-            nodes=tuple(node_reports),
+            nodes=tuple(_build_all_node_reports()),
             summary=None,
         )
         return report, None
@@ -1550,21 +1489,6 @@ def _inspect_and_optionally_build(
                'warnings': sorted(warnings),
                'normalization_required': bool(warnings)}
     cfg = VPNConfiguration(_guest_policy(nodes), tuple(sorted(endpoints)), summary)
-    node_reports = []
-    for sub_i, orig_i in enumerate(effective_indices, 1):
-        meta = sub_metas[sub_i]
-        up_sub = upstream.get(sub_i)
-        up_orig = sub_metas[up_sub]['orig_index'] if (up_sub is not None and up_sub in sub_metas) else None
-        node_reports.append(VPNNodeReport(
-            index=orig_i,
-            display_label=f'节点 {orig_i:02d}',
-            protocol=meta['kind'],
-            dialer_proxy_index=up_orig,
-            chain_exit_only=bool(meta['kind'] in CHAIN_ONLY_TYPES),
-            selectable=True,
-            issues=tuple(node_issues_map[orig_i]),
-            yaml_line=yaml_lines[orig_i - 1] if orig_i - 1 < len(yaml_lines) else None,
-        ))
     report = VPNInspectionReport(
         ok=True,
         input_mode=mode,
@@ -1573,7 +1497,7 @@ def _inspect_and_optionally_build(
         requires_subset_selection=total_nodes > MAX_NODES,
         selected_indices=norm_selected,
         issues=tuple(all_issues),
-        nodes=tuple(node_reports),
+        nodes=tuple(_build_all_node_reports()),
         summary=summary,
     )
     return report, cfg

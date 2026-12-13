@@ -1781,7 +1781,8 @@ class PLAN009InsecureTLSTests(unittest.TestCase):
         self.assertNotIn('TUIC', vpn.KNOWN_SUPPORTED_TYPES)
         many = [node('anytls', name=f'n-{i}', server=f'1.2.3.{i}') for i in range(1, 20)]
         many.append({'name': 'exit-socks', 'type': 'socks5', 'server': '1.2.3.25', 'port': 1080, 'dialer-proxy': 'n-1'})
-        rep = vpn.inspect_submission({'input_mode': 'fields', 'nodes': many})
+        many_yaml = vpn.json.dumps({'proxies': many})
+        rep = vpn.inspect_submission({'input_mode': 'yaml', 'yaml_text': many_yaml})
         self.assertFalse(rep.ok)
         self.assertTrue(rep.requires_subset_selection)
         self.assertEqual(rep.total_nodes, 20)
@@ -1792,20 +1793,64 @@ class PLAN009InsecureTLSTests(unittest.TestCase):
 
         # parse_submission fails with code=too_many_nodes without selected_indices
         with self.assertRaises(vpn.VPNConfigurationError) as ctx:
-            vpn.parse_submission({'input_mode': 'fields', 'nodes': many})
+            vpn.parse_submission({'input_mode': 'yaml', 'yaml_text': many_yaml})
         self.assertEqual(ctx.exception.code, 'too_many_nodes')
         self.assertTrue(ctx.exception.details['requires_subset_selection'])
 
         # Selecting subset including chain entry (1) and exit (20) passes cleanly!
-        cfg = vpn.parse_submission({'input_mode': 'fields', 'nodes': many}, selected_indices=[1, 20])
+        cfg = vpn.parse_submission({'input_mode': 'yaml', 'yaml_text': many_yaml}, selected_indices=[1, 20])
         self.assertEqual(cfg.summary['node_count'], 2)
 
-        # Omitting chain upstream (only selecting exit [20]) fails cleanly with dialer_proxy_target_missing.
+        # Omitting chain upstream (only selecting exit [20]) fails cleanly with dialer_proxy_unselected (R-M8!).
         with self.assertRaises(vpn.VPNConfigurationError) as ctx_miss:
-            vpn.parse_submission({'input_mode': 'fields', 'nodes': many}, selected_indices=[20])
+            vpn.parse_submission({'input_mode': 'yaml', 'yaml_text': many_yaml}, selected_indices=[20])
         err_iss = [i for i in ctx_miss.exception.details['issues'] if i['severity'] == 'error']
-        self.assertEqual(err_iss[0]['code'], 'dialer_proxy_target_missing')
+        self.assertEqual(err_iss[0]['code'], 'dialer_proxy_unselected')
         self.assertEqual(err_iss[0]['node_index'], 20)
+
+    def test_g01_r_m8_global_duplicate_name_limits_and_full_node_list_under_subset(self):
+        # R-M8 (1): Two HK nodes in full file + node 20 dialer-proxy=HK -> selecting only HK#1 and node 20 STILL rejects!
+        nodes_dup = [node('anytls', name='HK', server='1.2.3.1'), node('anytls', name='HK', server='1.2.3.2')]
+        nodes_dup.extend(node('anytls', name=f'u-{i}', server=f'1.2.3.{i}') for i in range(3, 18))
+        nodes_dup.append({'name': 'exit-x', 'type': 'socks5', 'server': '1.2.3.20', 'port': 1080, 'dialer-proxy': 'HK'})
+        yaml_dup = vpn.json.dumps({'proxies': nodes_dup})
+        rep_dup = vpn.inspect_submission({'input_mode': 'yaml', 'yaml_text': yaml_dup}, selected_indices=[1, 18])
+        self.assertFalse(rep_dup.ok)
+        self.assertTrue(any(i.code == 'dialer_proxy_target_duplicate' and i.node_index == 18 for i in rep_dup.issues))
+        with self.assertRaises(vpn.VPNConfigurationError) as ctx_dup:
+            vpn.parse_submission({'input_mode': 'yaml', 'yaml_text': yaml_dup}, selected_indices=[1, 18])
+        self.assertEqual(ctx_dup.exception.code, 'dialer_proxy_target_duplicate')
+        # M4: nodes list still preserves ALL 18 entries even when subset selected!
+        self.assertEqual(len(rep_dup.nodes), 18)
+
+        # R-M8 (2): Two unused duplicate nodes NOT targeted by dialer-proxy pass normally!
+        nodes_unused_dup = [node('anytls', name='DupUnused', server='1.2.3.1'), node('anytls', name='DupUnused', server='1.2.3.2')]
+        nodes_unused_dup.extend(node('anytls', name=f'u-{i}', server=f'1.2.3.{i}') for i in range(3, 19))
+        cfg_ok = vpn.parse_submission({'input_mode': 'yaml', 'yaml_text': vpn.json.dumps({'proxies': nodes_unused_dup})}, selected_indices=[1, 2, 3])
+        self.assertEqual(cfg_ok.summary['node_count'], 3)
+
+        # M4: domain info notice must go into info_codes, leaving error_codes/issue_codes empty.
+        dom_yaml = "proxies:\n  - name: dom\n    type: anytls\n    server: hk.example.com\n    port: 443\n    password: pw\n"
+        rep_dom = vpn.inspect_submission({'input_mode': 'yaml', 'yaml_text': dom_yaml})
+        self.assertTrue(rep_dom.ok)
+        nd_dict = rep_dom.nodes[0].to_dict()
+        self.assertEqual(nd_dict['error_codes'], [])
+        self.assertEqual(nd_dict['issue_codes'], [])
+        self.assertEqual(nd_dict['info_codes'], ['domain_requires_dns_consent'])
+
+        # M1: >128 nodes raises too_many_nodes_for_inspect.
+        many_129 = [node('anytls', server=f'1.2.{(i // 200) + 1}.{(i % 200) + 1}') for i in range(129)]
+        with self.assertRaises(vpn.VPNConfigurationError) as ctx_129:
+            vpn.inspect_submission({'input_mode': 'yaml', 'yaml_text': vpn.json.dumps({'proxies': many_129})})
+        self.assertEqual(ctx_129.exception.code, 'too_many_nodes_for_inspect')
+
+        # L5: fields mode rejects selected_indices & unsorted selected_indices rejected with invalid_selection.
+        with self.assertRaises(vpn.VPNConfigurationError) as ctx_fld:
+            vpn.inspect_submission({'input_mode': 'fields', 'nodes': [node()]}, selected_indices=[1])
+        self.assertEqual(ctx_fld.exception.code, 'invalid_selection')
+        with self.assertRaises(vpn.VPNConfigurationError) as ctx_unsort:
+            vpn.inspect_submission({'input_mode': 'yaml', 'yaml_text': yaml_dup}, selected_indices=[3, 1])
+        self.assertEqual(ctx_unsort.exception.code, 'invalid_selection')
 
     def test_g01_ruby_yaml_error_codes_and_lines(self):
         import sys
