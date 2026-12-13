@@ -489,7 +489,8 @@ class TestReleaseVersionConsistency(unittest.TestCase):
         self.assertIn("'CFBundleShortVersionString':'1.7.17'", src)
         m_build = re.search(r"'CFBundleVersion'\s*:\s*'(\d+)'", src)
         self.assertIsNotNone(m_build)
-        self.assertEqual(int(m_build.group(1)), 32)
+        self.assertEqual(int(m_build.group(1)), 33)
+        self.assertEqual(int(m_build.group(1)), bootstrap.BUILD_NUMBER)
         # Scan all root markdown docs for gold-vm-manager release URLs to ensure zero stale links (N-6).
         for doc_path in sorted(ROOT.glob('*.md')):
             text = doc_path.read_text(encoding='utf-8')

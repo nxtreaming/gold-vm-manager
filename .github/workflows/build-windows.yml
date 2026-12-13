@@ -88,6 +88,8 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
           $ver = python -B -c "import bootstrap; print(bootstrap.CONTROLLER_VERSION)"
+          $build = python -B -c "import bootstrap; print(bootstrap.BUILD_NUMBER)"
+          if ($build -notmatch '^[0-9]{1,5}$') { throw "Invalid bootstrap.BUILD_NUMBER: $build" }
           python -B windows/build_windows_bundle.py --output dist/GoldVMManager --shell-exe build/win-shell/GoldVMManager.exe --python-dir build/win-python
           if (-not (Test-Path dist/GoldVMManager/python/python.exe)) {
             throw "Bundled python/python.exe missing from dist/GoldVMManager"
@@ -102,7 +104,7 @@ jobs:
             if (Test-Path $fallback) { $iscc = Get-Command $fallback }
           }
           if (-not $iscc) { throw "Inno Setup 6 (iscc.exe) not found on windows-2022 runner" }
-          & $iscc.Source "/DMyAppVersion=$ver" "/Odist\release" windows/installer.iss
+          & $iscc.Source "/DMyAppVersion=$ver" "/DMyAppBuildNumber=$build" "/Odist\release" windows/installer.iss
           $exePath = "dist/release/Gold-VM-Manager-$ver-win64-setup.exe"
           if (-not (Test-Path $exePath)) { throw "Expected installer not produced: $exePath" }
           $sums = @()

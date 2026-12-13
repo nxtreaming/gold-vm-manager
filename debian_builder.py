@@ -1723,7 +1723,7 @@ def _build_golden_windows_qemu(
             if child.returncode != 0 or not ok_matched:
                 raise _format_unmarked_failure(_cur)
 
-            report('importing_golden', 95, '正在校验并发布新代际 Debian 13 AMD64 母镜像')
+            report('importing_golden', 95, '正在校验并发布新代际 Debian 13 AMD64 母镜像（保留上一代以便回退）')
             win_features = {
                 'claude_desktop': True,
                 'claude_cli': True,
@@ -1745,6 +1745,9 @@ def _build_golden_windows_qemu(
                 logical_gib_override=float(disk_gib),
                 qemu_img_bin=qemu_img,
                 features=win_features,
+                # build_golden_template holds debian/build.lock for this whole call, so the
+                # publish may prune unreferenced generations (overlay backing gens are kept).
+                build_lock_held=True,
             )
             build_succeeded = True
             report('completed', 100, f'Debian 13 AMD64 母镜像已构建完成（实占 {meta["allocated_mib"]} MiB）')
@@ -2193,7 +2196,7 @@ def build_golden_template(
                 if child.returncode != 0 or not (gvm_out / 'BUILD_OK').is_file():
                     raise _format_unmarked_failure(_guest_marker(step_file))
 
-                report('importing_golden', 95, '正在发布新代际 Debian 13 母镜像并原子切换')
+                report('importing_golden', 95, '正在发布新代际 Debian 13 母镜像并原子切换（保留上一代以便回退）')
                 mac_features = {
                     'claude_desktop': True,
                     'claude_cli': True,
@@ -2211,6 +2214,7 @@ def build_golden_template(
                     disk,
                     efi,
                     features=mac_features,
+                    build_lock_held=True,  # held by build_golden_template for the whole build
                 )
                 build_succeeded = True
                 report('completed', 100, f'Debian 13 母镜像已构建完成（实占 {meta["allocated_mib"]} MiB）')

@@ -72,6 +72,16 @@ class DebianArtifactError(ValueError):
         self.code = code
 
 
+class GoldenRollbackError(DebianArtifactError):
+    """HTTP 409 `rollback_target_invalid` with a fixed machine-readable `reason` sub-code."""
+
+    status = 409
+
+    def __init__(self, reason: str, message: str = '上一代母镜像未通过完整性校验，已拒绝回退（未修改当前母镜像）') -> None:
+        super().__init__('rollback_target_invalid', message)
+        self.reason = reason
+
+
 @dataclass(frozen=True)
 class PinnedArtifact:
     key: str
@@ -188,6 +198,14 @@ HELPER_NAME = 'GoldDebianVM'
 HELPER_SOURCE = 'GoldDebianVM.swift'
 HELPER_ENTITLEMENTS = 'CleanVMInstaller.entitlements.plist'
 GEN_ID_RE = re.compile(r'^[0-9a-f]{32}$')
+# Golden generation metadata contract (PLAN_011 §2.2). Pre-v2 template.json files lack
+# template_schema / min_launcher_compat / disk_size and are treated as schema 0 (N1).
+CURRENT_TEMPLATE_SCHEMA = 1
+CURRENT_LAUNCHER_COMPAT = 1
+ROLLBACK_MIN_RAW_BYTES = 512 * 1024 * 1024
+MAX_QUARANTINED_GENERATIONS = 32
+# Mirrors debian_registry.REGISTRY_FILENAME (importing debian_registry here would be circular).
+_DEBIAN_REGISTRY_FILENAME = 'debian-registry.json'
 _MIRROR_HOST_RE = re.compile(r'^[a-z0-9][a-z0-9.-]{0,126}[a-z0-9]$')
 _CLOUD_IMAGE_MIRROR_PREFIX = '/debian-cdimage/cloud/trixie/20261130-2678'
 
@@ -2204,9 +2222,14 @@ def import_golden_template(
     guest_os: str | None = None,
     logical_gib_override: float | None = None,
     qemu_img_bin: Path | None = None,
+    build_lock_held: bool = False,
 ) -> dict:
     """Publish a golden template into a fresh immutable generation directory and atomically
     flip golden/current.json under state_lock. Previous generation stays intact on failure.
+
+    The old pointer's generation becomes `previous_generation` (rollback target). Only when the
+    caller holds debian/build.lock (`build_lock_held=True`) are unreferenced older generations
+    pruned, inside the same state_lock section; prune failures never undo the publish.
     """
     src_disk = registry.safe_path(Path(source_disk), must_exist=True)
     src_efi = registry.safe_path(Path(source_efi), must_exist=True)
@@ -2235,6 +2258,7 @@ def import_golden_template(
     registry.private_dir(gdir)
     registry.private_dir(releases_dir)
 
+    build_number, app_version = _publisher_build_info()
     gen_id = uuid.uuid4().hex
     gen_dir = releases_dir / gen_id
     registry.private_dir(gen_dir)
@@ -2264,7 +2288,13 @@ def import_golden_template(
             'label': str(label)[:120],
             'logical_gib': logical_gib,
             'allocated_mib': allocated_mib,
+            'disk_size': int(disk_stat.st_size),
             'efi_sha256': sha256_file(dst_efi),
+            'build_number': build_number,
+            'app_version': app_version,
+            'template_schema': CURRENT_TEMPLATE_SCHEMA,
+            'min_launcher_compat': CURRENT_LAUNCHER_COMPAT,
+            'previous_generation': None,
             'published_at': datetime.now(timezone.utc).isoformat(),
             'features': dict(features or {
                 'claude_desktop': True,
@@ -2275,15 +2305,35 @@ def import_golden_template(
                 'cjk_fonts': True,
             }),
         }
-        registry.write_private(gen_dir / 'template.json', meta)
 
         # Atomically switch active pointer under state_lock so concurrent clones see one generation.
+        # The old pointer is re-read inside the lock so previous_generation is exactly what we replace.
         with registry.state_lock(state_dir):
+            old_pointer = _read_current_pointer(gdir)
+            prev_gen = None
+            if old_pointer is not None and old_pointer['generation'] != gen_id:
+                prev_gen = old_pointer['generation']
+            meta['previous_generation'] = prev_gen
+            registry.write_private(gen_dir / 'template.json', meta)
             registry.write_private(gdir / 'current.json', {
                 'version': 1,
                 'generation': gen_id,
+                'previous_generation': prev_gen,
+                'build_number': build_number,
+                'app_version': app_version,
+                'quarantined_generations': _clean_gen_list(
+                    old_pointer.get('quarantined_generations') if old_pointer else None,
+                ),
+                'rolled_back_from': _clean_gen_id(old_pointer.get('rolled_back_from') if old_pointer else None),
                 'published_at': meta['published_at'],
             })
+            if build_lock_held:
+                # B3: sole trigger point; caller holds build.lock and we hold state_lock here.
+                try:
+                    prune_golden_generations(state_dir)
+                except Exception as exc:  # noqa: BLE001 — never break a successful publish
+                    _log_prune_outcome(state_dir, {'ok': False, 'skipped_reason': 'prune_failed', 'removed': [],
+                                                   'failed': [], 'kept': []}, exc=exc)
         return meta
     except Exception:
         # Never delete gen_dir if current.json already points to it (e.g. fsync failed post-replace).
@@ -2296,6 +2346,634 @@ def import_golden_template(
         if not cur_points_here:
             shutil.rmtree(gen_dir, ignore_errors=True)
         raise
+
+
+# ---------------------------------------------------------------------------
+# G04: golden generation metadata, safe prune, upgrade preflight and rollback.
+# ---------------------------------------------------------------------------
+
+def _publisher_build_info() -> tuple[int, str]:
+    """Return (BUILD_NUMBER, CONTROLLER_VERSION) of this App build; bootstrap.py is the single source."""
+    import bootstrap  # local import: keeps this module's import-time graph unchanged
+
+    return int(bootstrap.BUILD_NUMBER), str(bootstrap.CONTROLLER_VERSION)
+
+
+def _clean_gen_id(value: object) -> str | None:
+    return value if isinstance(value, str) and GEN_ID_RE.fullmatch(value) else None
+
+
+def _clean_gen_list(values: object) -> list[str]:
+    out: list[str] = []
+    if isinstance(values, list):
+        for raw in values:
+            gen = _clean_gen_id(raw)
+            if gen is not None and gen not in out:
+                out.append(gen)
+    return out[-MAX_QUARANTINED_GENERATIONS:]
+
+
+def _read_current_pointer(gdir: Path) -> dict | None:
+    """Read golden/current.json; None when missing, unsafe, unreadable or malformed.
+
+    Pointers written by pre-v2 Apps only carry version/generation/published_at (N11);
+    callers must treat every newer field as optional.
+    """
+    current_file = Path(gdir) / 'current.json'
+    if pcompat.is_reparse_or_symlink(current_file) or not current_file.is_file():
+        return None
+    try:
+        cur = registry.read_private(current_file)
+    except (ValueError, OSError):
+        return None
+    if not isinstance(cur, dict) or cur.get('version') != 1 or _clean_gen_id(cur.get('generation')) is None:
+        return None
+    return cur
+
+
+def _entry_backing_generation(entry: object) -> tuple[bool, str | None]:
+    """Return (trusted, backing_generation) for a registry entry or a VM config.json document.
+
+    Untrusted (fail-safe) when the document is malformed or a qcow2 VM has no
+    `backing_generation` field: we cannot prove which golden generation it depends on.
+    """
+    if not isinstance(entry, dict):
+        return False, None
+    fmt = entry.get('disk_format')
+    is_qcow2 = fmt == 'qcow2' or (fmt is None and entry.get('engine') == 'debian-qemu')
+    if 'backing_generation' not in entry:
+        return (not is_qcow2), None
+    raw = entry['backing_generation']
+    if raw is None:
+        return True, None  # raw APFS clone or standalone qcow2: no golden dependency
+    gen = _clean_gen_id(raw)
+    if gen is None:
+        return False, None
+    return True, gen
+
+
+def _collect_vm_backing_generations(state_dir: Path) -> tuple[set[str] | None, str | None]:
+    """Union of backing generations from the registry AND every vms/*/config.json.
+
+    Returns (None, fixed_skip_code) whenever any source is unreadable, a qcow2 VM lacks
+    `backing_generation`, or a `.creating-*` staging directory exists (B3 fail-safe).
+    """
+    keep: set[str] = set()
+    reg_path = Path(state_dir) / _DEBIAN_REGISTRY_FILENAME
+    try:
+        if pcompat.is_reparse_or_symlink(reg_path):
+            return None, 'registry_unreadable'
+        data = registry.read_private(reg_path, {'version': 1, 'vms': {}})
+    except (ValueError, OSError):
+        return None, 'registry_unreadable'
+    if not isinstance(data, dict) or data.get('version') != 1 or not isinstance(data.get('vms'), dict):
+        return None, 'registry_unreadable'
+    for entry in data['vms'].values():
+        trusted, gen = _entry_backing_generation(entry)
+        if not trusted:
+            return None, 'backing_generation_missing'
+        if gen is not None:
+            keep.add(gen)
+
+    vroot = debian_root(state_dir) / 'vms'
+    if pcompat.is_reparse_or_symlink(vroot):
+        return None, 'vms_dir_unsafe'
+    if not vroot.exists():
+        return keep, None
+    try:
+        with os.scandir(vroot) as it:
+            names = sorted(e.name for e in it)
+    except OSError:
+        return None, 'vms_dir_unreadable'
+    if any(name.startswith('.creating-') for name in names):
+        return None, 'prune_skipped_stale_staging'
+    for name in names:
+        if name.startswith('.'):
+            continue  # .trash-* directories are being deleted; never a live backing reference
+        child = vroot / name
+        if pcompat.is_reparse_or_symlink(child):
+            return None, 'vm_dir_unsafe'
+        if not child.is_dir():
+            continue
+        cfg_path = child / 'config.json'
+        if not os.path.lexists(cfg_path):
+            # Leftover shell of a deleted VM is harmless only when it holds no disk at all.
+            if any(os.path.lexists(child / disk_name) for disk_name in ('disk.qcow2', 'disk.raw')):
+                return None, 'vm_config_unreadable'
+            continue
+        try:
+            cfg = registry.read_private(cfg_path)
+        except (ValueError, OSError):
+            return None, 'vm_config_unreadable'
+        trusted, gen = _entry_backing_generation(cfg)
+        if not trusted:
+            return None, 'backing_generation_missing' if isinstance(cfg, dict) else 'vm_config_unreadable'
+        if gen is not None:
+            keep.add(gen)
+    return keep, None
+
+
+def _make_rmtree_readonly_handler(root: Path):
+    """rmtree error hook: clear read-only state (0o400 qcow2 bases on Windows) and retry once.
+
+    Only retries unlink/rmdir; other failures (open/scandir/lstat) propagate unchanged.
+    The parent directory is made owner-writable only when it lies inside `root`.
+    """
+    root_str = os.path.normcase(os.path.abspath(str(root)))
+    retryable = {os.unlink, os.remove, os.rmdir}
+
+    def _inside(path_str: str) -> bool:
+        norm = os.path.normcase(os.path.abspath(path_str))
+        return norm == root_str or norm.startswith(root_str + os.sep)
+
+    def _handler(func, path, exc_info) -> None:
+        exc = exc_info[1] if isinstance(exc_info, tuple) else exc_info
+        if func not in retryable:
+            raise exc
+        p = os.fspath(path)
+        try:
+            if os.path.isdir(p) and not os.path.islink(p):
+                os.chmod(p, stat.S_IRWXU)
+            elif not os.path.islink(p):
+                os.chmod(p, stat.S_IREAD | stat.S_IWRITE)
+        except OSError:
+            pass
+        parent = os.path.dirname(p)
+        if parent and _inside(parent) and not os.path.islink(parent):
+            try:
+                os.chmod(parent, stat.S_IRWXU)
+            except OSError:
+                pass
+        func(p)
+
+    return _handler
+
+
+def _rmtree_generation(path: Path) -> None:
+    handler = _make_rmtree_readonly_handler(path)
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(path, onexc=handler)
+    else:
+        shutil.rmtree(path, onerror=handler)
+
+
+def _log_prune_outcome(state_dir: Path, result: dict, *, exc: BaseException | None = None) -> None:
+    """Fixed-code diagnostics only (never paths or exception text)."""
+    skipped = result.get('skipped_reason')
+    failed = result.get('failed') or []
+    code = skipped or ('golden_prune_partial' if failed else 'golden_prune')
+    stage = 'error' if (exc is not None or failed) else ('preflight' if skipped else 'success')
+    diag.record_download_event(component='golden_build', stage=stage, state_dir=state_dir, error_code=code, exc=exc)
+    try:
+        print(
+            f'[debian_artifacts] golden generation prune: code={code} removed={len(result.get("removed") or [])} '
+            f'failed={len(failed)} kept={len(result.get("kept") or [])}',
+            file=sys.stderr,
+            flush=True,
+        )
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def prune_golden_generations(state_dir: Path) -> dict:
+    """Delete unreferenced golden/releases/<gen> directories (B3).
+
+    MUST only be called right after a successful publish while the caller holds BOTH
+    debian/build.lock and registry.state_lock (configuration.lock); otherwise it skips.
+    Keeps {current, previous} ∪ registry backing_generation ∪ vms/*/config.json
+    backing_generation, and skips entirely (fail-safe) on any read failure, qcow2 VM
+    without backing_generation, or `vms/.creating-*` staging. Never touches the legacy
+    golden/disk.raw / golden/efi-vars.bin layout, symlinks/reparse points or non-GEN_ID names.
+    """
+    state_dir = Path(state_dir)
+    result: dict = {'ok': True, 'skipped_reason': None, 'removed': [], 'failed': [], 'kept': []}
+
+    def _skip(code: str) -> dict:
+        result['skipped_reason'] = code
+        _log_prune_outcome(state_dir, result)
+        return result
+
+    for lock_path in (debian_root(state_dir) / 'build.lock', state_dir / 'configuration.lock'):
+        if (pcompat.is_reparse_or_symlink(lock_path) or not lock_path.is_file()
+                or not pcompat.is_file_locked(lock_path)):
+            return _skip('locks_not_held')
+
+    gdir = golden_dir(state_dir)
+    releases = gdir / 'releases'
+    if (pcompat.is_reparse_or_symlink(gdir) or pcompat.is_reparse_or_symlink(releases)
+            or not releases.is_dir()):
+        return _skip('releases_unavailable')
+    pointer = _read_current_pointer(gdir)
+    if pointer is None:
+        return _skip('current_unreadable')
+    keep = {pointer['generation']}
+    prev = _clean_gen_id(pointer.get('previous_generation'))
+    if prev is not None:
+        keep.add(prev)
+    vm_keep, reason = _collect_vm_backing_generations(state_dir)
+    if vm_keep is None:
+        return _skip(reason or 'vm_scan_failed')
+    keep |= vm_keep
+
+    try:
+        releases_real = releases.resolve(strict=True)
+        children = sorted(releases.iterdir(), key=lambda p: p.name)
+    except OSError:
+        return _skip('releases_unavailable')
+    for child in children:
+        name = child.name
+        if not GEN_ID_RE.fullmatch(name) or name in keep:
+            continue
+        if pcompat.is_reparse_or_symlink(child):
+            continue
+        try:
+            info = child.lstat()
+            if not stat.S_ISDIR(info.st_mode):
+                continue
+            if os.path.normcase(str(child.resolve(strict=True).parent)) != os.path.normcase(str(releases_real)):
+                continue
+            _rmtree_generation(child)
+            result['removed'].append(name)
+        except OSError:
+            result['failed'].append(name)
+    if result['removed']:
+        try:
+            registry.sync_directory(releases)
+        except (ValueError, OSError):
+            pass
+    result['kept'] = sorted(g for g in keep if (releases / g).is_dir())
+    _log_prune_outcome(state_dir, result)
+    return result
+
+
+def validate_rollback_target(
+    state_dir: Path,
+    pointer: dict | None = None,
+    *,
+    qemu_img_bin: Path | None = None,
+    source_dir: Path | None = None,
+) -> dict:
+    """Hard-verify `previous_generation` of the active pointer; raise GoldenRollbackError (409).
+
+    Shared by rollback_golden_template and debian_upgrade_preflight(can_rollback) so both
+    use one rule set, including pre-v2 (N1) templates: missing template_schema /
+    min_launcher_compat count as 0; a raw disk without `disk_size` must be a regular
+    non-link file >= 512 MiB whose round(st_size / GiB, 1) equals `logical_gib`
+    (reported as legacy_target=True).
+    """
+    state_dir = Path(state_dir)
+    gdir = golden_dir(state_dir)
+    if pointer is None:
+        pointer = _read_current_pointer(gdir)
+    if pointer is None or _clean_gen_id(pointer.get('generation')) is None:
+        raise GoldenRollbackError('current_pointer_invalid')
+    current_gen = pointer['generation']
+    prev = _clean_gen_id(pointer.get('previous_generation'))
+    if prev is None:
+        raise GoldenRollbackError('no_previous_generation', '没有可回退的上一代母镜像')
+    if (prev == current_gen or prev in _clean_gen_list(pointer.get('quarantined_generations'))
+            or prev == pointer.get('rolled_back_from')):
+        raise GoldenRollbackError('target_quarantined')
+
+    releases = gdir / 'releases'
+    gen_dir = releases / prev
+    for path in (gdir, releases, gen_dir):
+        if pcompat.is_reparse_or_symlink(path):
+            raise GoldenRollbackError('target_unsafe_path')
+    if not gen_dir.is_dir():
+        raise GoldenRollbackError('target_missing')
+    try:
+        meta = registry.read_private(gen_dir / 'template.json')
+    except (ValueError, OSError):
+        raise GoldenRollbackError('template_unreadable') from None
+    if not isinstance(meta, dict):
+        raise GoldenRollbackError('template_unreadable')
+    if meta.get('generation') != prev:
+        raise GoldenRollbackError('template_generation_mismatch')
+    if meta.get('os') != active_guest_os():
+        raise GoldenRollbackError('template_os_mismatch')
+    fmt = meta.get('disk_format') or 'raw'  # pre-qcow2 templates were raw-only (same default as resolve_active_golden)
+    if fmt != active_disk_format():
+        raise GoldenRollbackError('template_disk_format_mismatch')
+    schema = meta.get('template_schema', 0)
+    if type(schema) is not int or not 0 <= schema <= CURRENT_TEMPLATE_SCHEMA:
+        raise GoldenRollbackError('template_schema_unsupported')
+    compat = meta.get('min_launcher_compat', 0)
+    if type(compat) is not int or not 0 <= compat <= CURRENT_LAUNCHER_COMPAT:
+        raise GoldenRollbackError('launcher_compat_unsupported')
+
+    efi = gen_dir / 'efi-vars.bin'
+    expected_efi = meta.get('efi_sha256')
+    if not (isinstance(expected_efi, str) and len(expected_efi) == 64 and _HEX_RE.fullmatch(expected_efi)):
+        raise GoldenRollbackError('efi_digest_missing')
+    if pcompat.is_reparse_or_symlink(efi):
+        raise GoldenRollbackError('target_unsafe_path')
+    try:
+        efi_info = efi.lstat()
+    except OSError:
+        raise GoldenRollbackError('efi_missing') from None
+    if not stat.S_ISREG(efi_info.st_mode):
+        raise GoldenRollbackError('efi_missing')
+    try:
+        efi_digest = sha256_file(efi)
+    except OSError:
+        raise GoldenRollbackError('efi_digest_mismatch') from None
+    if efi_digest != expected_efi:
+        raise GoldenRollbackError('efi_digest_mismatch')
+
+    disk = gen_dir / active_disk_filename(fmt)
+    if pcompat.is_reparse_or_symlink(disk):
+        raise GoldenRollbackError('target_unsafe_path')
+    try:
+        disk_info = disk.lstat()
+    except OSError:
+        raise GoldenRollbackError('disk_missing') from None
+    if not stat.S_ISREG(disk_info.st_mode):
+        raise GoldenRollbackError('disk_missing')
+    legacy_target = 'disk_size' not in meta
+    if not legacy_target:
+        expected_size = meta.get('disk_size')
+        if type(expected_size) is not int or expected_size != disk_info.st_size:
+            raise GoldenRollbackError('disk_size_mismatch')
+    if fmt == 'raw':
+        if disk_info.st_size < ROLLBACK_MIN_RAW_BYTES:
+            raise GoldenRollbackError('disk_too_small')
+        if legacy_target:
+            logical = meta.get('logical_gib')
+            if (isinstance(logical, bool) or not isinstance(logical, (int, float))
+                    or round(disk_info.st_size / (1024 ** 3), 1) != float(logical)):
+                raise GoldenRollbackError('disk_size_mismatch')
+    else:
+        qimg = qemu_img_bin or locate_qemu_img_binary(state_dir, source_dir=source_dir)
+        if qimg is None:
+            raise GoldenRollbackError('qemu_missing')
+        try:
+            verify_qcow2_standalone(disk, qemu_img_bin=Path(qimg))
+        except (DebianArtifactError, ValueError, OSError, subprocess.SubprocessError):
+            raise GoldenRollbackError('qcow2_invalid') from None
+    return {
+        'generation': prev,
+        'template': meta,
+        'legacy_target': legacy_target,
+        'template_schema': schema,
+        'min_launcher_compat': compat,
+    }
+
+
+def rollback_golden_template(
+    state_dir: Path,
+    *,
+    qemu_img_bin: Path | None = None,
+    source_dir: Path | None = None,
+) -> dict:
+    """Point golden/current.json back to its verified previous generation (H6, N1, N6).
+
+    Caller MUST already hold debian/build.lock (acquired non-blocking, never while holding the
+    controller lock). Slow integrity checks run before registry.state_lock; the pointer is then
+    re-read and atomically rewritten under state_lock. The faulty generation is recorded as
+    `rolled_back_from` and added to `quarantined_generations`; `previous_generation` becomes the
+    target's own predecessor, so a later rollback can never cycle back to the faulty build.
+    Any failed check raises GoldenRollbackError (409 rollback_target_invalid) without writing.
+    """
+    state_dir = Path(state_dir)
+    lock_path = debian_root(state_dir) / 'build.lock'
+    if pcompat.is_reparse_or_symlink(lock_path) or not lock_path.is_file() or not pcompat.is_file_locked(lock_path):
+        raise DebianArtifactError('build_lock_required', '回退母镜像前必须先取得 Debian 母镜像构建锁')
+    gdir = golden_dir(state_dir)
+    pointer = _read_current_pointer(gdir)
+    target = validate_rollback_target(state_dir, pointer, qemu_img_bin=qemu_img_bin, source_dir=source_dir)
+    target_gen = target['generation']
+    target_meta = target['template']
+
+    with registry.state_lock(state_dir):
+        latest = _read_current_pointer(gdir)
+        if (latest is None or pointer is None
+                or latest.get('generation') != pointer.get('generation')
+                or latest.get('previous_generation') != pointer.get('previous_generation')):
+            raise GoldenRollbackError('current_pointer_changed')
+        gen_dir = gdir / 'releases' / target_gen
+        if pcompat.is_reparse_or_symlink(gen_dir) or not gen_dir.is_dir():
+            raise GoldenRollbackError('target_missing')
+        bad_gen = latest['generation']
+        quarantined = _clean_gen_list(latest.get('quarantined_generations'))
+        if bad_gen not in quarantined:
+            quarantined.append(bad_gen)
+        quarantined = quarantined[-MAX_QUARANTINED_GENERATIONS:]
+        new_prev = _clean_gen_id(target_meta.get('previous_generation'))
+        if new_prev is not None and (new_prev in quarantined or new_prev == target_gen):
+            new_prev = None
+        now = datetime.now(timezone.utc).isoformat()
+        build_number, _app_version = _publisher_build_info()
+        tgt_build = target_meta.get('build_number')
+        tgt_app = target_meta.get('app_version')
+        tgt_published = target_meta.get('published_at')
+        registry.write_private(gdir / 'current.json', {
+            'version': 1,
+            'generation': target_gen,
+            'previous_generation': new_prev,
+            'build_number': tgt_build if type(tgt_build) is int else None,
+            'app_version': tgt_app if isinstance(tgt_app, str) else None,
+            'quarantined_generations': quarantined,
+            'rolled_back_from': bad_gen,
+            'rolled_back_at': now,
+            'rolled_back_by_build': build_number,
+            'published_at': tgt_published if isinstance(tgt_published, str) else now,
+        })
+    diag.record_download_event(component='golden_build', stage='success', state_dir=state_dir,
+                               error_code='golden_rollback')
+    return {
+        'ok': True,
+        'generation': target_gen,
+        'rolled_back_from': bad_gen,
+        'previous_generation': new_prev,
+        'quarantined_generations': quarantined,
+        'legacy_target': bool(target['legacy_target']),
+        'template': target_meta,
+    }
+
+
+def _has_vm_staging_dirs(state_dir: Path) -> bool:
+    vroot = debian_root(state_dir) / 'vms'
+    if pcompat.is_reparse_or_symlink(vroot) or not vroot.is_dir():
+        return False
+    try:
+        with os.scandir(vroot) as it:
+            return any(e.name.startswith('.creating-') for e in it)
+    except OSError:
+        return False
+
+
+def _int_field(meta: dict | None, key: str) -> int | None:
+    if not isinstance(meta, dict):
+        return None
+    value = meta.get(key, 0)
+    return value if type(value) is int and value >= 0 else None
+
+
+def debian_upgrade_preflight(
+    state_dir: Path,
+    *,
+    busy_vm_names=(),
+    has_build_lock: bool = False,
+    source_dir: Path | None = None,
+    qemu_img_bin: Path | None = None,
+) -> dict:
+    """Read-only upgrade/rebuild readiness summary (M5, N7, N11). Never raises, never deletes.
+
+    `busy_vm_names`: VMs the controller reports as running/busy (hint only, never a hard block).
+    `has_build_lock`: True when the caller itself holds debian/build.lock, so probing it would
+    only observe our own lock; otherwise the lock is probed to report `build_in_progress`.
+    """
+    state_dir = Path(state_dir)
+    build_number, app_version = _publisher_build_info()
+    warnings: list[str] = []
+
+    def _warn(code: str) -> None:
+        if code not in warnings:
+            warnings.append(code)
+
+    gdir = golden_dir(state_dir)
+    pointer = _read_current_pointer(gdir)
+    try:
+        active = resolve_active_golden(state_dir)
+    except (ValueError, OSError):
+        active = None
+    current_meta = active[2] if active is not None else None
+    legacy_layout = pointer is None and active is not None
+    template_schema = _int_field(current_meta, 'template_schema')
+    min_launcher_compat = _int_field(current_meta, 'min_launcher_compat')
+    template_compatible = None
+    if current_meta is None:
+        _warn('golden_not_ready')
+    else:
+        template_compatible = bool(
+            template_schema is not None and template_schema <= CURRENT_TEMPLATE_SCHEMA
+            and min_launcher_compat is not None and min_launcher_compat <= CURRENT_LAUNCHER_COMPAT
+        )
+        if not template_compatible:
+            _warn('template_incompatible')
+
+    can_rollback = False
+    rollback_blocker: str | None = None
+    rollback_target: dict | None = None
+    if pointer is None:
+        rollback_blocker = 'no_previous_generation'
+    else:
+        try:
+            target = validate_rollback_target(state_dir, pointer, qemu_img_bin=qemu_img_bin, source_dir=source_dir)
+        except GoldenRollbackError as exc:
+            rollback_blocker = exc.reason
+        except Exception:  # noqa: BLE001 — preflight is advisory and must not fail
+            rollback_blocker = 'rollback_check_failed'
+        else:
+            can_rollback = True
+            tgt_build = target['template'].get('build_number')
+            rollback_target = {
+                'generation': target['generation'],
+                'legacy_target': bool(target['legacy_target']),
+                'template_schema': target['template_schema'],
+                'build_number': tgt_build if type(tgt_build) is int else None,
+            }
+
+    retained_bytes = 0
+    if active is not None:
+        try:
+            retained_bytes = int(pcompat.allocated_bytes(active[0])) + int(active[1].stat().st_size)
+        except (OSError, ValueError, TypeError):
+            retained_bytes = 0
+    required_bytes: int | None = None
+    disk: dict
+    try:
+        required_bytes = estimate_golden_build_required_bytes(
+            state_dir, arch=active_guest_arch(), mirror='official',
+        ) + retained_bytes
+        chk = check_disk_space(
+            debian_root(state_dir),
+            required_bytes,
+            state_dir=state_dir,
+            purpose='upgrade_preflight',
+            allow_macos_important_usage=True,
+        )
+        disk = {
+            'ok': True,
+            'warning': bool(chk.get('warning')),
+            'required_bytes': required_bytes,
+            'available_bytes': chk.get('available_bytes'),
+            'retained_generation_bytes': retained_bytes,
+            'error_code': None,
+        }
+        if chk.get('warning'):
+            _warn('disk_space_tight')
+    except DebianArtifactError as exc:
+        code = exc.code if exc.code == 'insufficient_disk_space' else 'disk_check_failed'
+        disk = {'ok': False, 'warning': True, 'required_bytes': required_bytes, 'available_bytes': None,
+                'retained_generation_bytes': retained_bytes, 'error_code': code}
+        _warn(code)
+    except (OSError, ValueError):
+        disk = {'ok': False, 'warning': True, 'required_bytes': required_bytes, 'available_bytes': None,
+                'retained_generation_bytes': retained_bytes, 'error_code': 'disk_check_failed'}
+        _warn('disk_check_failed')
+
+    build_in_progress = False
+    if not has_build_lock:
+        lock_path = debian_root(state_dir) / 'build.lock'
+        try:
+            build_in_progress = bool(os.path.lexists(lock_path) and pcompat.is_file_locked(lock_path))
+        except (OSError, ValueError):
+            build_in_progress = True
+    if build_in_progress:
+        _warn('build_in_progress')
+
+    stale_staging = _has_vm_staging_dirs(state_dir)
+    if stale_staging:
+        _warn('prune_skipped_stale_staging')
+
+    running: list[str] = []
+    for name in busy_vm_names or ():
+        if isinstance(name, str) and 0 < len(name) <= 128 and name not in running:
+            running.append(name)
+    running = sorted(running)[:64]
+    if running:
+        _warn('vms_running')
+
+    tools: dict = {'platform': 'windows' if pcompat.IS_WINDOWS else 'macos'}
+    if pcompat.IS_WINDOWS:
+        qimg = qemu_img_bin or locate_qemu_img_binary(state_dir, source_dir=source_dir)
+        tools['qemu_img_ready'] = qimg is not None
+        tools['helper_ready'] = None
+        if qimg is None:
+            _warn('qemu_img_missing')
+    else:
+        helper_bin = debian_root(state_dir) / 'bin' / HELPER_NAME
+        helper_ok = bool(helper_bin.is_file() and not pcompat.is_reparse_or_symlink(helper_bin)
+                         and os.access(helper_bin, os.X_OK))
+        tools['helper_ready'] = helper_ok
+        tools['qemu_img_ready'] = None
+        if not helper_ok:
+            _warn('helper_missing')
+
+    return {
+        'ok': True,
+        'build_number': build_number,
+        'app_version': app_version,
+        'current_generation': pointer['generation'] if pointer is not None else None,
+        'previous_generation': _clean_gen_id(pointer.get('previous_generation')) if pointer is not None else None,
+        'legacy_layout': legacy_layout,
+        'template_schema': template_schema,
+        'min_launcher_compat': min_launcher_compat,
+        'supported_template_schema': CURRENT_TEMPLATE_SCHEMA,
+        'supported_launcher_compat': CURRENT_LAUNCHER_COMPAT,
+        'template_compatible': template_compatible,
+        'can_rollback': can_rollback,
+        'rollback_blocker': rollback_blocker,
+        'rollback_target': rollback_target,
+        'disk': disk,
+        'build_in_progress': build_in_progress,
+        'stale_staging': stale_staging,
+        'running_vms': running,
+        'tools': tools,
+        'warnings': warnings,
+    }
 
 
 def golden_status(state_dir: Path, *, source_dir: Path | None = None) -> dict:

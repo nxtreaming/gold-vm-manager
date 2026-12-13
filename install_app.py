@@ -93,7 +93,7 @@ def package_app(output, private_build_root):
     portable_receipts={host_tools.HELPERS_PORTABLE_RECEIPT:hashlib.sha256(raw).hexdigest()}
     info={
         'CFBundleName':'Gold VM Manager','CFBundleDisplayName':'Gold VM 管理器',
-        'CFBundleIdentifier':'local.gold.vm-manager','CFBundleVersion':'32',
+        'CFBundleIdentifier':'local.gold.vm-manager','CFBundleVersion':'33',
         'CFBundleIconFile':'AppIcon',
         'LSApplicationCategoryType':'public.app-category.developer-tools',
         'CFBundleShortVersionString':'1.7.17','CFBundleExecutable':'GoldVMManager',
@@ -120,6 +120,7 @@ def package_app(output, private_build_root):
         if host_tools._digest(target)!=hashlib.sha256(raw).hexdigest():
             raise host_tools.HostToolError('packaged-source-mismatch')
     result={'schema':1,'app_path':str(app),'native_webkit_window':True,'loopback_port':18765,
+            'app_version':info['CFBundleShortVersionString'],'build_number':int(info['CFBundleVersion']),
             'signature':'local-ad-hoc','notarized':False,'developer_id_notarized':False,
             'gatekeeper_disabled':False,'launched':False,
             'helper_entitlements':{'CleanVMInstaller':expected_entitlements},

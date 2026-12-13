@@ -6,6 +6,10 @@
 #ifndef MyAppVersion
 #define MyAppVersion "1.7.17"
 #endif
+; Release build number (independent of the three-part MyAppVersion); must equal bootstrap.BUILD_NUMBER.
+#ifndef MyAppBuildNumber
+#define MyAppBuildNumber "33"
+#endif
 #ifndef MyAppSourceDir
 #define MyAppSourceDir "..\dist\GoldVMManager"
 #endif
@@ -16,6 +20,7 @@
 AppId={{8E9A7B2C-4F1D-4A3E-B6C5-1D2E3F4A5B6C}
 AppName={#MyAppName}
 AppVersion={#MyAppVersion}
+VersionInfoVersion={#MyAppVersion}.{#MyAppBuildNumber}
 AppPublisher={#MyAppPublisher}
 DefaultDirName={localappdata}\Programs\{#MyAppName}
 DefaultGroupName={#MyAppName}

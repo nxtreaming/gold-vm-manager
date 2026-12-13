@@ -20,6 +20,9 @@ HOME=Path.home()
 STATE=pcompat.default_state_dir(HOME)
 PORT=18765
 CONTROLLER_VERSION='1.7.17'
+# Monotonic positive release build number; must equal install_app CFBundleVersion,
+# windows/installer.iss MyAppBuildNumber and the csproj FileVersion 4th segment.
+BUILD_NUMBER = 33
 OPENER=build_opener(ProxyHandler({}))
 _VERSION_RE = re.compile(r'^[0-9]{1,3}(?:\.[0-9]{1,3}){2}$')
 
@@ -50,7 +53,8 @@ def _matches_required_source(argv, required_source):
     return argv[idx] == expected
 
 
-def running_info(*, required_version=None, required_star=False, required_debian=False, required_source=None):
+def running_info(*, required_version=None, required_star=False, required_debian=False, required_source=None,
+                 required_build=None):
     path=STATE/'server.json'
     if pcompat.is_reparse_or_symlink(path) or not path.exists():return None
     try:
@@ -73,6 +77,10 @@ def running_info(*, required_version=None, required_star=False, required_debian=
         if type(data) is not dict or data.get('ok') is not True:return None
         if data.get('app')!='gold-vm-manager' or data.get('instance')!=info['instance']:return None
         if required_version is not None and data.get('version') != required_version:return None
+        # A hotfix controller with the same version but a different (or missing) build
+        # number must never be silently reused; fall through to port_conflict_gvm.
+        if required_build is not None and (type(data.get('build_number')) is not int or data['build_number'] != required_build):
+            return None
         caps = data.get('capabilities')
         debian_ok = isinstance(caps, dict) and (caps.get('debian_vz') is True or caps.get('debian_qemu') is True)
         if required_debian and not debian_ok:return None
@@ -91,9 +99,12 @@ def _port_conflict_error():
         with OPENER.open(req,timeout=2) as response:data=json.load(response)
         if isinstance(data,dict) and data.get('app')=='gold-vm-manager':
             old_ver=data.get('version') if isinstance(data.get('version'), str) else None
+            raw_build=data.get('build_number')
+            old_build=raw_build if type(raw_build) is int and 0 < raw_build <= 65535 else None
             msg = (
                 f'Port {PORT} is already in use by an older or mismatched Gold VM Manager controller '
-                f'(version {old_ver or "unknown"}, expected {CONTROLLER_VERSION}); close it normally before using this version'
+                f'(version {old_ver or "unknown"} build {old_build if old_build is not None else "unknown"}, '
+                f'expected {CONTROLLER_VERSION} build {BUILD_NUMBER}); close it normally before using this version'
             )
             return 'port_conflict_gvm', old_ver, msg
     except (OSError,ValueError,URLError):
@@ -121,7 +132,8 @@ def main():
     s=STATE.stat()
     if not pcompat.is_owned_private_stat(s, is_dir=True, path=STATE):
         _emit_bootstrap_error('state_not_private', message='Application state must be private')
-    info=running_info(required_version=CONTROLLER_VERSION,required_star=True,required_debian=True,required_source=HERE)
+    info=running_info(required_version=CONTROLLER_VERSION,required_star=True,required_debian=True,required_source=HERE,
+                      required_build=BUILD_NUMBER)
     if info is None:
         test=socket.socket()
         pcompat.exclusive_socket_options(test)
@@ -148,7 +160,8 @@ def main():
                              stderr=subprocess.STDOUT,**pcompat.popen_detached_kwargs())
         deadline=time.monotonic()+12
         while time.monotonic()<deadline:
-            info=running_info(required_version=CONTROLLER_VERSION,required_star=True,required_debian=True,required_source=HERE)
+            info=running_info(required_version=CONTROLLER_VERSION,required_star=True,required_debian=True,required_source=HERE,
+                              required_build=BUILD_NUMBER)
             if info:break
             time.sleep(.2)
         if info is None:

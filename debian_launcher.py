@@ -8,7 +8,7 @@ on graceful SIGUSR2 shutdown, and never falls back to host networking.
 """
 from __future__ import annotations
 
-LAUNCHER_CAPABILITIES = ('headless', 'no-clipboard')
+LAUNCHER_CAPABILITIES = ('headless', 'no-clipboard', 'clipboard-mode')
 
 import argparse
 import base64
@@ -352,6 +352,74 @@ def _scan_serial_for_clipboard_enforced(serial_log: Path, offset: int) -> tuple[
     return new_offset, ('GOLD_CLIPBOARD_ENFORCED' in text)
 
 
+H2G_OK_MARKER = 'GOLD_CLIPBOARD_H2G_OK'
+H2G_UNENFORCED_MARKER = 'GOLD_CLIPBOARD_H2G_UNENFORCED'
+
+
+def _scan_serial_for_clipboard_h2g(serial_log: Path, offset: int) -> tuple[int, bool, bool]:
+    """Incrementally scan serial.log for host_to_guest receipts (with 32-byte overlap).
+
+    Returns ``(new_offset, saw_ok, saw_unenforced)``. The two markers are never
+    substrings of each other nor of the 'off'-mode markers.
+    """
+    try:
+        fd = _open_serial_ro(serial_log)
+    except OSError:
+        return offset, False, False
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size <= offset:
+            return offset, False, False
+        read_start = max(0, offset - 32)
+        os.lseek(fd, read_start, os.SEEK_SET)
+        chunk = os.read(fd, 65536 + (offset - read_start))
+        new_offset = read_start + len(chunk)
+    finally:
+        os.close(fd)
+    text = chunk.decode('utf-8', errors='replace')
+    return new_offset, (H2G_OK_MARKER in text), (H2G_UNENFORCED_MARKER in text)
+
+
+def _resolve_launch_clipboard_mode(
+    config: dict,
+    clipboard_enabled: bool | None,
+    clipboard_mode: str | None,
+) -> str:
+    """Effective clipboard mode for this boot.
+
+    Explicit ``--clipboard-mode`` wins; legacy ``--clipboard``/``--no-clipboard`` map to
+    bidirectional/off; otherwise the registry's single source of truth decides.
+    """
+    if clipboard_mode is not None:
+        if clipboard_mode not in dreg.CLIPBOARD_MODES:
+            raise LauncherError('invalid_clipboard_mode', 'Unsupported clipboard mode')
+        if clipboard_enabled is not None and bool(clipboard_enabled) != (clipboard_mode != 'off'):
+            raise LauncherError('clipboard_mode_conflict', 'Conflicting clipboard arguments')
+        return clipboard_mode
+    if clipboard_enabled is not None:
+        return 'bidirectional' if clipboard_enabled else 'off'
+    return dreg.resolve_clipboard_mode(config)
+
+
+def _apply_clipboard_status(status: dict, eff_mode: str, *, headless: bool) -> None:
+    """Write clipboard fields into status.json payload (H4: off/host_to_guest start unverified)."""
+    status['clipboard_mode'] = None if headless else eff_mode
+    status['clipboard_enabled'] = eff_mode != 'off'
+    status['clipboard_effective'] = None if headless else (eff_mode != 'off')
+    status['clipboard_guest_enforced'] = None if (headless or eff_mode in ('off', 'host_to_guest')) else True
+
+
+def _record_started_build(state_dir: Path, config: dict) -> None:
+    """Best-effort metadata: remember which build last started this VM (never blocks launch)."""
+    name = config.get('name')
+    if not isinstance(name, str) or not name:
+        return
+    try:
+        dreg.record_debian_started_build(state_dir, name)
+    except Exception:
+        pass
+
+
 def _probe_rfb(port: int, timeout: float = 0.8) -> str | None:
     try:
         with socket.create_connection(('127.0.0.1', port), timeout=timeout) as sock:
@@ -370,12 +438,13 @@ def _build_guest_boot_script(
     share_mounts: list[tuple[str, str, bool]],
     host_timezone: str | None = None,
     host_utc_epoch: int | None = None,
-    clipboard_enabled: bool = True,
+    clipboard_enabled: bool | None = None,
     share_transport: str = 'virtiofs',
     share_port: int | None = None,
     secrets_nonce: str = '',
     ready_nonce: str = '',
     headless: bool = False,
+    clipboard_mode: str | None = None,
 ) -> str:
     """Return a secret-free bash boot script injected via cloud-init seed ISO.
 
@@ -385,8 +454,24 @@ def _build_guest_boot_script(
     - On Windows QEMU (`qemu-iso-davfs`): VNC/VPN/share secrets arrive via a separate
       private read-only ISO (`LABEL=GVMSECRETS`), consumed, unmounted immediately,
       and ejected via QMP once consumed or VNC is ready.
+
+    Clipboard (guest Xvnc flags are defence in depth only; the trusted boundary is the
+    host TigerVNC viewer started by this app):
+    - ``off``: ``-AcceptCutText=0 -SendCutText=0`` (+ ``-AllowOverride=desktop``).
+    - ``host_to_guest``: ``-AcceptCutText=1 -SendCutText=0`` (+ ``-AllowOverride=desktop``);
+      receipts ``GOLD_CLIPBOARD_H2G_OK`` / ``GOLD_CLIPBOARD_H2G_UNENFORCED``.
+    - ``bidirectional``: ``-AcceptCutText=1 -SendCutText=1 -MaxCutText=1048576``.
     """
-    clip_flag = '1' if clipboard_enabled else '0'
+    if clipboard_mode is None:
+        clip_mode = 'bidirectional' if (clipboard_enabled is None or clipboard_enabled) else 'off'
+    elif clipboard_mode in dreg.CLIPBOARD_MODES:
+        if clipboard_enabled is not None and bool(clipboard_enabled) != (clipboard_mode != 'off'):
+            raise ValueError('clipboard_enabled conflicts with clipboard_mode')
+        clip_mode = clipboard_mode
+    else:
+        raise ValueError(f'Unsupported clipboard_mode: {clipboard_mode}')
+    clip_flag = '0' if clip_mode == 'off' else '1'
+    clip_send = '1' if clip_mode == 'bidirectional' else '0'
     serial_dev = '/dev/ttyS0' if share_transport == 'qemu-iso-davfs' else '/dev/hvc0'
     secrets_nonce_line = (
         f'([ -w {serial_dev} ] && echo "GVM_SECRETS_CONSUMED={secrets_nonce}" > {serial_dev}) || true\n'
@@ -698,6 +783,9 @@ set -u
 {secret_cleanup}
 
 pkill -f Xtigervnc 2>/dev/null || true
+# Drop clipboard receipts left by a previous boot before the forwarder starts (as golduser, never root writes in its home).
+_gold_clip_uid="$(id -u golduser 2>/dev/null || echo 1000)"
+runuser -u golduser -- rm -f "/run/user/$_gold_clip_uid/gold-clipboard/state.json" /home/golduser/.cache/gold-clipboard/state.json /home/golduser/.gold-clipboard/state.json >/dev/null 2>&1 || true
 su - golduser -c '
   cat <<'"'"'OBMENU'"'"' > "$HOME/.config/openbox/menu.xml"
 <?xml version="1.0" encoding="UTF-8"?>
@@ -754,10 +842,13 @@ CONFIG
   fi
 {proxy_exports}  export BROWSER=/usr/local/bin/gold-browser
   CLIP_ENABLED={clip_flag}
+  CLIP_MODE={clip_mode}
+  CLIP_SEND={clip_send}
   CLIP_DIR="${{XDG_RUNTIME_DIR:-/run/user/$(id -u)}}/gold-clipboard"
   mkdir -p "$CLIP_DIR" 2>/dev/null || CLIP_DIR="$HOME/.cache/gold-clipboard"
   mkdir -p "$CLIP_DIR" 2>/dev/null || true
   chmod 0700 "$CLIP_DIR" 2>/dev/null || true
+  rm -f "$CLIP_DIR/state.json" "$CLIP_DIR/state.json.tmp" 2>/dev/null || true
   clip_state() {{
     printf "{{\\"mode\\":\\"%s\\",\\"reason\\":\\"%s\\",\\"daemon\\":\\"%s\\"}}\\n" "$1" "$2" "$3" \
       > "$CLIP_DIR/state.json.tmp" 2>/dev/null \
@@ -775,13 +866,16 @@ CONFIG
   XVNC_CLIP_ARGS=""
   XVNC_LOCK_ARGS=""
   CLIP_DAEMON="none"
+  CLIP_H2G_NOTE=""
   if has_param "$XVNC_HELP" AcceptCutText; then
     XVNC_CLIP_ARGS="$XVNC_CLIP_ARGS -AcceptCutText=$CLIP_ENABLED"
   fi
   if has_param "$XVNC_HELP" SendCutText; then
-    XVNC_CLIP_ARGS="$XVNC_CLIP_ARGS -SendCutText=$CLIP_ENABLED"
+    XVNC_CLIP_ARGS="$XVNC_CLIP_ARGS -SendCutText=$CLIP_SEND"
+  elif [ "$CLIP_MODE" = "host_to_guest" ]; then
+    CLIP_H2G_NOTE="unenforced"
   fi
-  if [ "$CLIP_ENABLED" = "1" ]; then
+  if [ "$CLIP_MODE" = "bidirectional" ]; then
     if has_param "$XVNC_HELP" MaxCutText; then
       XVNC_CLIP_ARGS="$XVNC_CLIP_ARGS -MaxCutText=1048576"
     fi
@@ -795,7 +889,50 @@ CONFIG
     if has_param "$XVNC_HELP" AllowOverride; then
       XVNC_LOCK_ARGS="-AllowOverride=desktop"
     fi
+    if [ "$CLIP_MODE" = "host_to_guest" ]; then
+      if has_param "$XVNC_HELP" MaxCutText; then
+        XVNC_CLIP_ARGS="$XVNC_CLIP_ARGS -MaxCutText=1048576"
+      fi
+      if has_param "$XVNC_HELP" SendPrimary; then
+        XVNC_CLIP_ARGS="$XVNC_CLIP_ARGS -SetPrimary=1 -SendPrimary=0"
+        CLIP_DAEMON="server"
+      elif [ -z "$XVNC_LOCK_ARGS" ]; then
+        # Older Xvnc without AllowOverride: SendCutText cannot be locked, so never add vncconfig.
+        [ -n "$CLIP_H2G_NOTE" ] || CLIP_H2G_NOTE="degraded"
+      elif command -v vncconfig >/dev/null 2>&1 && has_param "$(vncconfig -help 2>&1 || true)" SendPrimary; then
+        CLIP_DAEMON="vncconfig"
+      fi
+    fi
   fi
+  clip_supervise_vncconfig() {{
+    (
+      for _x in $(seq 1 30); do
+        xset q >/dev/null 2>&1 && break
+        sleep 0.5
+      done
+      if [ "$XVNC_DEGRADED" = "1" ]; then
+        clip_state degraded clipboard_args_rejected vncconfig
+      else
+        clip_state "$1" "" vncconfig
+      fi
+      _restarts=0
+      while kill -0 "$XVNC_PID" 2>/dev/null && [ "$_restarts" -lt 10 ]; do
+        _t0=$(date +%s 2>/dev/null || echo 0)
+        vncconfig -nowin -SetPrimary=1 -SendPrimary=0 2>&1 | tail -c 16384 > "$CLIP_DIR/vncconfig.log.new" || true
+        mv -f "$CLIP_DIR/vncconfig.log.new" "$CLIP_DIR/vncconfig.log" 2>/dev/null || true
+        _t1=$(date +%s 2>/dev/null || echo 0)
+        if [ $((_t1 - _t0)) -ge 60 ]; then
+          _restarts=0
+        else
+          _restarts=$((_restarts + 1))
+        fi
+        sleep 2
+      done
+      if kill -0 "$XVNC_PID" 2>/dev/null; then
+        clip_state daemon_gave_up vncconfig_exited vncconfig
+      fi
+    ) >/dev/null 2>&1 &
+  }}
   XVNC_DEGRADED=0
   # shellcheck disable=SC2086
   Xtigervnc :1 -SecurityTypes VncAuth -PasswordFile "$HOME/.vnc/passwd" -BlacklistThreshold=0 -localhost no -geometry 1440x900 -dpi 96 $XVNC_CLIP_ARGS $XVNC_LOCK_ARGS >/tmp/vnc.log 2>&1 &
@@ -803,8 +940,10 @@ CONFIG
   sleep 1.2
   if ! kill -0 "$XVNC_PID" 2>/dev/null && [ -n "$XVNC_CLIP_ARGS$XVNC_LOCK_ARGS" ]; then
     XVNC_DEGRADED=1
-    if [ "$CLIP_ENABLED" = "0" ]; then
+    if [ "$CLIP_MODE" = "off" ]; then
       clip_state disabled_unenforced clipboard_args_rejected none
+    elif [ "$CLIP_MODE" = "host_to_guest" ]; then
+      clip_state host_to_guest_unenforced clipboard_args_rejected none
     else
       clip_state degraded clipboard_args_rejected "$CLIP_DAEMON"
     fi
@@ -817,41 +956,27 @@ CONFIG
   xsetroot -solid "#1c1c1e" 2>/dev/null || true
   openbox >/tmp/openbox.log 2>&1 &
   sleep 0.8
-  if [ "$CLIP_ENABLED" = "1" ]; then
+  if [ "$CLIP_MODE" = "bidirectional" ]; then
     if [ "$CLIP_DAEMON" = "vncconfig" ]; then
-      (
-        for _x in $(seq 1 30); do
-          xset q >/dev/null 2>&1 && break
-          sleep 0.5
-        done
-        if [ "$XVNC_DEGRADED" = "1" ]; then
-          clip_state degraded clipboard_args_rejected vncconfig
-        else
-          clip_state enabled "" vncconfig
-        fi
-        _restarts=0
-        while kill -0 "$XVNC_PID" 2>/dev/null && [ "$_restarts" -lt 10 ]; do
-          _t0=$(date +%s 2>/dev/null || echo 0)
-          vncconfig -nowin -SetPrimary=1 -SendPrimary=0 2>&1 | tail -c 16384 > "$CLIP_DIR/vncconfig.log.new" || true
-          mv -f "$CLIP_DIR/vncconfig.log.new" "$CLIP_DIR/vncconfig.log" 2>/dev/null || true
-          _t1=$(date +%s 2>/dev/null || echo 0)
-          if [ $((_t1 - _t0)) -ge 60 ]; then
-            _restarts=0
-          else
-            _restarts=$((_restarts + 1))
-          fi
-          sleep 2
-        done
-        if kill -0 "$XVNC_PID" 2>/dev/null; then
-          clip_state daemon_gave_up vncconfig_exited vncconfig
-        fi
-      ) >/dev/null 2>&1 &
+      clip_supervise_vncconfig enabled
     elif [ "$XVNC_DEGRADED" != "1" ]; then
       if [ -z "$XVNC_CLIP_ARGS" ]; then
         clip_state enabled_unprobed clipboard_args_unprobed "$CLIP_DAEMON"
       else
         clip_state enabled "" "$CLIP_DAEMON"
       fi
+    fi
+  elif [ "$CLIP_MODE" = "host_to_guest" ]; then
+    if [ "$XVNC_DEGRADED" = "1" ]; then
+      :
+    elif [ "$CLIP_H2G_NOTE" = "unenforced" ]; then
+      clip_state host_to_guest_unenforced clipboard_args_rejected none
+    elif [ "$CLIP_H2G_NOTE" = "degraded" ]; then
+      clip_state host_to_guest_degraded clipboard_args_rejected none
+    elif [ "$CLIP_DAEMON" = "vncconfig" ]; then
+      clip_supervise_vncconfig host_to_guest
+    else
+      clip_state host_to_guest "" "$CLIP_DAEMON"
     fi
   elif [ "$XVNC_DEGRADED" != "1" ]; then
     if [ -z "$XVNC_CLIP_ARGS" ]; then
@@ -875,7 +1000,7 @@ CONFIG
   claude-desktop --no-sandbox --disable-gpu --password-store=basic >/tmp/claude-desk.log 2>&1 &
 ' >/dev/null 2>&1 &
 """
-    if not clipboard_enabled:
+    if clip_mode == 'off':
         script += f"""# Root-side one-shot clipboard state forwarder (keeps {serial_dev} root-only on both platforms)
 (
   _gid="$(id -u golduser 2>/dev/null || echo 1000)"
@@ -887,6 +1012,28 @@ CONFIG
           exit 0
         elif grep -q '"mode":"disabled"' "$_cf" 2>/dev/null; then
           echo "GOLD_CLIPBOARD_ENFORCED" > {serial_dev} 2>/dev/null || true
+          exit 0
+        fi
+      fi
+    done
+    sleep 0.5
+  done
+) >/dev/null 2>&1 &
+"""
+    elif clip_mode == 'host_to_guest':
+        # Exact quoted matches: '"mode":"host_to_guest"' is never a substring of the
+        # '_unenforced' / '_degraded' states because the closing quote must follow directly.
+        script += f"""# Root-side one-shot clipboard state forwarder (keeps {serial_dev} root-only on both platforms)
+(
+  _gid="$(id -u golduser 2>/dev/null || echo 1000)"
+  for _w in $(seq 1 60); do
+    for _cf in "/run/user/$_gid/gold-clipboard/state.json" "/home/golduser/.cache/gold-clipboard/state.json" "/home/golduser/.gold-clipboard/state.json"; do
+      if [ -f "$_cf" ]; then
+        if grep -q '"mode":"host_to_guest_unenforced"' "$_cf" 2>/dev/null || grep -q '"mode":"host_to_guest_degraded"' "$_cf" 2>/dev/null; then
+          echo "{H2G_UNENFORCED_MARKER}" > {serial_dev} 2>/dev/null || true
+          exit 0
+        elif grep -q '"mode":"host_to_guest"' "$_cf" 2>/dev/null; then
+          echo "{H2G_OK_MARKER}" > {serial_dev} 2>/dev/null || true
           exit 0
         fi
       fi
@@ -1185,6 +1332,7 @@ def _run_vm_windows_qemu(
     self_test: bool = False,
     clipboard_enabled: bool | None = None,
     headless: bool = False,
+    clipboard_mode: str | None = None,
 ) -> int:
     vdir = dreg.vm_dir(state_dir, vm_id)
     registry.safe_path(vdir, must_exist=True)
@@ -1306,13 +1454,9 @@ def _run_vm_windows_qemu(
         run_dir = Path(tempfile.mkdtemp(prefix=f'run-{vm_id[:8]}-', dir=str(work_base))).resolve(strict=True)
         pcompat.harden_private_path(run_dir, is_dir=True)
 
-        effective_clipboard = (
-            bool(clipboard_enabled)
-            if clipboard_enabled is not None
-            else bool(config.get('clipboard_enabled', True))
-        )
-        status['clipboard_effective'] = None if headless else effective_clipboard
-        status['clipboard_guest_enforced'] = None if (headless or not effective_clipboard) else True
+        eff_mode = _resolve_launch_clipboard_mode(config, clipboard_enabled, clipboard_mode)
+        _apply_clipboard_status(status, eff_mode, headless=headless)
+        _record_started_build(state_dir, config)
         status['active_shares'] = enabled_shares
         status['packet_stats'] = policy.snapshot()
         _write_status(vdir, status)
@@ -1345,7 +1489,7 @@ def _run_vm_windows_qemu(
             share_mounts=guest_mounts,
             host_timezone=host_tz,
             host_utc_epoch=int(time.time()),
-            clipboard_enabled=(False if headless else effective_clipboard),
+            clipboard_mode=('off' if headless else eff_mode),
             share_transport='qemu-iso-davfs',
             share_port=share_port,
             secrets_nonce=secrets_nonce,
@@ -1464,6 +1608,7 @@ def _run_vm_windows_qemu(
         mihomo_scan_offset = 0
         clip_unenforced_offset = 0
         clip_enforced_offset = 0
+        clip_h2g_offset = 0
 
         def _eject_and_wipe_secrets() -> None:
             nonlocal ejected_secrets
@@ -1524,7 +1669,15 @@ def _run_vm_windows_qemu(
                         status['mihomo_failed'] = True
                         status['mihomo_error'] = mihomo_err
                         _write_status(vdir, status)
-                if not headless and not effective_clipboard:
+                if not headless and eff_mode == 'host_to_guest' and status.get('clipboard_guest_enforced') is not False:
+                    clip_h2g_offset, h2g_ok, h2g_un = _scan_serial_for_clipboard_h2g(serial_log, clip_h2g_offset)
+                    if h2g_un:
+                        status['clipboard_guest_enforced'] = False
+                        _write_status(vdir, status)
+                    elif h2g_ok and status.get('clipboard_guest_enforced') is None:
+                        status['clipboard_guest_enforced'] = True
+                        _write_status(vdir, status)
+                if not headless and eff_mode == 'off':
                     if status.get('clipboard_guest_enforced') is not False:
                         clip_unenforced_offset, saw_un = _scan_serial_for_clipboard_unenforced(serial_log, clip_unenforced_offset)
                         if saw_un:
@@ -1670,6 +1823,7 @@ def run_vm(
     self_test: bool = False,
     clipboard_enabled: bool | None = None,
     headless: bool = False,
+    clipboard_mode: str | None = None,
 ) -> int:
     if pcompat.IS_WINDOWS:
         return _run_vm_windows_qemu(
@@ -1680,6 +1834,7 @@ def run_vm(
             self_test=self_test,
             clipboard_enabled=clipboard_enabled,
             headless=headless,
+            clipboard_mode=clipboard_mode,
         )
     os.umask(0o077)
     vdir = dreg.vm_dir(state_dir, vm_id)
@@ -1763,14 +1918,10 @@ def run_vm(
         if not isinstance(config, dict) or config.get('vm_id') != vm_id:
             raise RuntimeError('Invalid Debian VM config.json')
 
-        cfg_clip = config.get('clipboard_enabled', True)
-        if type(cfg_clip) is not bool:
-            cfg_clip = True
-        eff_clip = cfg_clip if clipboard_enabled is None else bool(clipboard_enabled)
-        status['clipboard_enabled'] = eff_clip
-        status['clipboard_effective'] = None if headless else eff_clip
-        status['clipboard_guest_enforced'] = None if (headless or not eff_clip) else True
+        eff_mode = _resolve_launch_clipboard_mode(config, clipboard_enabled, clipboard_mode)
+        _apply_clipboard_status(status, eff_mode, headless=headless)
         _write_status(vdir, status)
+        _record_started_build(state_dir, config)
 
         mac = str(config['mac'])
         vnc_port = int(config['vnc_port'])
@@ -1876,7 +2027,7 @@ def run_vm(
             share_mounts=guest_mounts,
             host_timezone=host_tz,
             host_utc_epoch=host_epoch,
-            clipboard_enabled=(False if headless else eff_clip),
+            clipboard_mode=('off' if headless else eff_mode),
             secrets_nonce=secrets_nonce,
             ready_nonce=ready_nonce,
             headless=headless,
@@ -2138,13 +2289,16 @@ def run_vm(
 
             if (
                 not headless
-                and not eff_clip
+                and eff_mode in ('off', 'host_to_guest')
                 and status.get('clipboard_guest_enforced') is not False
                 and (now - last_clip_serial_check >= 2.0)
             ):
                 last_clip_serial_check = now
-                next_off, clip_unenforced = _scan_serial_for_clipboard_unenforced(serial_log, clip_serial_offset)
-                _, clip_enforced = _scan_serial_for_clipboard_enforced(serial_log, clip_serial_offset)
+                if eff_mode == 'host_to_guest':
+                    next_off, clip_enforced, clip_unenforced = _scan_serial_for_clipboard_h2g(serial_log, clip_serial_offset)
+                else:
+                    next_off, clip_unenforced = _scan_serial_for_clipboard_unenforced(serial_log, clip_serial_offset)
+                    _, clip_enforced = _scan_serial_for_clipboard_enforced(serial_log, clip_serial_offset)
                 clip_serial_offset = next_off
                 if clip_unenforced:
                     status['clipboard_guest_enforced'] = False
@@ -2272,7 +2426,14 @@ def main(argv: list[str] | None = None) -> int:
     clip_grp = ap.add_mutually_exclusive_group()
     clip_grp.add_argument('--clipboard', dest='clipboard_enabled', action='store_true', default=None)
     clip_grp.add_argument('--no-clipboard', dest='clipboard_enabled', action='store_false')
+    ap.add_argument('--clipboard-mode', dest='clipboard_mode', choices=dreg.CLIPBOARD_MODES, default=None)
     args = ap.parse_args(argv)
+    if (
+        args.clipboard_mode is not None
+        and args.clipboard_enabled is not None
+        and bool(args.clipboard_enabled) != (args.clipboard_mode != 'off')
+    ):
+        ap.error('--clipboard-mode conflicts with --clipboard/--no-clipboard')
     diag.configure_sink(args.state_dir)
     return run_vm(
         state_dir=args.state_dir,
@@ -2282,6 +2443,7 @@ def main(argv: list[str] | None = None) -> int:
         self_test=args.self_test,
         clipboard_enabled=args.clipboard_enabled,
         headless=args.headless,
+        clipboard_mode=args.clipboard_mode,
     )
 
 

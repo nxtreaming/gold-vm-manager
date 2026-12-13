@@ -37,6 +37,14 @@ VM_ID_RE = re.compile(r'^[0-9a-f]{32}$')
 MAC_RE = re.compile(r'^52:54:00:[0-9a-f]{2}:[0-9a-f]{2}:[0-9a-f]{2}$')
 VNC_PASSWORD_ALPHABET = ''.join(chr(c) for c in range(33, 127))  # 94 printable non-whitespace ASCII chars
 
+# Clipboard modes ordered strictest -> most permissive. resolve_clipboard_mode()
+# is the single source of truth; callers must not derive behaviour from
+# clipboard_enabled directly.
+CLIPBOARD_MODES = ('off', 'host_to_guest', 'bidirectional')
+CLIPBOARD_ON_MODES = ('host_to_guest', 'bidirectional')
+DEFAULT_CLIPBOARD_ON_MODE = 'bidirectional'
+_BUILD_MARKER_RE = re.compile(r'^(?:[0-9]{1,9}|[0-9]{1,3}(?:\.[0-9]{1,3}){2})$')
+
 
 def _generate_vnc_password() -> str:
     """Generate an 8-character random printable non-whitespace ASCII VNC password (~52-bit entropy)."""
@@ -52,6 +60,66 @@ class DebianRegistryError(ValueError):
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def resolve_clipboard_mode(entry: dict | None) -> str:
+    """Single source of truth for a VM's configured clipboard mode.
+
+    1. ``clipboard_enabled is False`` or ``clipboard_mode == 'off'`` -> ``'off'``
+       (a stale ``clipboard_mode`` left behind by a newer build never reopens a
+       clipboard that an older build switched off).
+    2. ``clipboard_mode`` in ``('host_to_guest', 'bidirectional')`` -> that mode.
+    3. Legacy entries without ``clipboard_mode`` whose ``clipboard_enabled`` is
+       ``True`` or absent -> ``'bidirectional'``.
+    Anything malformed (non-dict entry, non-bool flag, unknown mode) resolves to
+    the strictest mode, ``'off'``.
+    """
+    if not isinstance(entry, dict):
+        return 'off'
+    enabled = entry.get('clipboard_enabled', True)
+    mode = entry.get('clipboard_mode')
+    if enabled is False or mode == 'off':
+        return 'off'
+    if enabled is not True:
+        return 'off'
+    if mode in CLIPBOARD_ON_MODES:
+        return mode
+    if mode is not None:
+        return 'off'
+    return DEFAULT_CLIPBOARD_ON_MODE
+
+
+def stricter_clipboard_mode(*modes: str | None) -> str:
+    """Return the strictest of the given modes (unknown values count as 'off')."""
+    best = CLIPBOARD_MODES[-1]
+    for mode in modes:
+        rank = CLIPBOARD_MODES.index(mode) if mode in CLIPBOARD_MODES else 0
+        if rank < CLIPBOARD_MODES.index(best):
+            best = CLIPBOARD_MODES[rank]
+    return best
+
+
+def _valid_build_marker(value: object) -> bool:
+    if type(value) is int:
+        return 0 < value < 10 ** 9
+    return isinstance(value, str) and _BUILD_MARKER_RE.fullmatch(value) is not None
+
+
+def current_build_number() -> int | str | None:
+    """Best-effort build marker: ``bootstrap.BUILD_NUMBER`` when valid, else the controller version."""
+    try:
+        import bootstrap  # deferred: optional metadata only, never required for registry operations
+    except Exception:
+        return None
+    build = getattr(bootstrap, 'BUILD_NUMBER', None)
+    if type(build) is int and _valid_build_marker(build):
+        return build
+    if isinstance(build, str) and build.isdigit() and _valid_build_marker(build):
+        return int(build)
+    version = getattr(bootstrap, 'CONTROLLER_VERSION', None)
+    if isinstance(version, str) and _valid_build_marker(version):
+        return version
+    return None
 
 
 def registry_path(state_dir: Path) -> Path:
@@ -82,7 +150,8 @@ def _validate_registry(data: dict) -> dict:
                 or type(entry.get('vnc_port')) is not int
                 or not VNC_PORT_MIN <= entry['vnc_port'] <= VNC_PORT_MAX
                 or entry.get('engine') not in ('debian-vz', 'debian-qemu')
-                or ('clipboard_enabled' in entry and type(entry.get('clipboard_enabled')) is not bool)):
+                or ('clipboard_enabled' in entry and type(entry.get('clipboard_enabled')) is not bool)
+                or ('clipboard_mode' in entry and entry['clipboard_mode'] not in CLIPBOARD_MODES)):
             raise DebianRegistryError('invalid_debian_entry', 'Debian 虚拟机注册项无效', 500)
     return data
 
@@ -359,6 +428,20 @@ def create_debian_vm(
                 bundle = _write_vpn_bundle(stage_dir, claimed_vpn)
                 vpn_summary = bundle['summary']
 
+            # B3: re-verify the pinned qcow2 base generation still exists right before publishing,
+            # so a concurrent generation cleanup can never leave an overlay without its base.
+            if disk_format == 'qcow2':
+                base_ok = False
+                if backing_gen and artifacts.GEN_ID_RE.fullmatch(backing_gen):
+                    base_disk = artifacts.golden_dir(state_dir) / 'releases' / backing_gen / 'disk.qcow2'
+                    base_ok = base_disk.is_file() and not pcompat.is_reparse_or_symlink(base_disk)
+                if not base_ok:
+                    raise DebianRegistryError(
+                        'golden_generation_missing',
+                        'Debian 母镜像代际在创建过程中已不可用，请重新创建虚拟机',
+                        409,
+                    )
+
             registry.write_private(stage_dir / 'vnc-secret.json', {'version': 1, 'password': vnc_secret})
             registry.write_private(stage_dir / 'shares.json', {'version': 1, 'shares': []})
 
@@ -377,6 +460,9 @@ def create_debian_vm(
                 'vpn_configured': claimed_vpn is not None,
                 'created_at': _now_iso(),
             }
+            build_marker = current_build_number()
+            if _valid_build_marker(build_marker):
+                entry['created_build_number'] = build_marker
             data['vms'][name] = entry
             _validate_registry(data)
             registry.write_private(stage_dir / 'config.json', entry)
@@ -429,21 +515,99 @@ def bind_debian_vpn(
             return {'ok': True, 'name': name, 'vpn_configured': True, 'vpn_summary': bundle['summary']}
 
 
-def set_debian_clipboard(state_dir: Path, name: str, enabled: bool) -> dict:
-    """Persist per-VM bidirectional clipboard setting (takes effect on next boot)."""
-    if type(enabled) is not bool:
-        raise DebianRegistryError('invalid_clipboard_setting', '剪贴板开关必须是布尔值', 400)
+def _clipboard_request(enabled: object, mode: object) -> tuple[bool | None, str | None]:
+    """Normalise and cross-check a clipboard request; raise 400 on bad or conflicting input."""
+    def _bad() -> DebianRegistryError:
+        return DebianRegistryError(
+            'invalid_clipboard_setting',
+            '剪贴板设置无效：enabled 必须是布尔值，mode 必须是 off / host_to_guest / bidirectional，且二者须一致',
+            400,
+        )
+
+    # Positional compatibility: the third argument may carry the legacy bool or a mode string.
+    if isinstance(enabled, str):
+        if mode is not None or enabled not in CLIPBOARD_MODES:
+            raise _bad()
+        enabled, mode = None, enabled
+    if enabled is not None and type(enabled) is not bool:
+        raise _bad()
+    if mode is not None and (type(mode) is not str or mode not in CLIPBOARD_MODES):
+        raise _bad()
+    if enabled is None and mode is None:
+        raise _bad()
+    if enabled is not None and mode is not None and enabled != (mode != 'off'):
+        raise _bad()
+    return enabled, mode
+
+
+def set_debian_clipboard(
+    state_dir: Path,
+    name: str,
+    enabled: bool | str | None = None,
+    *,
+    mode: str | None = None,
+) -> dict:
+    """Persist a VM's clipboard mode (takes effect on next boot).
+
+    Accepts the legacy positional ``enabled`` bool (``set_debian_clipboard(sd, name, True)``),
+    ``enabled=`` / ``mode=`` keywords, or both when consistent. ``enabled=True`` alone
+    never widens an existing ``host_to_guest`` to bidirectional; it only restores
+    ``clipboard_last_on_mode`` (default bidirectional) when the VM is currently off.
+    ``clipboard_mode``, ``clipboard_enabled`` and ``clipboard_last_on_mode`` are written
+    together in one config/registry update.
+    """
+    req_enabled, req_mode = _clipboard_request(enabled, mode)
     with registry.state_lock(state_dir):
         data = load_debian_registry(state_dir)
         entry = data['vms'].get(name)
         if entry is None:
             raise DebianRegistryError('unknown_vm', '未知 Debian 虚拟机', 404)
         vdir = vm_dir(state_dir, entry['vm_id'])
-        entry['clipboard_enabled'] = enabled
+        current = resolve_clipboard_mode(entry)
+        last_on = entry.get('clipboard_last_on_mode')
+        if last_on not in CLIPBOARD_ON_MODES:
+            last_on = None
+        if req_mode is not None:
+            target = req_mode
+        elif req_enabled:
+            target = current if current != 'off' else (last_on or DEFAULT_CLIPBOARD_ON_MODE)
+        else:
+            target = 'off'
+        if target == 'off':
+            new_last_on = current if current in CLIPBOARD_ON_MODES else (last_on or DEFAULT_CLIPBOARD_ON_MODE)
+        else:
+            new_last_on = target
+        updated = dict(entry)
+        updated['clipboard_mode'] = target
+        updated['clipboard_enabled'] = target != 'off'
+        updated['clipboard_last_on_mode'] = new_last_on
+        data['vms'][name] = updated
         _validate_registry(data)
-        registry.write_private(vdir / 'config.json', entry)
+        registry.write_private(vdir / 'config.json', updated)
         registry.write_private(registry_path(state_dir), data)
-        return dict(entry)
+        return dict(updated)
+
+
+def record_debian_started_build(state_dir: Path, name: str, build_number: int | str | None = None) -> dict:
+    """Record the build marker that last started this VM (metadata only, never secrets)."""
+    marker = current_build_number() if build_number is None else build_number
+    if not _valid_build_marker(marker):
+        raise DebianRegistryError('invalid_build_number', '构建号无效', 400)
+    with registry.state_lock(state_dir):
+        data = load_debian_registry(state_dir)
+        entry = data['vms'].get(name)
+        if entry is None:
+            raise DebianRegistryError('unknown_vm', '未知 Debian 虚拟机', 404)
+        vdir = vm_dir(state_dir, entry['vm_id'])
+        if entry.get('last_started_build_number') == marker:
+            return dict(entry)
+        updated = dict(entry)
+        updated['last_started_build_number'] = marker
+        data['vms'][name] = updated
+        _validate_registry(data)
+        registry.write_private(vdir / 'config.json', updated)
+        registry.write_private(registry_path(state_dir), data)
+        return dict(updated)
 
 
 def _raw_shares_list(state_dir: Path, vm_id: str) -> list:

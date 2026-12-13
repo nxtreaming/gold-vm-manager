@@ -655,6 +655,15 @@ def clipboard_policy(base, *, recovery=False, isolated=False):
         }
 
 
+def clipboard_mode(base, *, recovery=False, isolated=False):
+    """Read-only Tart clipboard mode in the shared vocabulary ('off' | 'bidirectional').
+
+    Derived solely from clipboard_policy(), so recovery, isolation and corrupt
+    records always map to 'off'; it never writes and never relaxes any gate.
+    """
+    return 'bidirectional' if clipboard_policy(base, recovery=recovery, isolated=isolated)['enabled'] is True else 'off'
+
+
 def mark_isolated(base):
     """Idempotently persist the host-only isolation.json marker; never removes it."""
     staged = None

@@ -116,6 +116,68 @@ class PolicyBaselineAndInvariantsTests(unittest.TestCase):
         self.assertEqual(set(info['versions'].values()), {expected})
         self.assertGreaterEqual(len(info['versions']), 6)
 
+    def test_build_number_four_way_consistency(self):
+        # PLAN_011 §2.1 / M1: bootstrap == install_app CFBundleVersion == installer.iss == csproj FileVersion.
+        info = build_windows_bundle.verify_version_and_policy_invariants(ROOT)
+        self.assertEqual(bootstrap.BUILD_NUMBER, 33)
+        self.assertIs(type(bootstrap.BUILD_NUMBER), int)
+        self.assertGreater(bootstrap.BUILD_NUMBER, 32)
+        self.assertEqual(info['build_number'], bootstrap.BUILD_NUMBER)
+        self.assertEqual(len(info['build_numbers']), 4)
+        self.assertEqual(set(info['build_numbers'].values()), {str(bootstrap.BUILD_NUMBER)})
+        self.assertFalse(hasattr(bootstrap, 'BUILD_CHANNEL'))
+
+        iss = (ROOT / 'windows' / 'installer.iss').read_text(encoding='utf-8')
+        self.assertRegex(iss, r'(?m)^#ifndef MyAppBuildNumber$')
+        self.assertIn(f'#define MyAppBuildNumber "{bootstrap.BUILD_NUMBER}"', iss)
+        self.assertIn('VersionInfoVersion={#MyAppVersion}.{#MyAppBuildNumber}', iss)
+        self.assertIn('OutputBaseFilename=Gold-VM-Manager-{#MyAppVersion}-win64-setup', iss)
+        csproj = (ROOT / 'windows' / 'GoldVMManager' / 'GoldVMManager.csproj').read_text(encoding='utf-8')
+        self.assertIn(f'<FileVersion>{bootstrap.CONTROLLER_VERSION}.{bootstrap.BUILD_NUMBER}</FileVersion>', csproj)
+        workflow = (ROOT / '.github' / 'workflows' / 'build-windows.yml').read_text(encoding='utf-8')
+        self.assertIn('/DMyAppBuildNumber=$build', workflow)
+        self.assertIn('print(bootstrap.BUILD_NUMBER)', workflow)
+
+    def test_build_number_drift_is_rejected(self):
+        orig_read_text = Path.read_text
+        drifts = {
+            'windows/installer.iss': ('#define MyAppBuildNumber "33"', '#define MyAppBuildNumber "34"'),
+            'windows/GoldVMManager/GoldVMManager.csproj': ('<FileVersion>1.7.17.33</FileVersion>',
+                                                           '<FileVersion>1.7.17.31</FileVersion>'),
+            'install_app.py': ("'CFBundleVersion':'33'", "'CFBundleVersion':'32'"),
+            'bootstrap.py': ('BUILD_NUMBER = 33', 'BUILD_NUMBER = 32'),
+        }
+        for rel, (old, new) in drifts.items():
+            fname = Path(rel).name
+
+            def fake_read_text(self_path, *args, _f=fname, _o=old, _n=new, **kwargs):
+                text = orig_read_text(self_path, *args, **kwargs)
+                return text.replace(_o, _n) if self_path.name == _f else text
+            with self.subTest(file=rel):
+                self.assertIn(old, orig_read_text(ROOT / rel, encoding='utf-8'))
+                with mock.patch.object(Path, 'read_text', fake_read_text):
+                    with self.assertRaises(RuntimeError):
+                        build_windows_bundle.verify_build_number_invariants(ROOT)
+
+        # VersionInfoVersion must be stamped with the build number.
+        def no_version_info(self_path, *args, **kwargs):
+            text = orig_read_text(self_path, *args, **kwargs)
+            if self_path.name == 'installer.iss':
+                return text.replace('VersionInfoVersion={#MyAppVersion}.{#MyAppBuildNumber}\n', '')
+            return text
+        with mock.patch.object(Path, 'read_text', no_version_info):
+            with self.assertRaises(RuntimeError):
+                build_windows_bundle.verify_build_number_invariants(ROOT)
+
+    def test_bundle_manifest_records_build_number(self):
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td).resolve() / 'bundle'
+            manifest = build_windows_bundle.build_bundle(out)
+            self.assertEqual(manifest['build_number'], bootstrap.BUILD_NUMBER)
+            on_disk = json.loads((out / 'bundle-manifest.json').read_text(encoding='utf-8'))
+            self.assertEqual(on_disk['build_number'], bootstrap.BUILD_NUMBER)
+            self.assertEqual(on_disk['version'], bootstrap.CONTROLLER_VERSION)
+
     def test_dynamic_import_ast_ban_catches_importlib_and_dunder_import(self):
         # Verify Windows bundle closure scanner rejects importlib & __import__
         orig_read_bytes = Path.read_bytes

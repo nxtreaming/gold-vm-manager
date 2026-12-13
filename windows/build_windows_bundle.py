@@ -223,7 +223,72 @@ def verify_version_and_policy_invariants(root: Path = ROOT) -> dict:
     unique = set(versions.values())
     if len(unique) != 1:
         raise RuntimeError(f'Version drift across project files: {versions}')
-    return {'version': next(iter(unique)), 'packet_policy_sha256': pp_sha, 'versions': versions}
+    version = next(iter(unique))
+    build_info = verify_build_number_invariants(root, version=version)
+    return {
+        'version': version,
+        'packet_policy_sha256': pp_sha,
+        'versions': versions,
+        'build_number': build_info['build_number'],
+        'build_numbers': build_info['build_numbers'],
+    }
+
+
+# Previous shipped build number; BUILD_NUMBER must stay strictly greater (monotonic releases).
+MIN_EXCLUSIVE_BUILD_NUMBER = 32
+
+
+def verify_build_number_invariants(root: Path = ROOT, *, version: str | None = None) -> dict:
+    """Assert the release build number is identical across the four packaging sources (M1).
+
+    bootstrap.BUILD_NUMBER == install_app CFBundleVersion == installer.iss MyAppBuildNumber
+    == csproj FileVersion 4th segment; the installer must stamp VersionInfoVersion with it
+    while keeping the three-part MyAppVersion for OutputBaseFilename.
+    """
+    import re
+
+    def _text(rel: str) -> str:
+        return (root / rel).read_text(encoding='utf-8')
+
+    def _one(rel: str, pattern: str, flags: int = 0) -> re.Match:
+        found = list(re.finditer(pattern, _text(rel), flags))
+        if len(found) != 1:
+            raise RuntimeError(f'Expected exactly one build number declaration in {rel}, found {len(found)}')
+        return found[0]
+
+    boot = _one('bootstrap.py', r'^BUILD_NUMBER\s*=\s*([0-9]+)\s*(?:#.*)?$', re.MULTILINE)
+    plist = _one('install_app.py', r"'CFBundleVersion'\s*:\s*'([0-9]+)'")
+    iss = _one('windows/installer.iss', r'^#define\s+MyAppBuildNumber\s+"([0-9]+)"\s*$', re.MULTILINE)
+    csproj = _one(
+        'windows/GoldVMManager/GoldVMManager.csproj',
+        r'<FileVersion>([0-9]+\.[0-9]+\.[0-9]+)\.([0-9]+)</FileVersion>',
+    )
+    build_numbers = {
+        'bootstrap.BUILD_NUMBER': boot.group(1),
+        'install_app.CFBundleVersion': plist.group(1),
+        'windows.installer.iss.MyAppBuildNumber': iss.group(1),
+        'windows.GoldVMManager.csproj.FileVersion': csproj.group(2),
+    }
+    if len(set(build_numbers.values())) != 1:
+        raise RuntimeError(f'Build number drift across project files: {build_numbers}')
+    raw = next(iter(build_numbers.values()))
+    if raw != str(int(raw)):
+        raise RuntimeError(f'Build number must be a canonical decimal integer: {raw!r}')
+    build_number = int(raw)
+    if not MIN_EXCLUSIVE_BUILD_NUMBER < build_number <= 65535:
+        raise RuntimeError(
+            f'Build number {build_number} must be > {MIN_EXCLUSIVE_BUILD_NUMBER} and <= 65535 (Windows version segment)'
+        )
+    if version is not None and csproj.group(1) != version:
+        raise RuntimeError(f'csproj FileVersion prefix {csproj.group(1)} != app version {version}')
+    iss_text = _text('windows/installer.iss')
+    if not re.search(r'^#ifndef\s+MyAppBuildNumber\s*$', iss_text, re.MULTILINE):
+        raise RuntimeError('installer.iss must guard MyAppBuildNumber with #ifndef so CI can override it')
+    if not re.search(r'^VersionInfoVersion=\{#MyAppVersion\}\.\{#MyAppBuildNumber\}\s*$', iss_text, re.MULTILINE):
+        raise RuntimeError('installer.iss must set VersionInfoVersion={#MyAppVersion}.{#MyAppBuildNumber}')
+    if not re.search(r'^OutputBaseFilename=Gold-VM-Manager-\{#MyAppVersion\}-win64-setup\s*$', iss_text, re.MULTILINE):
+        raise RuntimeError('installer.iss OutputBaseFilename must keep the three-part MyAppVersion')
+    return {'build_number': build_number, 'build_numbers': build_numbers}
 
 
 def build_bundle(
@@ -234,6 +299,7 @@ def build_bundle(
     bin_dir: Path | None = None,
 ) -> dict:
     snapshot = verify_windows_closure(ROOT)
+    build_number = verify_build_number_invariants(ROOT)['build_number']
     output_dir = Path(output_dir).resolve()
     if output_dir.exists():
         raise RuntimeError(f'Output directory already exists: {output_dir}')
@@ -268,6 +334,7 @@ def build_bundle(
         'schema': 2,
         'platform': 'windows-x64',
         'version': _read_manager_version(ROOT),
+        'build_number': build_number,
         'files': all_hashes,
     }
     (output_dir / 'bundle-manifest.json').write_text(
@@ -288,7 +355,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.verify_only:
         snap = verify_windows_closure(ROOT)
-        print(json.dumps({'ok': True, 'file_count': len(snap)}))
+        build_number = verify_build_number_invariants(ROOT)['build_number']
+        print(json.dumps({'ok': True, 'file_count': len(snap), 'build_number': build_number}))
         return 0
     if args.output is None:
         raise SystemExit('--output is required unless --verify-only is set')
