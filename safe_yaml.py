@@ -37,6 +37,18 @@ _SEXAGESIMAL_RE = re.compile(r'^[+-]?[0-9]+(?::[0-5]?[0-9])+(?:\.[0-9]+)?$')
 class SafeYAMLError(ValueError):
     """Raised on any malformed or disallowed YAML construct."""
 
+    def __init__(self, message: str, *, code: str = 'yaml_syntax_error', line: int | None = None) -> None:
+        super().__init__(message)
+        self.code = code
+        self.line = line
+
+
+def _clamp_line(line: int | None, total_lines: int) -> int | None:
+    if line is None:
+        return None
+    hi = max(1, total_lines)
+    return max(1, min(int(line), hi))
+
 
 class _Budget:
     def __init__(self) -> None:
@@ -45,7 +57,7 @@ class _Budget:
     def bump(self, depth: int) -> None:
         self.nodes += 1
         if self.nodes > MAX_NODES or depth > MAX_DEPTH:
-            raise SafeYAMLError('YAML structural limit exceeded')
+            raise SafeYAMLError('YAML structural limit exceeded', code='yaml_depth_limit')
 
 
 def _strip_comment(line: str) -> str:
@@ -77,7 +89,7 @@ def _strip_comment(line: str) -> str:
                 return line[:i].rstrip()
         i += 1
     if in_single or in_double:
-        raise SafeYAMLError('Unterminated quoted string')
+        raise SafeYAMLError('Unterminated quoted string', code='yaml_unterminated_quote')
     return line.rstrip()
 
 
@@ -155,34 +167,38 @@ def _parse_single_quoted(text: str, pos: int) -> tuple[str, int]:
 def _reject_yaml_directives(token: str) -> None:
     if not token:
         return
-    if token[0] in ('&', '*', '!', '%', '@', '`'):
-        raise SafeYAMLError('Disallowed YAML anchor, alias, or tag')
+    if token[0] == '!':
+        raise SafeYAMLError('Disallowed YAML anchor, alias, or tag', code='yaml_tag_disallowed')
+    if token[0] in ('&', '*', '%', '@', '`'):
+        raise SafeYAMLError('Disallowed YAML anchor, alias, or tag', code='yaml_anchor_alias')
 
 
 def _parse_plain_scalar(raw: str, *, as_key: bool = False):
     s = raw.strip()
     if not s:
         if as_key:
-            raise SafeYAMLError('Empty mapping key')
+            raise SafeYAMLError('Empty mapping key', code='yaml_invalid_key')
         return None
     _reject_yaml_directives(s)
     # Reject inline anchor/tag prefixes like `&a foo` or `!str foo`
-    if re.search(r'(?:^|\s)[&*!]\S', s):
-        raise SafeYAMLError('Disallowed YAML anchor, alias, or tag')
+    m_dir = re.search(r'(?:^|\s)([&*!])\S', s)
+    if m_dir:
+        dcode = 'yaml_tag_disallowed' if m_dir.group(1) == '!' else 'yaml_anchor_alias'
+        raise SafeYAMLError('Disallowed YAML anchor, alias, or tag', code=dcode)
     low = s.lower()
     if low in ('null', '~'):
         if as_key:
-            raise SafeYAMLError('Null mapping key rejected')
+            raise SafeYAMLError('Null mapping key rejected', code='yaml_invalid_key')
         return None
     if low in ('true', 'false'):
         if as_key:
-            raise SafeYAMLError('Boolean mapping key rejected')
+            raise SafeYAMLError('Boolean mapping key rejected', code='yaml_invalid_key')
         return low == 'true'
     if low in _AMBIGUOUS_YAML11_BOOLS:
-        raise SafeYAMLError('Ambiguous YAML 1.1 boolean scalar rejected; quote it or use true/false')
+        raise SafeYAMLError('Ambiguous YAML 1.1 boolean scalar rejected; quote it or use true/false', code='yaml_ambiguous_boolean')
     if _INT_RE.fullmatch(s):
         if as_key:
-            raise SafeYAMLError('Integer mapping key rejected')
+            raise SafeYAMLError('Integer mapping key rejected', code='yaml_invalid_key')
         return int(s, 10)
     if _LEADING_ZERO_INT_RE.fullmatch(s) or _UNDERSCORE_INT_RE.fullmatch(s):
         raise SafeYAMLError('Ambiguous numeric literal rejected')
@@ -191,12 +207,14 @@ def _parse_plain_scalar(raw: str, *, as_key: bool = False):
     if _SEXAGESIMAL_RE.fullmatch(s):
         raise SafeYAMLError('Ambiguous YAML 1.1 sexagesimal literal rejected; quote it')
     if _FLOAT_RE.fullmatch(s) or _SPECIAL_FLOAT_RE.fullmatch(s):
-        raise SafeYAMLError('Float values are not permitted')
+        raise SafeYAMLError('Float values are not permitted', code='yaml_float_disallowed')
     if _DATE_RE.fullmatch(s):
-        raise SafeYAMLError('Unquoted date/timestamp values are not permitted')
+        raise SafeYAMLError('Unquoted date/timestamp values are not permitted', code='yaml_date_disallowed')
     if as_key:
-        if s == '<<' or len(s.encode('utf-8')) > MAX_KEY_BYTES:
-            raise SafeYAMLError('Invalid mapping key')
+        if s == '<<':
+            raise SafeYAMLError('Invalid mapping key', code='yaml_merge_key')
+        if len(s.encode('utf-8')) > MAX_KEY_BYTES:
+            raise SafeYAMLError('Invalid mapping key', code='yaml_invalid_key')
     return s
 
 
@@ -322,13 +340,17 @@ class _FlowParser:
         self.budget.bump(depth)
         if ch == '"':
             val, self.pos = _parse_double_quoted(self.text, self.pos)
-            if val == '<<' or len(val.encode('utf-8')) > MAX_KEY_BYTES:
-                raise SafeYAMLError('Invalid mapping key')
+            if val == '<<':
+                raise SafeYAMLError('Invalid mapping key', code='yaml_merge_key')
+            if len(val.encode('utf-8')) > MAX_KEY_BYTES:
+                raise SafeYAMLError('Invalid mapping key', code='yaml_invalid_key')
             return val
         if ch == "'":
             val, self.pos = _parse_single_quoted(self.text, self.pos)
-            if val == '<<' or len(val.encode('utf-8')) > MAX_KEY_BYTES:
-                raise SafeYAMLError('Invalid mapping key')
+            if val == '<<':
+                raise SafeYAMLError('Invalid mapping key', code='yaml_merge_key')
+            if len(val.encode('utf-8')) > MAX_KEY_BYTES:
+                raise SafeYAMLError('Invalid mapping key', code='yaml_invalid_key')
             return val
         _reject_yaml_directives(ch)
         start = self.pos
@@ -366,7 +388,7 @@ class _FlowParser:
             else:
                 val = self._parse_value(depth + 1)
             if key in result:
-                raise SafeYAMLError('Duplicate key in flow mapping')
+                raise SafeYAMLError('Duplicate key in flow mapping', code='yaml_duplicate_key')
             result[key] = val
             self._skip_ws()
             if self.pos >= self.n:
@@ -446,89 +468,112 @@ def _is_balanced_flow(text: str) -> bool:
 
 
 class _BlockParser:
-    def __init__(self, lines: list[tuple[int, str]], budget: _Budget) -> None:
+    def __init__(self, lines: list[tuple[int, int, str]], budget: _Budget) -> None:
         self.lines = lines
         self.n = len(lines)
         self.idx = 0
         self.budget = budget
+        self.seq_item_lines: dict[int, list[int]] = {}
+        self.map_value_lines: dict[int, dict[str, int]] = {}
 
-    def _collect_flow(self, first_text: str) -> str:
+    def _collect_flow(self, first_text: str, start_line: int) -> tuple[str, int]:
         parts = [first_text]
         joined = first_text
         while not _is_balanced_flow(joined):
             if self.idx >= self.n:
-                raise SafeYAMLError('Unterminated multi-line flow collection')
-            _indent, nxt = self.lines[self.idx]
+                raise SafeYAMLError('Unterminated multi-line flow collection', line=start_line)
+            _lno, _indent, nxt = self.lines[self.idx]
             self.idx += 1
             parts.append(nxt)
             joined = ' '.join(parts)
-        return joined
+        return joined, start_line
 
-    def _parse_inline_value(self, raw: str, depth: int):
+    def _parse_inline_value(self, raw: str, depth: int, line_no: int):
         s = raw.strip()
         if not s:
             self.budget.bump(depth)
             return None
-        if s[0] in ('{', '['):
-            full = self._collect_flow(s)
-            return _FlowParser(full, self.budget, depth).parse()
-        if s[0] in ('|', '>'):
-            raise SafeYAMLError('Block scalar indicators are not supported in strict Clash YAML')
-        self.budget.bump(depth)
-        return _parse_scalar(s, as_key=False)
+        try:
+            if s[0] in ('{', '['):
+                full, f_line = self._collect_flow(s, line_no)
+                return _FlowParser(full, self.budget, depth).parse()
+            if s[0] in ('|', '>'):
+                raise SafeYAMLError('Block scalar indicators are not supported in strict Clash YAML', line=line_no)
+            self.budget.bump(depth)
+            return _parse_scalar(s, as_key=False)
+        except SafeYAMLError as exc:
+            if exc.line is None:
+                raise SafeYAMLError(str(exc), code=exc.code, line=line_no) from None
+            raise
 
     def parse_node(self, min_indent: int, depth: int):
         if self.idx >= self.n:
             return None
-        indent, content = self.lines[self.idx]
+        line_no, indent, content = self.lines[self.idx]
         if indent < min_indent:
             return None
         if content == '-' or content.startswith('- '):
             return self._parse_sequence(indent, depth)
         if content[0] in ('{', '['):
             self.idx += 1
-            full = self._collect_flow(content)
-            return _FlowParser(full, self.budget, depth).parse()
+            full, f_line = self._collect_flow(content, line_no)
+            try:
+                return _FlowParser(full, self.budget, depth).parse()
+            except SafeYAMLError as exc:
+                if exc.line is None:
+                    raise SafeYAMLError(str(exc), code=exc.code, line=f_line) from None
+                raise
         colon = _find_mapping_colon(content)
         if colon >= 0:
             return self._parse_mapping(indent, depth)
         self.idx += 1
-        return self._parse_inline_value(content, depth)
+        return self._parse_inline_value(content, depth, line_no)
 
-    def _parse_mapping(self, map_indent: int, depth: int, initial_pairs: list[tuple[str, object]] | None = None) -> dict:
+    def _parse_mapping(self, map_indent: int, depth: int, initial_pairs: list[tuple[str, object, int]] | None = None) -> dict:
         self.budget.bump(depth)
         result: dict = {}
+        key_lines: dict[str, int] = {}
         if initial_pairs:
-            for k, v in initial_pairs:
+            for k, v, kl in initial_pairs:
                 if k in result:
-                    raise SafeYAMLError('Duplicate mapping key')
+                    raise SafeYAMLError('Duplicate mapping key', code='yaml_duplicate_key', line=kl)
                 result[k] = v
+                key_lines[k] = kl
 
         while self.idx < self.n:
-            indent, content = self.lines[self.idx]
+            line_no, indent, content = self.lines[self.idx]
             if indent < map_indent:
                 break
             if indent > map_indent:
-                raise SafeYAMLError('Unexpected indentation in mapping')
+                raise SafeYAMLError('Unexpected indentation in mapping', line=line_no)
             if content == '-' or content.startswith('- '):
                 break
             colon = _find_mapping_colon(content)
             if colon < 0:
-                raise SafeYAMLError('Expected mapping entry "key: value"')
+                raise SafeYAMLError('Expected mapping entry "key: value"', line=line_no)
             key_raw = content[:colon]
             val_raw = content[colon + 1:].strip()
-            key = _parse_scalar(key_raw, as_key=True)
+            try:
+                key = _parse_scalar(key_raw, as_key=True)
+            except SafeYAMLError as exc:
+                if exc.line is None:
+                    raise SafeYAMLError(str(exc), code=exc.code, line=line_no) from None
+                raise
             if type(key) is not str:
-                raise SafeYAMLError('Mapping key must be string')
+                raise SafeYAMLError('Mapping key must be string', code='yaml_invalid_key', line=line_no)
             if key in result:
-                raise SafeYAMLError('Duplicate mapping key')
-            self.budget.bump(depth + 1)
+                raise SafeYAMLError('Duplicate mapping key', code='yaml_duplicate_key', line=line_no)
+            try:
+                self.budget.bump(depth + 1)
+            except SafeYAMLError as exc:
+                raise SafeYAMLError(str(exc), code=exc.code, line=line_no) from None
+            key_lines[key] = line_no
             self.idx += 1
             if val_raw:
-                result[key] = self._parse_inline_value(val_raw, depth + 1)
+                result[key] = self._parse_inline_value(val_raw, depth + 1, line_no)
             else:
                 if self.idx < self.n:
-                    nxt_indent, nxt_content = self.lines[self.idx]
+                    _nxt_line, nxt_indent, nxt_content = self.lines[self.idx]
                     if nxt_indent > map_indent or (
                         nxt_indent == map_indent and (nxt_content == '-' or nxt_content.startswith('- '))
                     ):
@@ -539,17 +584,23 @@ class _BlockParser:
                 else:
                     self.budget.bump(depth + 1)
                     result[key] = None
+        self.map_value_lines[id(result)] = key_lines
         return result
 
     def _parse_sequence(self, seq_indent: int, depth: int) -> list:
-        self.budget.bump(depth)
+        first_line = self.lines[self.idx][0] if self.idx < self.n else 1
+        try:
+            self.budget.bump(depth)
+        except SafeYAMLError as exc:
+            raise SafeYAMLError(str(exc), code=exc.code, line=first_line) from None
         items: list = []
+        item_lines: list[int] = []
         while self.idx < self.n:
-            indent, content = self.lines[self.idx]
+            line_no, indent, content = self.lines[self.idx]
             if indent < seq_indent:
                 break
             if indent > seq_indent:
-                raise SafeYAMLError('Unexpected indentation in sequence')
+                raise SafeYAMLError('Unexpected indentation in sequence', line=line_no)
             if not (content == '-' or content.startswith('- ')):
                 break
             after_dash = content[1:]
@@ -557,22 +608,31 @@ class _BlockParser:
             leading_spaces = len(after_dash) - len(stripped)
             self.idx += 1
             if not stripped:
-                if self.idx < self.n and self.lines[self.idx][0] > seq_indent:
-                    items.append(self.parse_node(self.lines[self.idx][0], depth + 1))
+                if self.idx < self.n and self.lines[self.idx][1] > seq_indent:
+                    item_lines.append(self.lines[self.idx][0])
+                    items.append(self.parse_node(self.lines[self.idx][1], depth + 1))
                 else:
                     self.budget.bump(depth + 1)
+                    item_lines.append(line_no)
                     items.append(None)
                 continue
 
             item_indent = seq_indent + 1 + leading_spaces
             if stripped[0] in ('{', '['):
-                full = self._collect_flow(stripped)
-                items.append(_FlowParser(full, self.budget, depth + 1).parse())
+                full, f_line = self._collect_flow(stripped, line_no)
+                try:
+                    items.append(_FlowParser(full, self.budget, depth + 1).parse())
+                except SafeYAMLError as exc:
+                    if exc.line is None:
+                        raise SafeYAMLError(str(exc), code=exc.code, line=f_line) from None
+                    raise
+                item_lines.append(line_no)
                 continue
             if stripped == '-' or stripped.startswith('- '):
                 # Nested compact sequence `- - a`
-                self.lines.insert(self.idx, (item_indent, stripped))
+                self.lines.insert(self.idx, (line_no, item_indent, stripped))
                 self.n += 1
+                item_lines.append(line_no)
                 items.append(self._parse_sequence(item_indent, depth + 1))
                 continue
 
@@ -580,77 +640,110 @@ class _BlockParser:
             if colon >= 0:
                 key_raw = stripped[:colon]
                 val_raw = stripped[colon + 1:].strip()
-                key = _parse_scalar(key_raw, as_key=True)
+                try:
+                    key = _parse_scalar(key_raw, as_key=True)
+                except SafeYAMLError as exc:
+                    if exc.line is None:
+                        raise SafeYAMLError(str(exc), code=exc.code, line=line_no) from None
+                    raise
                 if type(key) is not str:
-                    raise SafeYAMLError('Mapping key must be string')
+                    raise SafeYAMLError('Mapping key must be string', code='yaml_invalid_key', line=line_no)
                 self.budget.bump(depth + 2)
                 if val_raw:
-                    first_val = self._parse_inline_value(val_raw, depth + 2)
-                elif self.idx < self.n and self.lines[self.idx][0] > item_indent:
-                    first_val = self.parse_node(self.lines[self.idx][0], depth + 2)
-                elif self.idx < self.n and self.lines[self.idx][0] == item_indent and (
-                    self.lines[self.idx][1] == '-' or self.lines[self.idx][1].startswith('- ')
+                    first_val = self._parse_inline_value(val_raw, depth + 2, line_no)
+                elif self.idx < self.n and self.lines[self.idx][1] > item_indent:
+                    first_val = self.parse_node(self.lines[self.idx][1], depth + 2)
+                elif self.idx < self.n and self.lines[self.idx][1] == item_indent and (
+                    self.lines[self.idx][2] == '-' or self.lines[self.idx][2].startswith('- ')
                 ):
                     first_val = self.parse_node(item_indent, depth + 2)
                 else:
                     self.budget.bump(depth + 2)
                     first_val = None
-                items.append(self._parse_mapping(item_indent, depth + 1, initial_pairs=[(key, first_val)]))
+                item_lines.append(line_no)
+                items.append(self._parse_mapping(item_indent, depth + 1, initial_pairs=[(key, first_val, line_no)]))
             else:
-                items.append(self._parse_inline_value(stripped, depth + 1))
+                item_lines.append(line_no)
+                items.append(self._parse_inline_value(stripped, depth + 1, line_no))
+        self.seq_item_lines[id(items)] = item_lines
         return items
 
 
-def safe_load_yaml(text: str):
-    """Parse a single YAML document into plain Python types under strict safety limits."""
+def safe_load_yaml_with_meta(text: str) -> tuple[object, dict]:
+    """Parse a single YAML document into plain Python types plus physical line metadata."""
     if type(text) is not str or not text:
-        raise SafeYAMLError('YAML input is empty')
+        raise SafeYAMLError('YAML input is empty', code='yaml_empty', line=None)
     raw_bytes = text.encode('utf-8')
     if len(raw_bytes) > MAX_INPUT_BYTES:
-        raise SafeYAMLError('YAML input exceeds 256 KiB limit')
+        raise SafeYAMLError('YAML input exceeds 256 KiB limit', code='yaml_size_exceeded', line=None)
     if any((ord(c) < 32 and c not in ('\n', '\r', '\t')) or ord(c) == 127 for c in text):
-        raise SafeYAMLError('YAML contains disallowed control characters')
+        raise SafeYAMLError('YAML contains disallowed control characters', code='yaml_control_chars', line=None)
 
     normalized = text.replace('\r\n', '\n').replace('\r', '\n')
-    logical_lines: list[tuple[int, str]] = []
+    raw_split = normalized.split('\n')
+    total_lines = len(raw_split)
+    logical_lines: list[tuple[int, int, str]] = []
     seen_doc_start = False
     seen_doc_end = False
 
-    for raw_line in normalized.split('\n'):
+    for line_no, raw_line in enumerate(raw_split, 1):
         if '\t' in raw_line[:len(raw_line) - len(raw_line.lstrip(' \t'))]:
-            raise SafeYAMLError('Tab indentation is not allowed in YAML')
-        stripped_full = _strip_comment(raw_line)
+            raise SafeYAMLError('Tab indentation is not allowed in YAML', code='yaml_tab_indentation', line=line_no)
+        try:
+            stripped_full = _strip_comment(raw_line)
+        except SafeYAMLError as exc:
+            raise SafeYAMLError(str(exc), code=exc.code, line=line_no) from None
         if not stripped_full.strip():
             continue
         indent = len(stripped_full) - len(stripped_full.lstrip(' '))
         content = stripped_full[indent:]
 
         if indent == 0 and content.startswith('%'):
-            raise SafeYAMLError('YAML directives are not allowed')
+            raise SafeYAMLError('YAML directives are not allowed', code='yaml_directive_disallowed', line=line_no)
         if indent == 0 and (content == '---' or content.startswith('--- ')):
             if seen_doc_start or logical_lines or seen_doc_end:
-                raise SafeYAMLError('Multiple YAML documents are not allowed')
+                raise SafeYAMLError('Multiple YAML documents are not allowed', code='yaml_multi_document', line=line_no)
             seen_doc_start = True
             rest = content[3:].strip()
             if rest:
-                logical_lines.append((0, rest))
+                logical_lines.append((line_no, 0, rest))
             continue
         if indent == 0 and (content == '...' or content.startswith('... ')):
             if seen_doc_end:
-                raise SafeYAMLError('Multiple YAML document end markers')
+                raise SafeYAMLError('Multiple YAML document end markers', code='yaml_multi_document', line=line_no)
             seen_doc_end = True
             continue
         if seen_doc_end:
-            raise SafeYAMLError('Content after YAML document end marker is not allowed')
+            raise SafeYAMLError('Content after YAML document end marker is not allowed', code='yaml_multi_document', line=line_no)
 
-        logical_lines.append((indent, content))
+        logical_lines.append((line_no, indent, content))
 
     if not logical_lines:
-        raise SafeYAMLError('YAML document is empty')
+        raise SafeYAMLError('YAML document is empty', code='yaml_empty', line=None)
 
     budget = _Budget()
     parser = _BlockParser(logical_lines, budget)
-    value = parser.parse_node(logical_lines[0][0], 0)
-    if parser.idx != parser.n:
-        raise SafeYAMLError('Unexpected trailing YAML content')
+    try:
+        value = parser.parse_node(logical_lines[0][1], 0)
+        if parser.idx != parser.n:
+            err_line = parser.lines[parser.idx][0]
+            raise SafeYAMLError('Unexpected trailing YAML content', line=err_line)
+    except SafeYAMLError as exc:
+        raise SafeYAMLError(str(exc), code=exc.code, line=_clamp_line(exc.line, total_lines)) from None
+
+    proxy_lines: list[int | None] = []
+    if type(value) is dict and type(value.get('proxies')) is list:
+        proxies_val = value['proxies']
+        seq_lines = parser.seq_item_lines.get(id(proxies_val))
+        if seq_lines is not None and len(seq_lines) == len(proxies_val):
+            proxy_lines = [ _clamp_line(ln, total_lines) for ln in seq_lines ]
+        else:
+            p_line = parser.map_value_lines.get(id(value), {}).get('proxies')
+            proxy_lines = [_clamp_line(p_line, total_lines)] * len(proxies_val)
+    return value, {'total_lines': total_lines, 'proxy_lines': proxy_lines}
+
+
+def safe_load_yaml(text: str):
+    """Parse a single YAML document into plain Python types under strict safety limits."""
+    value, _meta = safe_load_yaml_with_meta(text)
     return value

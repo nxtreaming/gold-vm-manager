@@ -5,6 +5,8 @@ claimed tickets can only be retrieved for the job that claimed them. A ticket
 can also be issued again for a configuration kept with one of the manager's
 own VMs (store_saved); that is still the person's explicit choice.
 """
+from __future__ import annotations
+
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 import hashlib
@@ -28,7 +30,8 @@ if not pcompat.IS_WINDOWS:
 from vpn_config import (MAX_INPUT_BYTES, SUPPORTED_TYPES, VPNConfigurationError,
                         _CHAIN_PLAINTEXT_HOP_WARNING, _CHAIN_WARNING, _hostname,
                         _INSECURE_TLS_WARNING, _NAME_WARNING, _PIN_WARNING, _POLICY_WARNING,
-                        _public_ipv4, _WARNINGS, parse_submission)
+                        _public_ipv4, _WARNINGS, inspect_submission as _inspect_config,
+                        parse_submission)
 
 MAX_AGE_SECONDS = 3600
 MAX_CONFIG_BYTES = MAX_INPUT_BYTES
@@ -78,10 +81,24 @@ except BaseException:
 class VPNStoreError(ValueError):
     """Errors suitable for display: messages never include inputs or paths."""
 
+    def __init__(self, message: str, *, code: str = 'vpn_validation_failed', details: dict | None = None) -> None:
+        super().__init__(message)
+        self.code = code
+        self.details = details
 
-def _need(value, message):
+
+_MESSAGE_DEFAULT_CODES = {
+    _YAML_PATH: 'yaml_path_invalid',
+    _UNSAFE_YAML: 'yaml_file_unsafe',
+    _DNS_ERROR: 'dns_failed',
+    _IO_ERROR: 'store_io_failed',
+}
+
+
+def _need(value, message, *, code=None):
     if not value:
-        raise VPNStoreError(message) from None
+        resolved_code = code or _MESSAGE_DEFAULT_CODES.get(message, 'vpn_validation_failed')
+        raise VPNStoreError(message, code=resolved_code) from None
 
 
 @contextmanager
@@ -91,14 +108,14 @@ def _private_io():
     except (VPNStoreError, VPNConfigurationError):
         raise
     except FileNotFoundError:
-        raise VPNStoreError(_MISSING) from None
+        raise VPNStoreError(_MISSING, code='store_io_failed') from None
     except (OSError, ValueError, TypeError, OverflowError, RecursionError):
-        raise VPNStoreError(_IO_ERROR) from None
+        raise VPNStoreError(_IO_ERROR, code='store_io_failed') from None
 
 
 def resolve_public_hostname(host):
     """Opt-in DNS only; query a fully qualified hostname in a bounded helper."""
-    _need(_hostname(host), 'VPN 服务器域名无效')
+    _need(_hostname(host), 'VPN 服务器域名无效', code='dns_failed')
     try:
         if pcompat.IS_WINDOWS:
             result = subprocess.run(
@@ -115,12 +132,12 @@ def resolve_public_hostname(host):
                 stderr=subprocess.DEVNULL, timeout=12, cwd='/',
                 env={'PATH': '/usr/bin:/bin', 'PYTHONNOUSERSITE': '1', 'PYTHONDONTWRITEBYTECODE': '1'},
             )
-        _need(result.returncode == 0 and len(result.stdout) <= 4096, _DNS_ERROR)
+        _need(result.returncode == 0 and len(result.stdout) <= 4096, _DNS_ERROR, code='dns_failed')
         answers = json.loads(result.stdout)
-        _need(type(answers) is list and 1 <= len(answers) <= 16, _DNS_ERROR)
+        _need(type(answers) is list and 1 <= len(answers) <= 16, _DNS_ERROR, code='dns_failed')
         return tuple(_public_ipv4(answer) for answer in answers)
     except (OSError, ValueError, TypeError, RecursionError, subprocess.SubprocessError):
-        raise VPNStoreError(_DNS_ERROR) from None
+        raise VPNStoreError(_DNS_ERROR, code='dns_failed') from None
 
 
 @dataclass(frozen=True, repr=False)
@@ -322,50 +339,56 @@ def _same_yaml_path(parts, ancestry, expected):
               _UNSAFE_YAML)
 
 
-def _read_yaml_path_windows(path):
-    _need(type(path) is str and len(path) <= _MAX_YAML_PATH_BYTES, _YAML_PATH)
+def _read_yaml_path_windows_with_meta(path):
+    _need(type(path) is str and len(path) <= _MAX_YAML_PATH_BYTES, _YAML_PATH, code='yaml_path_invalid')
     _need(not any(unicodedata.category(c) in {'Cc', 'Cf', 'Cs', 'Zl', 'Zp'} for c in path)
-          and len(path.encode('utf-8')) <= _MAX_YAML_PATH_BYTES, _YAML_PATH)
+          and len(path.encode('utf-8')) <= _MAX_YAML_PATH_BYTES, _YAML_PATH, code='yaml_path_invalid')
     _need(not path.startswith('\\\\') and not path.startswith('//')
-          and len(path) >= 4 and path[0].isalpha() and path[1] == ':' and path[2] in ('\\', '/'), _YAML_PATH)
+          and len(path) >= 4 and path[0].isalpha() and path[1] == ':' and path[2] in ('\\', '/'), _YAML_PATH, code='yaml_path_invalid')
     # Reject Alternate Data Streams (':' beyond drive letter) and trailing dot/space components.
-    _need(':' not in path[2:], _UNSAFE_YAML)
+    _need(':' not in path[2:], _UNSAFE_YAML, code='yaml_file_unsafe')
     p = Path(path)
     _need('..' not in p.parts and not pcompat.has_windows_short_name(p)
           and not any(part.endswith(('.', ' ')) for part in p.parts[1:])
-          and p.suffix.lower() in {'.yaml', '.yml'}, _YAML_PATH)
+          and p.suffix.lower() in {'.yaml', '.yml'}, _YAML_PATH, code='yaml_path_invalid')
     try:
         for parent in reversed((p,) + tuple(p.parents)):
-            _need(not pcompat.is_reparse_or_symlink(parent), _UNSAFE_YAML)
+            _need(not pcompat.is_reparse_or_symlink(parent), _UNSAFE_YAML, code='yaml_file_unsafe')
         resolved = p.resolve(strict=True)
-        _need(os.path.normcase(str(resolved)) == os.path.normcase(str(p)), _UNSAFE_YAML)
+        _need(os.path.normcase(str(resolved)) == os.path.normcase(str(p)), _UNSAFE_YAML, code='yaml_file_unsafe')
         fd = pcompat.open_nofollow(resolved, os.O_RDONLY)
         try:
             st = os.fstat(fd)
-            _need(stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and 0 <= st.st_size <= MAX_INPUT_BYTES, _UNSAFE_YAML)
+            _need(stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and 0 <= st.st_size <= MAX_INPUT_BYTES, _UNSAFE_YAML, code='yaml_file_unsafe')
             before_id = pcompat.windows_file_identity(fd)
             with os.fdopen(fd, 'rb', closefd=False) as stream:
                 raw = stream.read(MAX_INPUT_BYTES + 1)
-            _need(len(raw) == st.st_size and len(raw) <= MAX_INPUT_BYTES, _UNSAFE_YAML)
+            _need(len(raw) == st.st_size and len(raw) <= MAX_INPUT_BYTES, _UNSAFE_YAML, code='yaml_file_unsafe')
             # Re-open path without following reparse points and confirm identical (volume, file_index).
             fd2 = pcompat.open_nofollow(resolved, os.O_RDONLY)
             try:
                 after_id = pcompat.windows_file_identity(fd2)
             finally:
                 os.close(fd2)
-            _need(before_id is not None and before_id == after_id, _UNSAFE_YAML)
+            _need(before_id is not None and before_id == after_id, _UNSAFE_YAML, code='yaml_file_unsafe')
+            file_meta = {
+                'volume_serial': int(before_id[0]),
+                'file_index': int(before_id[1]),
+                'st_size': int(st.st_size),
+                'st_mtime_ns': int(st.st_mtime_ns),
+            }
         finally:
             os.close(fd)
-        return raw.decode('utf-8')
+        return raw.decode('utf-8'), file_meta
     except VPNStoreError:
         raise
     except (OSError, UnicodeError, ValueError):
-        raise VPNStoreError(_UNSAFE_YAML) from None
+        raise VPNStoreError(_UNSAFE_YAML, code='yaml_file_unsafe') from None
 
 
-def _read_yaml_path(path):
+def _read_yaml_path_with_meta(path):
     if pcompat.IS_WINDOWS:
-        return _read_yaml_path_windows(path)
+        return _read_yaml_path_windows_with_meta(path)
     parts = _yaml_path_parts(path)
     name = parts[-1]
     try:
@@ -373,22 +396,35 @@ def _read_yaml_path(path):
             initial = _entry(parent, name)
             _need(stat.S_ISREG(initial.st_mode) and initial.st_uid == os.getuid()
                   and initial.st_nlink == 1 and not initial.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
-                  and 0 <= initial.st_size <= MAX_INPUT_BYTES, _UNSAFE_YAML)
+                  and 0 <= initial.st_size <= MAX_INPUT_BYTES, _UNSAFE_YAML, code='yaml_file_unsafe')
             expected = _snapshot(initial)
             fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
             try:
-                _need(_snapshot(os.fstat(fd)) == expected, _UNSAFE_YAML)
+                f_st = os.fstat(fd)
+                _need(_snapshot(f_st) == expected, _UNSAFE_YAML, code='yaml_file_unsafe')
                 # Rewalk from / to detect a renamed or replaced ancestor; the
                 # pinned parent alone could still refer to the old path.
                 _same_yaml_path(parts, ancestry, expected)
                 raw = os.pread(fd, initial.st_size, 0)
-                _need(len(raw) == initial.st_size and _snapshot(os.fstat(fd)) == expected, _UNSAFE_YAML)
+                f_st_after = os.fstat(fd)
+                _need(len(raw) == initial.st_size and _snapshot(f_st_after) == expected, _UNSAFE_YAML, code='yaml_file_unsafe')
                 _same_yaml_path(parts, ancestry, expected)
+                file_meta = {
+                    'st_dev': int(f_st_after.st_dev),
+                    'st_ino': int(f_st_after.st_ino),
+                    'st_size': int(f_st_after.st_size),
+                    'st_mtime_ns': int(f_st_after.st_mtime_ns),
+                }
             finally:
                 os.close(fd)
-        return raw.decode('utf-8')
+        return raw.decode('utf-8'), file_meta
     except (OSError, UnicodeError):
-        raise VPNStoreError(_UNSAFE_YAML) from None
+        raise VPNStoreError(_UNSAFE_YAML, code='yaml_file_unsafe') from None
+
+
+def _read_yaml_path(path):
+    text, _meta = _read_yaml_path_with_meta(path)
+    return text
 
 
 def _read_record(fd, name):
@@ -580,7 +616,27 @@ def _publish_record(state, fd, name, record, *, previous=None):
         os.close(stage)
 
 
-def store_submission(state_dir, payload, *, allow_resolve=False, resolver=_DEFAULT_RESOLVER, now=None):
+def inspect_submission(state_dir, payload, *, selected_indices=None):
+    """Inspect yaml_path / yaml / fields without resolving DNS or mutating private storage."""
+    if type(payload) is dict and type(payload.get('input_mode')) is str and payload['input_mode'] == 'yaml_path':
+        _need(set(payload) == {'input_mode', 'path'}, _YAML_PATH, code='yaml_path_invalid')
+        yaml_text, file_meta = _read_yaml_path_with_meta(payload['path'])
+        report = _inspect_config({'input_mode': 'yaml', 'yaml_text': yaml_text}, resolver=None, selected_indices=selected_indices)
+        return report, file_meta
+    report = _inspect_config(payload, resolver=None, selected_indices=selected_indices)
+    return report, None
+
+
+def store_submission(
+    state_dir,
+    payload,
+    *,
+    allow_resolve=False,
+    resolver=_DEFAULT_RESOLVER,
+    now=None,
+    selected_indices=None,
+    expected_file_meta=None,
+):
     """Store only after authenticated user submission; no DNS unless opted in."""
     _need(type(allow_resolve) is bool, '域名解析确认无效')
     if now is not None:
@@ -588,10 +644,15 @@ def store_submission(state_dir, payload, *, allow_resolve=False, resolver=_DEFAU
     selected = (resolve_public_hostname if resolver is _DEFAULT_RESOLVER else resolver) if allow_resolve else None
     _need(selected is None or callable(selected), '域名解析器无效')
     if type(payload) is dict and type(payload.get('input_mode')) is str and payload['input_mode'] == 'yaml_path':
-        _need(set(payload) == {'input_mode', 'path'}, _YAML_PATH)
-        payload = {'input_mode': 'yaml', 'yaml_text': _read_yaml_path(payload['path'])}
+        _need(set(payload) == {'input_mode', 'path'}, _YAML_PATH, code='yaml_path_invalid')
+        yaml_text, actual_meta = _read_yaml_path_with_meta(payload['path'])
+        if expected_file_meta is not None and actual_meta != expected_file_meta:
+            raise VPNStoreError('指定的 YAML 文件自上次检查后已发生变化，请重新检查', code='yaml_file_changed')
+        payload = {'input_mode': 'yaml', 'yaml_text': yaml_text}
+    elif expected_file_meta is not None:
+        raise VPNStoreError('检查令牌与提交模式不匹配', code='yaml_file_changed')
     # The parser applies structural and byte limits before DNS or storage.
-    parsed = parse_submission(payload, resolver=selected)
+    parsed = parse_submission(payload, resolver=selected, selected_indices=selected_indices)
     with _private_io():
         # Generated defaults can grow near-limit input. Replay the same check
         # that the offline seed and runtime validators apply before publishing.

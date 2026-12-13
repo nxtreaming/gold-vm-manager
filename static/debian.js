@@ -129,6 +129,104 @@
     "TLS certificate verification is disabled (skip-cert-verify: true) for at least one node. Anyone on the network path to that node can impersonate it, capture the node's password/UUID, see every destination (domain/IP) you visit, read or modify all non-HTTPS traffic, and change your exit IP. Prefer a certificate that can be verified; certificate fingerprint pinning is safer than disabling verification.": INSECURE_TLS_TEXT,
   };
 
+  const VPN_ISSUE_MESSAGES = {
+    yaml_empty: 'YAML 内容为空或未读取到有效文档。',
+    yaml_size_exceeded: 'YAML 文件大小超出 256 KiB 上限。',
+    yaml_control_chars: 'YAML 包含不允许的控制字符，请重新导出纯文本配置。',
+    yaml_tab_indentation: 'YAML 缩进不能使用 Tab 制表符，请改为空格缩进。',
+    yaml_unterminated_quote: 'YAML 存在未闭合的引号字符串，请检查引号配对。',
+    yaml_directive_disallowed: '不允许使用 YAML 指令（%），请移除文件头指令行。',
+    yaml_multi_document: '仅支持单个 YAML 文档，请去掉多余的 --- / ... 文档分隔内容。',
+    yaml_duplicate_key: '同一对象下存在重复的键名，请删除或合并重复项。',
+    yaml_anchor_alias: '为保证安全，不支持 YAML 锚点（&）与别名（*），请展开节点配置。',
+    yaml_tag_disallowed: '为保证安全，不支持自定义 YAML 标签（!）。',
+    yaml_merge_key: '不支持 YAML 合并键（<<），请直接写出完整字段。',
+    yaml_disallowed_class: 'YAML 包含不受支持的对象类型或未经允许的标量格式。',
+    yaml_ambiguous_boolean: '检测到 yes/no/on/off 等易歧义布尔写法，请改用 true/false 或加上引号。',
+    yaml_float_disallowed: '不支持浮点数取值，请检查端口或数值字段是否为整数。',
+    yaml_date_disallowed: '检测到未加引号的日期时间标量，请改为带引号的字符串。',
+    yaml_invalid_key: '映射键名必须是有效字符串且不超过 256 字节。',
+    yaml_depth_limit: 'YAML 嵌套层级或节点数量超出安全限制。',
+    yaml_syntax_error: 'YAML 语法解析失败，请检查缩进、冒号和引号配对。',
+    yaml_path_invalid: 'YAML 文件路径格式无效（仅支持本机 .yaml / .yml 规范绝对路径）。',
+    yaml_file_unsafe: '无法安全读取指定的 YAML 文件，请检查权限、链接及文件大小。',
+    yaml_file_changed: '指定的 YAML 文件自检查后已发生变化，请重新检查确认后再保存。',
+    too_many_nodes: '配置中节点数量超过 16 个上限，请在下方勾选最多 16 个节点后继续。',
+    invalid_node_type: 'proxies 列表中存在非对象类型的条目，请检查缩进。',
+    unsupported_directive: '不支持 script / provider / path / file 等外部下载或脚本指令。',
+    unsupported_proxy_type: '节点协议不受支持（仅支持 tuic、vless、trojan、ss、hysteria2、anytls 及链式 socks5/http）。',
+    unsupported_proxy_options: '节点包含未审核的扩展字段（如 ws-opts / grpc-opts / plugin 等）。',
+    chain_only_proxy_type: 'SOCKS5 / HTTP 仅能作为链式出口节点（需填写 dialer-proxy），不可用作上游节点。',
+    invalid_server: '服务器地址为空或格式无效，请填写公网 IPv4 或域名。',
+    private_ip_forbidden: '服务器地址不能是本机、内网、保留网段或 IPv6 地址，请使用公网 IPv4。',
+    invalid_server_syntax: '服务器地址格式无效，请填写公网 IPv4 或合法域名（不包含端口或路径）。',
+    domain_resolver_required: '节点使用了域名地址，请勾选下方“允许本机解析节点域名”。',
+    domain_requires_dns_consent: '该节点使用域名地址，保存时需勾选下方本机 DNS 解析确认。',
+    invalid_port: '端口号无效，请修改为 1–65535 之间的整数。',
+    port_53_forbidden: '不允许使用 53 端口，请改用其他有效端口。',
+    invalid_boolean: '布尔字段类型错误，请使用 true 或 false（不加引号）。',
+    chain_only_udp_unsupported: '链式 SOCKS5 / HTTP 出口节点不支持开启 UDP，请改为 udp: false 或移除。',
+    chain_only_option_invalid: 'SOCKS5 / HTTP 出口节点参数格式无效。',
+    insecure_tls_without_tls: '未开启 TLS 时不能设置 skip-cert-verify: true。',
+    missing_credentials: 'SOCKS5 / HTTP 节点认证需同时提供 username 和 password。',
+    http_sni_requires_tls: 'HTTP 节点仅在启用 tls: true 时支持配置 sni。',
+    socks5_tls_requires_ipv4: 'SOCKS5 启用 TLS 时，server 必须为公网 IPv4 字面量。',
+    anytls_session_option_invalid: 'AnyTLS 会话保活参数超出允许整数范围。',
+    vless_reality_insecure_tls: 'VLESS Reality 模式不支持设置 skip-cert-verify: true。',
+    disable_sni_forbidden: '不允许启用 disable-sni: true。',
+    invalid_sni: 'SNI / servername 必须是合法域名或公网 IPv4。',
+    invalid_alpn: 'ALPN 必须为 1–8 项合法协议名列表。',
+    invalid_fingerprint: 'client-fingerprint 不在支持列表（chrome/firefox/safari/ios/android/edge）。',
+    unsupported_ss_cipher: 'Shadowsocks 仅支持 aes-128-gcm、aes-256-gcm 或 chacha20-ietf-poly1305。',
+    invalid_password: '密码字段缺失或格式无效，请补充有效密码。',
+    invalid_uuid: 'UUID 格式无效，请填写标准非零 UUID。',
+    tuic_enum_invalid: 'TUIC 枚举参数无效（请检查 congestion-controller / udp-relay-mode）。',
+    tuic_integer_invalid: 'TUIC 数值参数超出允许整数范围。',
+    unsupported_network_transport: 'VLESS 与 Trojan 仅支持 TCP 传输（network: tcp）。',
+    tls_required: 'VLESS 与 Trojan 必须启用 tls: true。',
+    unsupported_vless_flow: '不支持的 VLESS flow 参数（仅支持空值或 xtls-rprx-vision）。',
+    unsupported_packet_encoding: '不支持的 packet-encoding（仅支持 xudp）。',
+    reality_opts_invalid: 'VLESS Reality 需要同时包含 public-key 与 short-id 的映射。',
+    reality_public_key_invalid: 'VLESS Reality public-key 必须是 43 位非全零 URL-safe Base64。',
+    reality_short_id_invalid: 'VLESS Reality short-id 必须是 0–16 位偶数十六进制字符串。',
+    hysteria2_bandwidth_invalid: 'Hysteria2 up / down 速率必须是 1–100000 之间的整数。',
+    hysteria2_obfs_invalid: 'Hysteria2 混淆仅支持 obfs: salamander 且必须提供 obfs-password。',
+    invalid_node_name: '节点 name 必须为 1–256 字节的非空字符串。',
+    dialer_proxy_invalid: 'dialer-proxy 必须为非空上游节点名称。',
+    dialer_proxy_reserved: 'dialer-proxy 不能引用 direct / reject 等内置出站名称。',
+    dialer_proxy_target_missing: 'dialer-proxy 引用的上游节点未在本次选中节点中找到，请检查拼写或勾选该上游节点。',
+    dialer_proxy_target_duplicate: 'dialer-proxy 引用的上游节点名称存在重复，请改为唯一名称。',
+    chain_only_requires_dialer: 'SOCKS5 / HTTP 节点必须通过 dialer-proxy 指定加密上游，不能直接作为入口节点。',
+    chain_only_cannot_be_upstream: 'SOCKS5 / HTTP 节点只能作为落地出口，不能充当其他节点的 dialer-proxy 上游。',
+    dialer_proxy_loop: 'dialer-proxy 链路存在环路，请修正依赖关系。',
+    dialer_proxy_depth_exceeded: 'dialer-proxy 链式跳转最多支持 4 跳。',
+    udp_upstream_incompatible: '需要 UDP 转发的落地节点不能使用 AnyTLS 或 udp: false 的节点作为上游。',
+    dns_resolution_failed: '节点域名解析失败或解析结果非公网单播 IPv4。',
+    dns_failed: '域名 DNS 查询失败，未连接任何节点。',
+    shared_root_and_chain_endpoint: '链式节点与入口节点不能共用完全相同的服务器地址与端口。',
+    empty_entry_endpoints: '至少需要一个不依赖 dialer-proxy 的入口节点。',
+    store_io_failed: '无法写入本机私有配置存储，请检查目录权限。',
+    store_replay_failed: '私有配置策略复核未通过，请重新检查配置文件。',
+  };
+
+  function formatVpnIssueText(iss) {
+    const code = typeof iss?.code === 'string' ? iss.code : '';
+    const msg = Object.hasOwn(VPN_ISSUE_MESSAGES, code)
+      ? VPN_ISSUE_MESSAGES[code]
+      : '未知校验项（请核对配置格式与节点字段）。';
+    const prefix = [];
+    if (Number.isInteger(iss?.node_index) && iss.node_index >= 1) {
+      prefix.push(`节点 ${String(iss.node_index).padStart(2, '0')}`);
+    }
+    if (Number.isInteger(iss?.yaml_line) && iss.yaml_line >= 1) {
+      prefix.push(`第 ${iss.yaml_line} 行`);
+    }
+    if (typeof iss?.keypath === 'string' && iss.keypath) {
+      prefix.push(`字段 ${iss.keypath}`);
+    }
+    return prefix.length ? `[${prefix.join(' · ')}] ${msg}` : msg;
+  }
+
   // ---------- small helpers ----------
 
   let cachedHostPlatform = '';
@@ -609,7 +707,7 @@
     try {
       preview = await req('/api/debian/cache', 'GET', undefined, { timeoutMs: 15000 });
     } catch (err) {
-      showNotice(errMsg(err, '无法读取下载缓存状态'), true);
+      showNotice(err?.message || '无法读取下载缓存状态', true);
       return;
     }
     const parts = Number(preview?.part_files_count || 0);
@@ -1244,6 +1342,13 @@
     const warnHeading = el('strong', '', '为了保证只走代理，下面这些设置会被替换：');
     warnBox.append(insecureBox, warnHeading, warnList, normLabel);
 
+    const diagBox = el('div', 'debian-vpn-diagnostics');
+    diagBox.hidden = true;
+    diagBox.setAttribute('role', 'alert');
+
+    const subsetBox = el('div', 'debian-vpn-subset');
+    subsetBox.hidden = true;
+
     const errorEl = el('p', 'form-error', '');
     errorEl.hidden = true;
     errorEl.setAttribute('role', 'alert');
@@ -1252,22 +1357,133 @@
     const cancelBtn = el('button', 'button button-secondary', '取消');
     cancelBtn.type = 'button';
     cancelBtn.addEventListener('click', close);
+    const inspectBtn = el('button', 'button button-secondary', '体检配置');
+    inspectBtn.type = 'button';
     const submitBtn = el('button', 'button button-primary', '检查并保存');
     submitBtn.type = 'submit';
-    footer.append(cancelBtn, submitBtn);
+    footer.append(cancelBtn, inspectBtn, submitBtn);
 
     let pendingTicket = null;
     let pendingNormalization = false;
     let pendingInsecureTls = false;
-    function resetTicket() {
+    let selectedIndices = null;
+    let inspectToken = null;
+
+    function resetSelectionState() {
+      selectedIndices = null;
+      inspectToken = null;
+      subsetBox.hidden = true;
+      subsetBox.replaceChildren();
+    }
+
+    function resetDiagnosticBox() {
+      diagBox.hidden = true;
+      diagBox.replaceChildren();
+    }
+
+    function resetTicket(keepSubset = false) {
+      const keep = keepSubset === true;
       pendingTicket = null;
       pendingNormalization = false;
       pendingInsecureTls = false;
+      inspectToken = null;
       warnBox.hidden = true;
       insecureBox.hidden = true;
       insecureInput.checked = false;
       normInput.checked = false;
       submitBtn.textContent = '检查并保存';
+      if (!keep) {
+        resetSelectionState();
+        resetDiagnosticBox();
+      }
+    }
+
+    function renderSubsetSelector(details) {
+      const nodes = Array.isArray(details?.nodes) ? details.nodes : [];
+      if (!details?.requires_subset_selection || !nodes.length) {
+        subsetBox.hidden = true;
+        subsetBox.replaceChildren();
+        return;
+      }
+      const maxSel = Number.isInteger(details.max_selectable_nodes) ? details.max_selectable_nodes : 16;
+      const curSet = new Set(
+        Array.isArray(selectedIndices) && selectedIndices.length
+          ? selectedIndices
+          : nodes.filter((nd) => nd.selectable && !nd.issue_codes?.length).slice(0, maxSel).map((nd) => nd.index),
+      );
+      if (curSet.size === 0) {
+        for (const nd of nodes.slice(0, maxSel)) curSet.add(nd.index);
+      }
+      selectedIndices = [...curSet].sort((a, b) => a - b);
+
+      subsetBox.replaceChildren();
+      const countLine = el('strong', '', `配置共 ${details.total_nodes} 个节点（最多勾选 ${maxSel} 个导入）：`);
+      const countHint = el('small', '', `已选 ${selectedIndices.length} / ${maxSel}`);
+      subsetBox.append(countLine, countHint);
+      const list = el('div', 'debian-vpn-subset-list');
+      for (const nd of nodes) {
+        const row = el('label', 'checkbox-label debian-vpn-subset-row');
+        const cb = el('input', '');
+        cb.type = 'checkbox';
+        cb.checked = curSet.has(nd.index);
+        cb.addEventListener('change', () => {
+          if (cb.checked) {
+            if (curSet.size >= maxSel) {
+              cb.checked = false;
+              errorEl.textContent = `最多只能选择 ${maxSel} 个节点`;
+              errorEl.hidden = false;
+              return;
+            }
+            curSet.add(nd.index);
+          } else {
+            curSet.delete(nd.index);
+          }
+          selectedIndices = curSet.size ? [...curSet].sort((a, b) => a - b) : null;
+          countHint.textContent = `已选 ${curSet.size} / ${maxSel}`;
+          errorEl.hidden = true;
+          resetTicket(true);
+        });
+        const protoLabel = nd.protocol ? nd.protocol.toUpperCase() : '未知协议';
+        const tags = [];
+        if (nd.yaml_line) tags.push(`第 ${nd.yaml_line} 行`);
+        if (nd.chain_exit_only) tags.push('仅作链式出口（不可作上游）');
+        if (Array.isArray(nd.issue_codes) && nd.issue_codes.length) {
+          tags.push(`异常(${nd.issue_codes.length})`);
+        }
+        const suffix = tags.length ? ` · ${tags.join(' · ')}` : '';
+        row.append(cb, el('span', '', `${nd.display_label} · ${protoLabel}${suffix}`));
+        list.append(row);
+      }
+      subsetBox.append(list);
+      subsetBox.hidden = false;
+    }
+
+    function renderVpnDiagnostics(details) {
+      diagBox.replaceChildren();
+      if (!details || typeof details !== 'object') {
+        diagBox.hidden = true;
+        return;
+      }
+      const issues = Array.isArray(details.issues) ? details.issues.slice(0, 32) : [];
+      const errCount = issues.filter((i) => i.severity === 'error').length;
+      if (issues.length) {
+        const titleTxt = errCount > 0
+          ? `共发现 ${errCount} 项配置问题${details.issues_truncated ? '（仅展示前 32 项）' : ''}：`
+          : '配置静态体检通过（含提示项）：';
+        diagBox.append(el('strong', '', titleTxt));
+        const ul = el('ul', '');
+        for (const iss of issues) {
+          ul.append(el('li', '', formatVpnIssueText(iss)));
+        }
+        diagBox.append(ul);
+        diagBox.hidden = false;
+      } else if (details.valid || details.ok) {
+        diagBox.append(el('strong', '', `配置静态体检通过：共 ${details.total_nodes || 0} 个有效节点。`));
+        diagBox.hidden = false;
+      } else {
+        diagBox.hidden = true;
+      }
+      renderSubsetSelector(details);
     }
 
     function setMode(mode) {
@@ -1281,6 +1497,7 @@
         b.setAttribute('aria-selected', active ? 'true' : 'false');
       }
       errorEl.hidden = true;
+      inspectBtn.hidden = mode === 'fields';
       resetTicket();
       if (mode === 'yaml_path') pathInput.focus();
       else if (mode === 'yaml') yamlTextarea.focus();
@@ -1297,13 +1514,13 @@
       tabBar.append(tabBtn);
     }
 
-    form.append(tabBar, panelFile, panelYaml, panelFields, resolveLabel, warnBox, errorEl, footer);
+    form.append(tabBar, panelFile, panelYaml, panelFields, resolveLabel, diagBox, subsetBox, warnBox, errorEl, footer);
 
     for (const inp of [
       pathInput, yamlTextarea, serverField.input, portField.input, uuidField.input,
       passField.input, sniField.input, realityKeyField.input, realityShortField.input, hy2ObfsPassField.input,
     ]) {
-      inp.addEventListener('input', resetTicket);
+      inp.addEventListener('input', () => resetTicket(false));
     }
     for (const ctl of [
       resolveInput, udpInput, protoSel.select, cipherSel.select, vlessSecSel.select,
@@ -1397,10 +1614,29 @@
       submitBtn.disabled = true;
       try {
         if (!pendingTicket) {
-          const validated = await req('/api/preinstall/vpn/validate', 'POST', {
+          if (activeMode === 'yaml_path' && Array.isArray(selectedIndices) && selectedIndices.length && !inspectToken) {
+            const preInsp = await req('/api/preinstall/vpn/inspect', 'POST', {
+              submission,
+              selected_indices: selectedIndices,
+            });
+            if (typeof preInsp.inspect_token === 'string') inspectToken = preInsp.inspect_token;
+            renderVpnDiagnostics(preInsp);
+            if (!preInsp.valid && !preInsp.ok) {
+              errorEl.textContent = '所选节点存在静态配置问题，请按上方提示修正或调整选择。';
+              errorEl.hidden = false;
+              submitBtn.disabled = false;
+              return;
+            }
+          }
+          const valBody = {
             submission,
             allow_resolve: Boolean(resolveInput.checked),
-          });
+          };
+          if (Array.isArray(selectedIndices) && selectedIndices.length) {
+            valBody.selected_indices = selectedIndices;
+            if (inspectToken) valBody.inspect_token = inspectToken;
+          }
+          const validated = await req('/api/preinstall/vpn/validate', 'POST', valBody);
           const warnings = validated.summary?.warnings || [];
           pendingTicket = validated.configuration_id;
           pendingNormalization = Boolean(validated.summary?.normalization_required);
@@ -1451,9 +1687,51 @@
         close();
         await refresh(true);
       } catch (err) {
-        errorEl.textContent = err.message || '设置代理节点失败';
+        if (err && err.details && (Array.isArray(err.details.issues) || err.details.requires_subset_selection)) {
+          let details = err.details;
+          if (details.requires_subset_selection && (!Array.isArray(details.nodes) || !details.nodes.length)) {
+            try {
+              const insp = await req('/api/preinstall/vpn/inspect', 'POST', { submission });
+              if (insp && typeof insp === 'object') details = insp;
+            } catch (_) {
+              // Keep existing details from validate failure cleanly.
+            }
+          }
+          renderVpnDiagnostics(details);
+          errorEl.textContent = details.requires_subset_selection
+            ? '当前 YAML 超过 16 个节点，请在上方勾选最多 16 个节点后再次点「检查并保存」。'
+            : '配置检查未通过，请查看上方逐项诊断提示并修正后重试。';
+        } else {
+          errorEl.textContent = err?.message || '设置代理节点失败';
+        }
         errorEl.hidden = false;
         submitBtn.disabled = false;
+      }
+    });
+    inspectBtn.addEventListener('click', async () => {
+      errorEl.hidden = true;
+      let submission;
+      try {
+        submission = buildSubmission();
+      } catch (err) {
+        errorEl.textContent = err.message;
+        errorEl.hidden = false;
+        return;
+      }
+      inspectBtn.disabled = true;
+      try {
+        const body = { submission };
+        if (Array.isArray(selectedIndices) && selectedIndices.length) {
+          body.selected_indices = selectedIndices;
+        }
+        const insp = await req('/api/preinstall/vpn/inspect', 'POST', body);
+        if (typeof insp.inspect_token === 'string') inspectToken = insp.inspect_token;
+        renderVpnDiagnostics(insp);
+      } catch (err) {
+        errorEl.textContent = err?.message || '检查配置失败';
+        errorEl.hidden = false;
+      } finally {
+        inspectBtn.disabled = false;
       }
     });
     dialog.showModal();

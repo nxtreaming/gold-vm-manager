@@ -1729,6 +1729,98 @@ class PLAN009InsecureTLSTests(unittest.TestCase):
         self.assertEqual(result.summary['warnings'], sorted(result.summary['warnings']))
         self.assertIs(result.private_config['proxies'][0]['skip-cert-verify'], True)
 
+    def test_g01_multi_issue_aggregation_preserves_phase1_no_dns_and_strips_raw_option_keys(self):
+        import sys
+        from unittest import mock
+        resolver = mock.Mock(side_effect=AssertionError('DNS resolver must not run on static failure'))
+        bad_yaml = (
+            "proxies:\n"
+            "  - name: domain-node\n"
+            "    type: anytls\n"
+            "    server: alpha.example.com\n"
+            "    port: 443\n"
+            "    password: pw1\n"
+            "  - name: bad-port-and-secret\n"
+            "    type: anytls\n"
+            "    server: 1.2.3.4\n"
+            "    port: '443'\n"
+            "    password: ''\n"
+            "  - name: bad-proto\n"
+            "    type: shadowsocks\n"
+            "    server: 1.2.3.5\n"
+            "    port: 443\n"
+            "    custom-secret-opt: oops\n"
+        )
+        rep = vpn.inspect_submission({'input_mode': 'yaml', 'yaml_text': bad_yaml}, resolver=resolver)
+        resolver.assert_not_called()
+        self.assertFalse(rep.ok)
+        err_issues = [i for i in rep.issues if i.severity == 'error']
+        codes = {(i.node_index, i.code, i.keypath) for i in err_issues}
+        self.assertIn((2, 'invalid_port', 'port'), codes)
+        self.assertIn((2, 'invalid_password', 'password'), codes)
+        self.assertIn((3, 'unsupported_proxy_type', 'type'), codes)
+        rep_no_res = vpn.inspect_submission({'input_mode': 'yaml', 'yaml_text': bad_yaml}, resolver=None)
+        self.assertTrue(any(i.node_index == 1 and i.code == 'domain_requires_dns_consent' and i.severity == 'info' for i in rep_no_res.issues))
+        if sys.platform != 'win32':
+            self.assertEqual(rep.nodes[1].yaml_line, 7)
+            self.assertEqual(rep.nodes[2].yaml_line, 12)
+        details_text = json.dumps(rep.to_details_dict(), ensure_ascii=False)
+        self.assertNotIn('custom-secret-opt', details_text)
+        self.assertNotIn('bad-port-and-secret', details_text)
+        self.assertNotIn('alpha.example.com', details_text)
+
+        # Even unknown option keys on a supported node type have keypath=None (never raw option name).
+        rep_opt = vpn.inspect_submission({'input_mode': 'fields', 'nodes': [node('anytls', **{'secret-custom-field': 'x'})]})
+        self.assertFalse(rep_opt.ok)
+        opt_iss = [i for i in rep_opt.issues if i.code == 'unsupported_proxy_options']
+        self.assertEqual(len(opt_iss), 1)
+        self.assertIsNone(opt_iss[0].keypath)
+
+    def test_g01_gt16_subset_selection_and_chain_metadata(self):
+        self.assertNotIn('shadowsocks', vpn.KNOWN_SUPPORTED_TYPES)
+        self.assertNotIn('TUIC', vpn.KNOWN_SUPPORTED_TYPES)
+        many = [node('anytls', name=f'n-{i}', server=f'1.2.3.{i}') for i in range(1, 20)]
+        many.append({'name': 'exit-socks', 'type': 'socks5', 'server': '1.2.3.25', 'port': 1080, 'dialer-proxy': 'n-1'})
+        rep = vpn.inspect_submission({'input_mode': 'fields', 'nodes': many})
+        self.assertFalse(rep.ok)
+        self.assertTrue(rep.requires_subset_selection)
+        self.assertEqual(rep.total_nodes, 20)
+        self.assertEqual(rep.max_selectable_nodes, 16)
+        self.assertEqual(rep.issues[0].code, 'too_many_nodes')
+        self.assertTrue(rep.nodes[19].chain_exit_only)
+        self.assertEqual(rep.nodes[19].dialer_proxy_index, 1)
+
+        # parse_submission fails with code=too_many_nodes without selected_indices
+        with self.assertRaises(vpn.VPNConfigurationError) as ctx:
+            vpn.parse_submission({'input_mode': 'fields', 'nodes': many})
+        self.assertEqual(ctx.exception.code, 'too_many_nodes')
+        self.assertTrue(ctx.exception.details['requires_subset_selection'])
+
+        # Selecting subset including chain entry (1) and exit (20) passes cleanly!
+        cfg = vpn.parse_submission({'input_mode': 'fields', 'nodes': many}, selected_indices=[1, 20])
+        self.assertEqual(cfg.summary['node_count'], 2)
+
+        # Omitting chain upstream (only selecting exit [20]) fails cleanly with dialer_proxy_target_missing.
+        with self.assertRaises(vpn.VPNConfigurationError) as ctx_miss:
+            vpn.parse_submission({'input_mode': 'fields', 'nodes': many}, selected_indices=[20])
+        err_iss = [i for i in ctx_miss.exception.details['issues'] if i['severity'] == 'error']
+        self.assertEqual(err_iss[0]['code'], 'dialer_proxy_target_missing')
+        self.assertEqual(err_iss[0]['node_index'], 20)
+
+    def test_g01_ruby_yaml_error_codes_and_lines(self):
+        import sys
+        if sys.platform == 'win32':
+            self.skipTest('Ruby Psych parser runs on macOS/POSIX')
+        with self.assertRaises(vpn.VPNConfigurationError) as ctx_dup:
+            vpn.parse_submission({'input_mode': 'yaml', 'yaml_text': 'proxies:\n  - name: a\n    name: b\n'})
+        self.assertEqual(ctx_dup.exception.code, 'yaml_duplicate_key')
+        self.assertEqual(ctx_dup.exception.details['issues'][0]['yaml_line'], 3)
+
+        with self.assertRaises(vpn.VPNConfigurationError) as ctx_cls:
+            vpn.parse_submission({'input_mode': 'yaml', 'yaml_text': 'proxies:\n  - port: 2026-12-13\n'})
+        self.assertEqual(ctx_cls.exception.code, 'yaml_disallowed_class')
+        self.assertIsNone(ctx_cls.exception.details['issues'][0]['yaml_line'])
+
 
 if __name__ == '__main__':
     unittest.main()

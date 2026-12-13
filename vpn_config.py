@@ -4,6 +4,8 @@ Never reads host profiles, resolves names implicitly, installs anything, or call
 legacy provisioning. The caller owns consent, private storage and guest runtime.
 Only YAML mode starts a bounded system Ruby/Psych parser, with input on stdin.
 """
+from __future__ import annotations
+
 from dataclasses import dataclass, field
 import base64
 import ipaddress
@@ -23,35 +25,58 @@ MAX_OUTPUT_BYTES = MAX_INPUT_BYTES * 8
 ENCRYPTED_TYPES = ('anytls', 'hysteria2', 'ss', 'trojan', 'tuic', 'vless')
 CHAIN_ONLY_TYPES = ('http', 'socks5')
 SUPPORTED_TYPES = tuple(sorted(ENCRYPTED_TYPES + CHAIN_ONLY_TYPES))
+KNOWN_SUPPORTED_TYPES = frozenset(SUPPORTED_TYPES)
 SUPPORTED_SS_CIPHERS = ('aes-128-gcm', 'aes-256-gcm', 'chacha20-ietf-poly1305')
 _RESERVED_OUTBOUNDS = frozenset({'direct', 'reject', 'reject-drop', 'pass', 'compatible', 'proxy', 'global'})
+_ISSUE_CODE_RE = re.compile(r'^[a-z0-9_]{1,48}$')
+_RUBY_ERR_RE = re.compile(r'^E:([a-z0-9_]{1,40}):(0|[1-9]\d{0,5})$')
 
 # This is the existing system Ruby/Psych safe_load pattern, with stricter
 # preflight limits and no file argument. No exception or secret goes to stderr.
 _RUBY_YAML = r'''
 require 'yaml'; require 'json'
+def emit_err(code, line)
+  lno = line.is_a?(Integer) && line > 0 ? line : 0
+  STDOUT.write("E:#{code}:#{lno}")
+  exit 3
+end
 begin
   text = STDIN.read(262145)
-  raise 'size' if text.bytesize > 262144
+  emit_err('yaml_empty', 0) if text.nil? || text.empty?
+  emit_err('yaml_size_exceeded', 0) if text.bytesize > 262144
   tree = Psych.parse_stream(text)
-  raise 'documents' unless tree.children.length == 1
+  emit_err('yaml_multi_document', 0) unless tree.children.length == 1
+  proxy_lines = []
+  doc_root = tree.children[0].respond_to?(:root) ? tree.children[0].root : nil
+  if doc_root.is_a?(Psych::Nodes::Mapping)
+    doc_root.children.each_slice(2) do |rk, rv|
+      if rk.is_a?(Psych::Nodes::Scalar) && rk.value == 'proxies' && rv.is_a?(Psych::Nodes::Sequence)
+        proxy_lines = rv.children.map { |ch| ch.respond_to?(:start_line) && ch.start_line ? ch.start_line + 1 : 0 }
+        break
+      end
+    end
+  end
   todo = [[tree, 0]]; count = 0
   until todo.empty?
     n, depth = todo.pop
     count += 1
-    raise 'limit' if count > 8192 || depth > 18
-    raise 'alias' if n.is_a?(Psych::Nodes::Alias)
-    raise 'anchor' if n.respond_to?(:anchor) && n.anchor
-    raise 'tag' if n.respond_to?(:tag) && n.tag
+    ln = n.respond_to?(:start_line) && n.start_line ? n.start_line + 1 : 0
+    emit_err('yaml_depth_limit', ln) if count > 8192 || depth > 18
+    emit_err('yaml_anchor_alias', ln) if n.is_a?(Psych::Nodes::Alias)
+    emit_err('yaml_anchor_alias', ln) if n.respond_to?(:anchor) && n.anchor
+    emit_err('yaml_tag_disallowed', ln) if n.respond_to?(:tag) && n.tag
     if n.is_a?(Psych::Nodes::Mapping)
-      keys = n.children.each_slice(2).map do |k,v|
-        raise 'key' unless k.is_a?(Psych::Nodes::Scalar)
-        raise 'key' if k.value == '<<' || k.value.bytesize > 256
-        k.value
+      seen_keys = {}
+      n.children.each_slice(2) do |k, _v|
+        kln = k.respond_to?(:start_line) && k.start_line ? k.start_line + 1 : ln
+        emit_err('yaml_invalid_key', kln) unless k.is_a?(Psych::Nodes::Scalar)
+        emit_err('yaml_merge_key', kln) if k.value == '<<'
+        emit_err('yaml_invalid_key', kln) if k.value.bytesize > 256
+        emit_err('yaml_duplicate_key', kln) if seen_keys.key?(k.value)
+        seen_keys[k.value] = true
       end
-      raise 'duplicate' unless keys.uniq.length == keys.length
     end
-    (n.children || []).each { |child| todo << [child, depth + 1] }
+    (n.children || []).reverse_each { |child| todo << [child, depth + 1] }
   end
   obj = YAML.safe_load(text, permitted_classes: [], permitted_symbols: [], aliases: false)
   # JSON.generate would silently stringify boolean/numeric/null mapping keys.
@@ -61,18 +86,26 @@ begin
     value = values.pop
     case value
     when Hash
-      raise 'key' unless value.keys.all? { |key| key.is_a?(String) }
-      values.concat(value.values)
+      emit_err('yaml_invalid_key', 0) unless value.keys.all? { |key| key.is_a?(String) }
+      values.concat(value.values.reverse)
     when Array
-      values.concat(value)
+      values.concat(value.reverse)
     when String, Integer, TrueClass, FalseClass, NilClass
+    when Float
+      emit_err('yaml_float_disallowed', 0)
     else
-      raise 'type'
+      emit_err('yaml_syntax_error', 0)
     end
   end
-  output = JSON.generate(obj)
-  raise 'size' if output.bytesize > 2097152
+  output = JSON.generate({ '__gvm_ast__' => 1, 'value' => obj, 'proxy_lines' => proxy_lines })
+  emit_err('yaml_size_exceeded', 0) if output.bytesize > 2097152
   STDOUT.write(output)
+rescue Psych::DisallowedClass
+  emit_err('yaml_disallowed_class', 0)
+rescue Psych::SyntaxError => e
+  emit_err('yaml_syntax_error', e.line || 0)
+rescue SystemExit
+  raise
 rescue Exception
   exit 2
 end
@@ -81,6 +114,83 @@ end
 
 class VPNConfigurationError(ValueError):
     """Public errors have constant text; never interpolate submitted values."""
+
+    def __init__(self, message: str, *, code: str = 'vpn_validation_failed', details: dict | None = None) -> None:
+        super().__init__(message)
+        self.code = code
+        self.details = details
+
+
+@dataclass(frozen=True)
+class VPNValidationIssue:
+    severity: str
+    code: str
+    node_index: int | None
+    keypath: str | None
+    yaml_line: int | None
+    message: str
+
+    def to_dict(self) -> dict:
+        return {
+            'severity': self.severity,
+            'code': self.code,
+            'node_index': self.node_index,
+            'keypath': self.keypath,
+            'yaml_line': self.yaml_line,
+            'message': self.message,
+        }
+
+
+@dataclass(frozen=True)
+class VPNNodeReport:
+    index: int
+    display_label: str
+    protocol: str | None
+    dialer_proxy_index: int | None
+    chain_exit_only: bool
+    selectable: bool
+    issues: tuple[VPNValidationIssue, ...]
+    yaml_line: int | None = None
+
+    def to_dict(self) -> dict:
+        return {
+            'index': self.index,
+            'display_label': self.display_label,
+            'protocol': self.protocol if self.protocol in KNOWN_SUPPORTED_TYPES else None,
+            'dialer_proxy_index': self.dialer_proxy_index,
+            'chain_exit_only': bool(self.chain_exit_only),
+            'selectable': bool(self.selectable),
+            'yaml_line': self.yaml_line,
+            'issue_codes': [iss.code for iss in self.issues],
+        }
+
+
+@dataclass(frozen=True)
+class VPNInspectionReport:
+    ok: bool
+    input_mode: str
+    total_nodes: int
+    max_selectable_nodes: int
+    requires_subset_selection: bool
+    selected_indices: tuple[int, ...] | None
+    issues: tuple[VPNValidationIssue, ...]
+    nodes: tuple[VPNNodeReport, ...]
+    summary: dict | None = None
+
+    def to_details_dict(self) -> dict:
+        all_issues = [iss.to_dict() for iss in self.issues]
+        capped = all_issues[:32]
+        return {
+            'ok': self.ok,
+            'input_mode': self.input_mode,
+            'total_nodes': self.total_nodes,
+            'max_selectable_nodes': self.max_selectable_nodes,
+            'requires_subset_selection': self.requires_subset_selection,
+            'selected_indices': list(self.selected_indices) if self.selected_indices is not None else None,
+            'issues_truncated': len(all_issues) > 32,
+            'issues': capped,
+            'nodes': [node.to_dict() for node in self.nodes],
+        }
 
 
 @dataclass(frozen=True, repr=False)
@@ -146,20 +256,38 @@ def _bounded_tree(value):
         _fail('VPN input exceeds size limit')
 
 
-def _safe_yaml(text):
+def _safe_yaml_with_meta(text):
     if type(text) is not str or not text or len(text) > MAX_INPUT_BYTES:
         _fail('Clash YAML is empty or exceeds size limit')
     data = text.encode('utf-8')
     if len(data) > MAX_INPUT_BYTES:
         _fail('Clash YAML is empty or exceeds size limit')
+    total_lines = text.replace('\r\n', '\n').replace('\r', '\n').count('\n') + 1
     if sys.platform == 'win32':
         import safe_yaml
         try:
-            value = safe_yaml.safe_load_yaml(text)
-        except (safe_yaml.SafeYAMLError, ValueError, RecursionError):
+            value, meta = safe_yaml.safe_load_yaml_with_meta(text)
+        except safe_yaml.SafeYAMLError as exc:
+            err_line = exc.line if (type(exc.line) is int and 1 <= exc.line <= total_lines) else None
+            err_code = exc.code if _ISSUE_CODE_RE.fullmatch(exc.code or '') else 'yaml_syntax_error'
+            issue = VPNValidationIssue(
+                severity='error', code=err_code, node_index=None, keypath='yaml_text',
+                yaml_line=err_line, message='Clash YAML could not be safely parsed',
+            )
+            raise VPNConfigurationError(
+                'Clash YAML could not be safely parsed',
+                code=err_code,
+                details={
+                    'ok': False, 'input_mode': 'yaml', 'total_nodes': 0,
+                    'max_selectable_nodes': MAX_NODES, 'requires_subset_selection': False,
+                    'selected_indices': None, 'issues_truncated': False,
+                    'issues': [issue.to_dict()], 'nodes': [],
+                },
+            ) from None
+        except (ValueError, RecursionError):
             _fail('Clash YAML could not be safely parsed')
         _bounded_tree(value)
-        return value
+        return value, list(meta.get('proxy_lines') or [])
     try:
         result = subprocess.run(
             ['/usr/bin/ruby', '--disable-gems', '-e', _RUBY_YAML], input=data,
@@ -170,13 +298,48 @@ def _safe_yaml(text):
         _fail('System Ruby/Psych is required to import Clash YAML; use the parameter form or install the prerequisite')
     except Exception:
         _fail('Clash YAML could not be safely parsed')
+    if result.returncode == 3:
+        raw_err = bytes(result.stdout or b'')[:64].decode('ascii', errors='ignore').strip()
+        m_err = _RUBY_ERR_RE.fullmatch(raw_err)
+        err_code = m_err.group(1) if m_err else 'yaml_syntax_error'
+        raw_ln = int(m_err.group(2)) if m_err else 0
+        err_line = max(1, min(raw_ln, total_lines)) if raw_ln > 0 else None
+        issue = VPNValidationIssue(
+            severity='error', code=err_code, node_index=None, keypath='yaml_text',
+            yaml_line=err_line, message='Clash YAML could not be safely parsed',
+        )
+        raise VPNConfigurationError(
+            'Clash YAML could not be safely parsed',
+            code=err_code,
+            details={
+                'ok': False, 'input_mode': 'yaml', 'total_nodes': 0,
+                'max_selectable_nodes': MAX_NODES, 'requires_subset_selection': False,
+                'selected_indices': None, 'issues_truncated': False,
+                'issues': [issue.to_dict()], 'nodes': [],
+            },
+        )
     if result.returncode or len(result.stdout) > MAX_OUTPUT_BYTES:
         _fail('Clash YAML could not be safely parsed')
     try:
-        value = json.loads(result.stdout)
+        parsed = json.loads(result.stdout)
     except Exception:
         _fail('Clash YAML could not be safely parsed')
+    if isinstance(parsed, dict) and parsed.get('__gvm_ast__') == 1 and set(parsed) == {'__gvm_ast__', 'value', 'proxy_lines'}:
+        value = parsed['value']
+        raw_lines = parsed['proxy_lines']
+        proxy_lines = [
+            max(1, min(ln, total_lines)) if (type(ln) is int and ln > 0) else None
+            for ln in raw_lines
+        ] if isinstance(raw_lines, list) else []
+    else:
+        value = parsed
+        proxy_lines = []
     _bounded_tree(value)
+    return value, proxy_lines
+
+
+def _safe_yaml(text):
+    value, _ = _safe_yaml_with_meta(text)
     return value
 
 
@@ -379,6 +542,8 @@ _OPTIONS = {
     'socks5': _COMMON | {'username', 'password', 'tls', 'skip-cert-verify'},
     'http': _COMMON | {'username', 'password', 'tls', 'sni', 'skip-cert-verify'},
 }
+ALLOWED_ISSUE_KEYPATH_OPTIONS = frozenset().union(*_OPTIONS.values()) | frozenset({'reality-opts.public-key', 'reality-opts.short-id'})
+_ALLOWED_ISSUE_KEYPATHS = ALLOWED_ISSUE_KEYPATH_OPTIONS | frozenset({'root', 'proxies', 'proxies[i]', 'type', 'submission', 'yaml_text'})
 
 
 def _chain_only_static(raw):
@@ -665,41 +830,490 @@ def _guest_policy(nodes):
     }
 
 
-def parse_submission(payload, *, resolver=None):
-    """Validate fields or Clash YAML and return a redacted frozen result.
+def _make_issue(
+    severity: str,
+    code: str,
+    message: str,
+    *,
+    node_index: int | None = None,
+    keypath: str | None = None,
+    yaml_line: int | None = None,
+) -> VPNValidationIssue:
+    assert severity in ('error', 'warning', 'info')
+    safe_kp = keypath if keypath in _ALLOWED_ISSUE_KEYPATHS else None
+    safe_ln = yaml_line if (type(yaml_line) is int and yaml_line > 0) else None
+    return VPNValidationIssue(
+        severity=severity,
+        code=code,
+        node_index=node_index,
+        keypath=safe_kp,
+        yaml_line=safe_ln,
+        message=message,
+    )
 
-    resolver, when supplied, is called with an ASCII lowercase hostname and must
-    return a list/tuple of 1..16 global IPv4 strings. EVERY answer is validated;
-    the smallest address is pinned, with the original/explicit TLS name retained.
-    This module does not create a resolver or perform any network operations.
-    All external exceptions are converted to constant sanitized public errors.
-    """
-    try:
-        return _parse_submission(payload, resolver)
-    except VPNConfigurationError:
-        raise
-    except Exception:
-        _fail('VPN submission is invalid or could not be safely processed')
+
+def _node_has_dangerous_directive(value) -> bool:
+    todo = [value]
+    while todo:
+        item = todo.pop()
+        if type(item) is dict:
+            for key, child in item.items():
+                words = set(key.lower().replace('_', '-').split('-'))
+                if (key.lower() in _DANGEROUS_KEYS or
+                        words & {'script', 'scripts', 'provider', 'providers', 'path', 'file'}):
+                    return True
+                todo.append(child)
+        elif type(item) is list:
+            todo.extend(item)
+    return False
 
 
-def _parse_submission(payload, resolver):
+def _validate_selected_indices(selected_indices, total_nodes: int) -> tuple[int, ...] | None:
+    if selected_indices is None:
+        return None
+    if type(selected_indices) not in (list, tuple) or not 1 <= len(selected_indices) <= MAX_NODES:
+        _fail('Selected proxy subset must contain one to sixteen indices')
+    out: list[int] = []
+    seen: set[int] = set()
+    for item in selected_indices:
+        if type(item) is not int or not 1 <= item <= total_nodes or item in seen:
+            _fail('Selected proxy index is invalid or duplicated')
+        seen.add(item)
+        out.append(item)
+    return tuple(out)
+
+
+def _inspect_node_static(
+    raw,
+    orig_index: int,
+    *,
+    yaml_line: int | None,
+    require_resolver: bool,
+    resolver_present: bool,
+    warnings: set[str],
+    issues: list[VPNValidationIssue],
+) -> dict | None:
+    """Validate single node static structure and options; returns parsed metadata or None."""
+    if type(raw) is not dict:
+        issues.append(_make_issue(
+            'error', 'invalid_node_type',
+            'Proxy node entry must be a mapping',
+            node_index=orig_index, keypath='proxies[i]', yaml_line=yaml_line,
+        ))
+        return None
+
+    node_issues: list[VPNValidationIssue] = []
+
+    def add_err(code: str, msg: str, keypath: str | None = None) -> None:
+        iss = _make_issue('error', code, msg, node_index=orig_index, keypath=keypath, yaml_line=yaml_line)
+        node_issues.append(iss)
+        issues.append(iss)
+
+    if _node_has_dangerous_directive(raw):
+        add_err('unsupported_directive', 'Scripts, providers, downloads and file directives are not supported', None)
+
+    raw_kind = raw.get('type')
+    if type(raw_kind) is not str or raw_kind not in KNOWN_SUPPORTED_TYPES:
+        add_err(
+            'unsupported_proxy_type',
+            'Unsupported proxy type; supported types are tuic, vless, trojan, ss, hysteria2, anytls, and chained socks5 or http',
+            'type',
+        )
+        return None
+
+    kind = raw_kind
+    if set(raw) - _OPTIONS[kind]:
+        add_err('unsupported_proxy_options', 'Unsupported proxy options; no permissive fallback', None)
+
+    if kind in CHAIN_ONLY_TYPES:
+        issues.append(_make_issue(
+            'info', 'chain_only_proxy_type',
+            'SOCKS5 and HTTP proxies can only be used as chained exit nodes with dialer-proxy',
+            node_index=orig_index, keypath='type', yaml_line=yaml_line,
+        ))
+
+    # Endpoint static check (server format + port). Domain resolution runs in Phase 2 only.
+    raw_server = raw.get('server')
+    if type(raw_server) is not str or not 1 <= len(raw_server) <= 253:
+        add_err('invalid_server', 'Proxy text option is invalid', 'server')
+    else:
+        try:
+            ipaddress.IPv4Address(raw_server)
+            try:
+                _public_ipv4(raw_server)
+            except VPNConfigurationError as exc:
+                add_err('private_ip_forbidden', str(exc), 'server')
+        except ValueError:
+            if not _hostname(raw_server):
+                add_err('invalid_server_syntax', 'Proxy server must be a public IPv4 address or a valid DNS hostname', 'server')
+            elif require_resolver and not resolver_present:
+                add_err(
+                    'domain_resolver_required',
+                    'Domain endpoints require a caller-supplied resolver; enter a public IPv4 address and explicit TLS server name',
+                    'server',
+                )
+            elif not require_resolver and not resolver_present:
+                issues.append(_make_issue(
+                    'info', 'domain_requires_dns_consent',
+                    'Domain endpoint requires explicit DNS resolution authorization when saving',
+                    node_index=orig_index, keypath='server', yaml_line=yaml_line,
+                ))
+
+    raw_port = raw.get('port')
+    if type(raw_port) is not int or not 1 <= raw_port <= 65535:
+        add_err('invalid_port', 'Proxy integer option is invalid', 'port')
+    elif raw_port == 53:
+        add_err('port_53_forbidden', 'Proxy endpoint port 53 is not allowed by the guest fence', 'port')
+
+    # UDP & protocol-specific static validations.
+    udp = True
+    if kind in CHAIN_ONLY_TYPES:
+        raw_udp = raw.get('udp', False)
+        if type(raw_udp) is not bool:
+            add_err('invalid_boolean', 'Proxy boolean option has invalid type', 'udp')
+        else:
+            udp = raw_udp
+            if udp:
+                add_err('chain_only_udp_unsupported', 'UDP is not supported for chained SOCKS5 or HTTP exit nodes', 'udp')
+        try:
+            chain_only_spec = _chain_only_static(raw)
+        except VPNConfigurationError as exc:
+            msg = str(exc)
+            kp = None
+            code = 'chain_only_option_invalid'
+            if 'skip-cert-verify' in msg or 'Insecure TLS' in msg:
+                kp = 'skip-cert-verify'
+                code = 'insecure_tls_without_tls'
+            elif 'username' in msg or 'password' in msg:
+                kp = 'username' if 'username' in msg else 'password'
+                code = 'missing_credentials'
+            elif 'SNI' in msg:
+                kp = 'sni'
+                code = 'http_sni_requires_tls'
+            elif 'IPv4' in msg:
+                kp = 'server'
+                code = 'socks5_tls_requires_ipv4'
+            add_err(code, msg, kp)
+            chain_only_spec = None
+        anytls_spec = None
+    else:
+        chain_only_spec = None
+        raw_udp = raw.get('udp', True)
+        if type(raw_udp) is not bool:
+            add_err('invalid_boolean', 'Proxy boolean option has invalid type', 'udp')
+        else:
+            udp = raw_udp
+        anytls_spec = None
+        if kind == 'anytls':
+            session_opts = {}
+            for key in ('idle-session-check-interval', 'idle-session-timeout'):
+                if key in raw:
+                    v = raw[key]
+                    if type(v) is not int or not 6 <= v <= 3600:
+                        add_err('anytls_session_option_invalid', 'Proxy integer option is invalid', key)
+                    else:
+                        session_opts[key] = v
+            if 'min-idle-session' in raw:
+                v = raw['min-idle-session']
+                if type(v) is not int or not 0 <= v <= 64:
+                    add_err('anytls_session_option_invalid', 'Proxy integer option is invalid', 'min-idle-session')
+                else:
+                    session_opts['min-idle-session'] = v
+            raw_pw = raw.get('password')
+            if type(raw_pw) is not str or not 1 <= len(raw_pw) <= 4096:
+                add_err('invalid_password', 'Proxy text option is invalid', 'password')
+            else:
+                anytls_spec = (raw_pw, session_opts)
+        if kind == 'vless' and 'reality-opts' in raw:
+            raw_scv = raw.get('skip-cert-verify', False)
+            if type(raw_scv) is not bool:
+                add_err('invalid_boolean', 'Proxy boolean option has invalid type', 'skip-cert-verify')
+            elif raw_scv:
+                add_err('vless_reality_insecure_tls', 'VLESS Reality does not support skip-cert-verify: true', 'skip-cert-verify')
+
+    # TLS static checks (excluding DNS-dependent default_name check, which waits if server is hostname).
+    def check_tls_opts(sni_key: str) -> None:
+        raw_scv = raw.get('skip-cert-verify', False)
+        if type(raw_scv) is not bool:
+            add_err('invalid_boolean', 'Proxy boolean option has invalid type', 'skip-cert-verify')
+        raw_dsni = raw.get('disable-sni', False)
+        if type(raw_dsni) is not bool:
+            add_err('invalid_boolean', 'Proxy boolean option has invalid type', 'disable-sni')
+        elif raw_dsni:
+            add_err('disable_sni_forbidden', 'Insecure TLS or disabled SNI is not supported', 'disable-sni')
+        if sni_key in raw:
+            sn = raw[sni_key]
+            if not _hostname(sn):
+                try:
+                    _public_ipv4(sn)
+                except VPNConfigurationError as exc:
+                    add_err('invalid_sni', str(exc), sni_key)
+        if 'alpn' in raw:
+            try:
+                _validate_alpn(raw['alpn'])
+            except VPNConfigurationError as exc:
+                add_err('invalid_alpn', str(exc), 'alpn')
+        if 'client-fingerprint' in raw:
+            try:
+                _validate_fingerprint(raw['client-fingerprint'])
+            except VPNConfigurationError as exc:
+                add_err('invalid_fingerprint', str(exc), 'client-fingerprint')
+
+    if kind in CHAIN_ONLY_TYPES:
+        raw_tls = raw.get('tls', False)
+        if raw_tls is True and kind == 'http':
+            check_tls_opts('sni')
+    elif kind == 'ss':
+        if raw.get('cipher') not in SUPPORTED_SS_CIPHERS:
+            add_err('unsupported_ss_cipher', 'Unsupported Shadowsocks cipher; only reviewed AEAD ciphers are supported', 'cipher')
+        if type(raw.get('password')) is not str or not 1 <= len(raw['password']) <= 4096:
+            add_err('invalid_password', 'Proxy text option is invalid', 'password')
+    else:
+        check_tls_opts('servername' if kind == 'vless' else 'sni')
+
+    if kind in ('tuic', 'vless'):
+        try:
+            _identity(raw.get('uuid'))
+        except VPNConfigurationError as exc:
+            add_err('invalid_uuid', str(exc), 'uuid')
+    if kind in ('tuic', 'trojan', 'hysteria2'):
+        if type(raw.get('password')) is not str or not 1 <= len(raw['password']) <= 4096:
+            add_err('invalid_password', 'Proxy text option is invalid', 'password')
+
+    if kind == 'tuic':
+        for key, choices in (('congestion-controller', ('cubic', 'new_reno', 'bbr')),
+                             ('udp-relay-mode', ('native', 'quic'))):
+            if key in raw and raw[key] not in choices:
+                add_err('tuic_enum_invalid', 'TUIC enumeration option is invalid', key)
+        if 'reduce-rtt' in raw and type(raw['reduce-rtt']) is not bool:
+            add_err('invalid_boolean', 'Proxy boolean option has invalid type', 'reduce-rtt')
+        for key in ('request-timeout', 'heartbeat-interval'):
+            if key in raw:
+                v = raw[key]
+                if type(v) is not int or not 1000 <= v <= 120000:
+                    add_err('tuic_integer_invalid', 'Proxy integer option is invalid', key)
+        if 'max-udp-relay-packet-size' in raw:
+            v = raw['max-udp-relay-packet-size']
+            if type(v) is not int or not 1200 <= v <= 65507:
+                add_err('tuic_integer_invalid', 'Proxy integer option is invalid', 'max-udp-relay-packet-size')
+
+    if kind in ('vless', 'trojan'):
+        if raw.get('network', 'tcp') != 'tcp':
+            add_err('unsupported_network_transport', 'Only TCP transport is supported for VLESS and Trojan', 'network')
+        raw_tls = raw.get('tls', kind == 'trojan')
+        if type(raw_tls) is not bool:
+            add_err('invalid_boolean', 'Proxy boolean option has invalid type', 'tls')
+        elif not raw_tls:
+            add_err('tls_required', 'TLS is required for VLESS and Trojan', 'tls')
+        if kind == 'vless':
+            if raw.get('flow', '') not in ('', 'xtls-rprx-vision'):
+                add_err('unsupported_vless_flow', 'Unsupported VLESS flow', 'flow')
+            if 'packet-encoding' in raw and raw['packet-encoding'] != 'xudp':
+                add_err('unsupported_packet_encoding', 'Unsupported VLESS packet encoding', 'packet-encoding')
+            if 'reality-opts' in raw:
+                reality = raw['reality-opts']
+                if type(reality) is not dict or set(reality) != {'public-key', 'short-id'}:
+                    add_err('reality_opts_invalid', 'VLESS Reality requires an explicit public key and short ID', 'reality-opts')
+                else:
+                    rkey, short_id = reality['public-key'], reality['short-id']
+                    if type(rkey) is not str or not re.fullmatch(r'[A-Za-z0-9_-]{43}', rkey):
+                        add_err('reality_public_key_invalid', 'VLESS Reality public key is invalid', 'reality-opts.public-key')
+                    else:
+                        decoded = base64.urlsafe_b64decode(rkey + '=')
+                        if len(decoded) != 32 or not any(decoded) or base64.urlsafe_b64encode(decoded).decode().rstrip('=') != rkey:
+                            add_err('reality_public_key_invalid', 'VLESS Reality public key is invalid', 'reality-opts.public-key')
+                    if type(short_id) is not str or not re.fullmatch(r'(?:[0-9a-fA-F]{2}){0,8}', short_id):
+                        add_err('reality_short_id_invalid', 'VLESS Reality short ID is invalid', 'reality-opts.short-id')
+
+    if kind == 'hysteria2':
+        for key in ('up', 'down'):
+            if key in raw:
+                v = raw[key]
+                if type(v) is not int or not 1 <= v <= 100000:
+                    add_err('hysteria2_bandwidth_invalid', 'Proxy integer option is invalid', key)
+        if 'obfs' in raw or 'obfs-password' in raw:
+            if raw.get('obfs') != 'salamander':
+                add_err('hysteria2_obfs_invalid', 'Hysteria2 obfuscation requires salamander and a password', 'obfs')
+            elif type(raw.get('obfs-password')) is not str or not 1 <= len(raw['obfs-password']) <= 4096:
+                add_err('invalid_password', 'Proxy text option is invalid', 'obfs-password')
+
+    orig_name = None
+    if 'name' in raw:
+        nm = raw['name']
+        if type(nm) is not str or not 1 <= len(nm) <= 256:
+            add_err('invalid_node_name', 'Proxy text option is invalid', 'name')
+        else:
+            warnings.add(_NAME_WARNING)
+            orig_name = nm
+
+    raw_dialer = None
+    if 'dialer-proxy' in raw:
+        dp = raw['dialer-proxy']
+        if type(dp) is not str or not 1 <= len(dp) <= 256 or not dp.strip():
+            add_err('dialer_proxy_invalid', 'Proxy dialer-proxy must be a non-empty node name', 'dialer-proxy')
+        elif dp.strip().lower() in _RESERVED_OUTBOUNDS:
+            add_err('dialer_proxy_reserved', 'Proxy dialer-proxy cannot reference built-in outbound names', 'dialer-proxy')
+        else:
+            raw_dialer = dp
+
+    return {
+        'orig_index': orig_index,
+        'kind': kind,
+        'udp': udp,
+        'name': orig_name,
+        'dialer': raw_dialer,
+        'chain_only_spec': chain_only_spec,
+        'anytls_spec': anytls_spec,
+        'yaml_line': yaml_line,
+    }
+
+
+def _inspect_chain_subset(
+    meta_by_sub: dict[int, dict],
+    count: int,
+    issues: list[VPNValidationIssue],
+) -> dict[int, int | None]:
+    """Validate dialer-proxy links, loops, max chain length, and UDP compatibility within a subset."""
+    name_counts: dict[str, int] = {}
+    name_to_sub: dict[str, int] = {}
+    for sub_i in range(1, count + 1):
+        meta = meta_by_sub.get(sub_i)
+        if meta and meta['name'] is not None:
+            nm = meta['name']
+            name_counts[nm] = name_counts.get(nm, 0) + 1
+            name_to_sub.setdefault(nm, sub_i)
+
+    upstream: dict[int, int | None] = {}
+    for sub_i in range(1, count + 1):
+        meta = meta_by_sub.get(sub_i)
+        if not meta or meta['dialer'] is None:
+            upstream[sub_i] = None
+            continue
+        dp = meta['dialer']
+        orig_i = meta['orig_index']
+        ln = meta['yaml_line']
+        if dp not in name_counts:
+            issues.append(_make_issue(
+                'error', 'dialer_proxy_target_missing',
+                'Proxy dialer-proxy must reference an explicit proxy node defined in proxies',
+                node_index=orig_i, keypath='dialer-proxy', yaml_line=ln,
+            ))
+            upstream[sub_i] = None
+        elif name_counts[dp] > 1:
+            issues.append(_make_issue(
+                'error', 'dialer_proxy_target_duplicate',
+                'Proxy dialer-proxy target name is duplicated in proxies',
+                node_index=orig_i, keypath='dialer-proxy', yaml_line=ln,
+            ))
+            upstream[sub_i] = None
+        else:
+            upstream[sub_i] = name_to_sub[dp]
+
+    for sub_i in range(1, count + 1):
+        meta = meta_by_sub.get(sub_i)
+        if not meta:
+            continue
+        kind = meta['kind']
+        orig_i = meta['orig_index']
+        ln = meta['yaml_line']
+        parent = upstream.get(sub_i)
+        if kind in CHAIN_ONLY_TYPES and parent is None and meta['dialer'] is None:
+            issues.append(_make_issue(
+                'error', 'chain_only_requires_dialer',
+                'SOCKS5 and HTTP proxies must specify dialer-proxy and cannot be used as entry nodes',
+                node_index=orig_i, keypath='dialer-proxy', yaml_line=ln,
+            ))
+        if parent is not None:
+            p_meta = meta_by_sub.get(parent)
+            if p_meta and (p_meta['kind'] in CHAIN_ONLY_TYPES or p_meta['kind'] not in ENCRYPTED_TYPES):
+                issues.append(_make_issue(
+                    'error', 'chain_only_cannot_be_upstream',
+                    'SOCKS5 and HTTP proxies can only be used as exit nodes, not as dialer-proxy upstreams',
+                    node_index=orig_i, keypath='dialer-proxy', yaml_line=ln,
+                ))
+        seen = {sub_i}
+        curr = parent
+        chain_len = 1
+        while curr is not None:
+            if curr in seen:
+                issues.append(_make_issue(
+                    'error', 'dialer_proxy_loop',
+                    'Proxy dialer-proxy chain must not contain loops',
+                    node_index=orig_i, keypath='dialer-proxy', yaml_line=ln,
+                ))
+                break
+            seen.add(curr)
+            chain_len += 1
+            if chain_len > MAX_CHAIN_NODES:
+                issues.append(_make_issue(
+                    'error', 'dialer_proxy_depth_exceeded',
+                    'Proxy dialer-proxy chain exceeds maximum length of four nodes',
+                    node_index=orig_i, keypath='dialer-proxy', yaml_line=ln,
+                ))
+                break
+            curr = upstream.get(curr)
+
+        needs_udp = kind in ('tuic', 'hysteria2') or (kind == 'ss' and meta['udp'])
+        if needs_udp and parent is not None:
+            curr = parent
+            visited = {sub_i}
+            while curr is not None and curr not in visited:
+                visited.add(curr)
+                c_meta = meta_by_sub.get(curr)
+                if not c_meta:
+                    break
+                if c_meta['kind'] == 'anytls':
+                    issues.append(_make_issue(
+                        'error', 'udp_upstream_incompatible',
+                        'UDP-dependent chained proxy cannot use AnyTLS as a dialer-proxy upstream',
+                        node_index=orig_i, keypath='dialer-proxy', yaml_line=ln,
+                    ))
+                    break
+                if not c_meta['udp']:
+                    issues.append(_make_issue(
+                        'error', 'udp_upstream_incompatible',
+                        'UDP-dependent chained proxy requires upstream nodes with UDP enabled',
+                        node_index=orig_i, keypath='dialer-proxy', yaml_line=ln,
+                    ))
+                    break
+                if c_meta['kind'] in ('vless', 'trojan'):
+                    break
+                curr = upstream.get(curr)
+    return upstream
+
+
+def _inspect_and_optionally_build(
+    payload,
+    *,
+    resolver=None,
+    selected_indices=None,
+    build: bool = False,
+) -> tuple[VPNInspectionReport, VPNConfiguration | None]:
     if type(payload) is not dict or type(payload.get('input_mode')) is not str:
         _fail('VPN submission must choose fields or yaml input mode')
     mode = payload['input_mode']
-    warnings = set()
+    warnings: set[str] = set()
+    yaml_lines: list[int | None] = []
     if mode == 'fields':
         if set(payload) != {'input_mode', 'nodes'}:
             _fail('Fields submission must contain only input_mode and nodes')
         _bounded_tree(payload)
         raw_nodes = payload['nodes']
-        _reject_directives(raw_nodes)
     elif mode == 'yaml':
         if set(payload) != {'input_mode', 'yaml_text'}:
             _fail('YAML submission must contain only input_mode and yaml_text')
-        profile = _safe_yaml(payload['yaml_text'])
+        profile, yaml_lines = _safe_yaml_with_meta(payload['yaml_text'])
         if type(profile) is not dict:
             _fail('Clash YAML must contain an explicit proxies mapping')
-        _reject_directives(profile)
+        # Check root/top-level dangerous directives & ignored keys (raw_nodes checked per-node).
+        for key, value in profile.items():
+            if key == 'proxies':
+                continue
+            words = set(key.lower().replace('_', '-').split('-'))
+            if (key.lower() in _DANGEROUS_KEYS or
+                    words & {'script', 'scripts', 'provider', 'providers', 'path', 'file'} or
+                    _node_has_dangerous_directive(value)):
+                _fail('Scripts, providers, downloads and file directives are not supported')
         if set(profile) - {'proxies'} - set(_IGNORED_TYPES):
             _fail('Unsupported Clash top-level settings; submit explicit nodes only')
         for key, value in profile.items():
@@ -720,32 +1334,284 @@ def _parse_submission(payload, resolver):
         raw_nodes = profile.get('proxies')
     else:
         _fail('VPN submission must choose fields or yaml input mode')
-    if type(raw_nodes) is not list or not 1 <= len(raw_nodes) <= MAX_NODES:
+
+    if type(raw_nodes) is not list or len(raw_nodes) < 1:
         _fail('VPN submission requires one to sixteen explicit proxy nodes')
-    upstream, udps, chain_only_specs, anytls_specs = _plan_chain(raw_nodes, warnings)
+    total_nodes = len(raw_nodes)
+    norm_selected = _validate_selected_indices(selected_indices, total_nodes)
+
+    all_issues: list[VPNValidationIssue] = []
+    if total_nodes > MAX_NODES and norm_selected is None:
+        # Preview-all mode: inspect every node statically without calling resolver, then ask user to pick <=16 nodes.
+        preview_metas: dict[int, dict] = {}
+        node_issues_map: dict[int, list[VPNValidationIssue]] = {i: [] for i in range(1, total_nodes + 1)}
+        for orig_i, raw in enumerate(raw_nodes, 1):
+            yl = yaml_lines[orig_i - 1] if orig_i - 1 < len(yaml_lines) else None
+            local_issues: list[VPNValidationIssue] = []
+            meta = _inspect_node_static(
+                raw, orig_i, yaml_line=yl, require_resolver=False, resolver_present=False,
+                warnings=warnings, issues=local_issues,
+            )
+            node_issues_map[orig_i].extend(local_issues)
+            all_issues.extend(local_issues)
+            if meta is not None:
+                preview_metas[orig_i] = meta
+        chain_issues: list[VPNValidationIssue] = []
+        upstream_all = _inspect_chain_subset(preview_metas, total_nodes, chain_issues)
+        for iss in chain_issues:
+            all_issues.append(iss)
+            if iss.node_index in node_issues_map:
+                node_issues_map[iss.node_index].append(iss)
+        all_issues.insert(0, _make_issue(
+            'error', 'too_many_nodes',
+            'VPN submission requires one to sixteen explicit proxy nodes',
+            node_index=None, keypath='proxies', yaml_line=None,
+        ))
+        node_reports = []
+        for orig_i in range(1, total_nodes + 1):
+            meta = preview_metas.get(orig_i)
+            up_sub = upstream_all.get(orig_i)
+            n_iss = tuple(node_issues_map[orig_i])
+            proto = meta['kind'] if meta else None
+            node_reports.append(VPNNodeReport(
+                index=orig_i,
+                display_label=f'节点 {orig_i:02d}',
+                protocol=proto,
+                dialer_proxy_index=up_sub,
+                chain_exit_only=bool(proto in CHAIN_ONLY_TYPES),
+                selectable=proto in KNOWN_SUPPORTED_TYPES,
+                issues=n_iss,
+                yaml_line=yaml_lines[orig_i - 1] if orig_i - 1 < len(yaml_lines) else None,
+            ))
+        report = VPNInspectionReport(
+            ok=False,
+            input_mode=mode,
+            total_nodes=total_nodes,
+            max_selectable_nodes=MAX_NODES,
+            requires_subset_selection=True,
+            selected_indices=None,
+            issues=tuple(all_issues),
+            nodes=tuple(node_reports),
+            summary=None,
+        )
+        return report, None
+
+    effective_indices = norm_selected if norm_selected is not None else tuple(range(1, total_nodes + 1))
+    effective_count = len(effective_indices)
+    sub_metas: dict[int, dict] = {}
+    node_issues_map = {orig_i: [] for orig_i in effective_indices}
+
+    for sub_i, orig_i in enumerate(effective_indices, 1):
+        raw = raw_nodes[orig_i - 1]
+        yl = yaml_lines[orig_i - 1] if orig_i - 1 < len(yaml_lines) else None
+        local_issues = []
+        meta = _inspect_node_static(
+            raw, orig_i,
+            yaml_line=yl,
+            require_resolver=build,
+            resolver_present=(resolver is not None),
+            warnings=warnings,
+            issues=local_issues,
+        )
+        node_issues_map[orig_i].extend(local_issues)
+        all_issues.extend(local_issues)
+        if meta is not None:
+            sub_metas[sub_i] = meta
+
+    chain_issues = []
+    upstream = _inspect_chain_subset(sub_metas, effective_count, chain_issues)
+    roots = [i for i in range(1, effective_count + 1) if upstream.get(i) is None and i in sub_metas]
+    transits = {u for u in upstream.values() if u is not None}
+    exits = [i for i in range(1, effective_count + 1) if i not in transits and i in sub_metas]
+    if sub_metas and not chain_issues and (not roots or not exits):
+        chain_issues.append(_make_issue(
+            'error', 'chain_empty_root_or_exit',
+            'Proxy dialer-proxy chain must have at least one entry and one exit node',
+            node_index=None, keypath='proxies',
+        ))
+    for iss in chain_issues:
+        all_issues.append(iss)
+        if iss.node_index in node_issues_map:
+            node_issues_map[iss.node_index].append(iss)
+
+    static_errors = [iss for iss in all_issues if iss.severity == 'error']
+    if static_errors or not build:
+        node_reports = []
+        for sub_i, orig_i in enumerate(effective_indices, 1):
+            meta = sub_metas.get(sub_i)
+            up_sub = upstream.get(sub_i)
+            up_orig = sub_metas[up_sub]['orig_index'] if (up_sub is not None and up_sub in sub_metas) else None
+            proto = meta['kind'] if meta else None
+            node_reports.append(VPNNodeReport(
+                index=orig_i,
+                display_label=f'节点 {orig_i:02d}',
+                protocol=proto,
+                dialer_proxy_index=up_orig,
+                chain_exit_only=bool(proto in CHAIN_ONLY_TYPES),
+                selectable=proto in KNOWN_SUPPORTED_TYPES,
+                issues=tuple(node_issues_map[orig_i]),
+                yaml_line=yaml_lines[orig_i - 1] if orig_i - 1 < len(yaml_lines) else None,
+            ))
+        ok_flag = not any(iss.severity == 'error' for iss in all_issues)
+        report = VPNInspectionReport(
+            ok=ok_flag,
+            input_mode=mode,
+            total_nodes=total_nodes,
+            max_selectable_nodes=MAX_NODES,
+            requires_subset_selection=total_nodes > MAX_NODES,
+            selected_indices=norm_selected,
+            issues=tuple(all_issues),
+            nodes=tuple(node_reports),
+            summary=None,
+        )
+        return report, None
+
+    # Phase 2: all static checks passed and build=True -> resolve endpoints & assemble config.
     nodes, endpoints, cache = [], set(), {}
     root_addrs, chained_addrs = set(), set()
     has_chain = False
-    for index, raw in enumerate(raw_nodes, 1):
-        up = upstream[index]
-        node, node_endpoints, addr = _node(
-            raw, index, up, udps[index], chain_only_specs.get(index), anytls_specs.get(index), resolver, cache, warnings,
+    phase2_errors: list[VPNValidationIssue] = []
+
+    for sub_i, orig_i in enumerate(effective_indices, 1):
+        raw = raw_nodes[orig_i - 1]
+        meta = sub_metas[sub_i]
+        up = upstream[sub_i]
+        yl = yaml_lines[orig_i - 1] if orig_i - 1 < len(yaml_lines) else None
+        try:
+            node, node_endpoints, addr = _node(
+                raw, sub_i, up, meta['udp'], meta['chain_only_spec'], meta['anytls_spec'], resolver, cache, warnings,
+            )
+            nodes.append(node)
+            if up is None:
+                endpoints.update(node_endpoints)
+                root_addrs.add(addr)
+            else:
+                has_chain = True
+                chained_addrs.add(addr)
+        except VPNConfigurationError as exc:
+            msg = str(exc)
+            code = 'dns_resolution_failed' if ('resolution' in msg or 'Resolver' in msg or 'DNS' in msg or 'globally routable' in msg) else 'node_validation_failed'
+            iss = _make_issue('error', code, msg, node_index=orig_i, keypath='server', yaml_line=yl)
+            phase2_errors.append(iss)
+            all_issues.append(iss)
+            node_issues_map[orig_i].append(iss)
+
+    if not phase2_errors and (root_addrs & chained_addrs):
+        err_iss = _make_issue(
+            'error', 'shared_root_and_chain_endpoint',
+            'Chained proxy nodes must not share an endpoint address and port with an entry node',
+            node_index=None, keypath='proxies',
         )
-        nodes.append(node)
-        if up is None:
-            endpoints.update(node_endpoints)
-            root_addrs.add(addr)
-        else:
-            has_chain = True
-            chained_addrs.add(addr)
-    if root_addrs & chained_addrs:
-        _fail('Chained proxy nodes must not share an endpoint address and port with an entry node')
-    if not endpoints:  # Unreachable after DAG check; defense-in-depth against regressions.
-        _fail('VPN submission requires at least one entry proxy node')
+        phase2_errors.append(err_iss)
+        all_issues.append(err_iss)
+
+    if not phase2_errors and not endpoints:
+        err_iss = _make_issue(
+            'error', 'empty_entry_endpoints',
+            'VPN submission requires at least one entry proxy node',
+            node_index=None, keypath='proxies',
+        )
+        phase2_errors.append(err_iss)
+        all_issues.append(err_iss)
+
+    if phase2_errors:
+        node_reports = []
+        for sub_i, orig_i in enumerate(effective_indices, 1):
+            meta = sub_metas[sub_i]
+            up_sub = upstream.get(sub_i)
+            up_orig = sub_metas[up_sub]['orig_index'] if (up_sub is not None and up_sub in sub_metas) else None
+            node_reports.append(VPNNodeReport(
+                index=orig_i,
+                display_label=f'节点 {orig_i:02d}',
+                protocol=meta['kind'],
+                dialer_proxy_index=up_orig,
+                chain_exit_only=bool(meta['kind'] in CHAIN_ONLY_TYPES),
+                selectable=True,
+                issues=tuple(node_issues_map[orig_i]),
+                yaml_line=yaml_lines[orig_i - 1] if orig_i - 1 < len(yaml_lines) else None,
+            ))
+        report = VPNInspectionReport(
+            ok=False,
+            input_mode=mode,
+            total_nodes=total_nodes,
+            max_selectable_nodes=MAX_NODES,
+            requires_subset_selection=total_nodes > MAX_NODES,
+            selected_indices=norm_selected,
+            issues=tuple(all_issues),
+            nodes=tuple(node_reports),
+            summary=None,
+        )
+        return report, None
+
     if has_chain:
         warnings.add(_CHAIN_WARNING)
     summary = {'node_count': len(nodes), 'endpoint_count': len(endpoints),
                'protocols': sorted({node['type'] for node in nodes}),
                'warnings': sorted(warnings),
                'normalization_required': bool(warnings)}
-    return VPNConfiguration(_guest_policy(nodes), tuple(sorted(endpoints)), summary)
+    cfg = VPNConfiguration(_guest_policy(nodes), tuple(sorted(endpoints)), summary)
+    node_reports = []
+    for sub_i, orig_i in enumerate(effective_indices, 1):
+        meta = sub_metas[sub_i]
+        up_sub = upstream.get(sub_i)
+        up_orig = sub_metas[up_sub]['orig_index'] if (up_sub is not None and up_sub in sub_metas) else None
+        node_reports.append(VPNNodeReport(
+            index=orig_i,
+            display_label=f'节点 {orig_i:02d}',
+            protocol=meta['kind'],
+            dialer_proxy_index=up_orig,
+            chain_exit_only=bool(meta['kind'] in CHAIN_ONLY_TYPES),
+            selectable=True,
+            issues=tuple(node_issues_map[orig_i]),
+            yaml_line=yaml_lines[orig_i - 1] if orig_i - 1 < len(yaml_lines) else None,
+        ))
+    report = VPNInspectionReport(
+        ok=True,
+        input_mode=mode,
+        total_nodes=total_nodes,
+        max_selectable_nodes=MAX_NODES,
+        requires_subset_selection=total_nodes > MAX_NODES,
+        selected_indices=norm_selected,
+        issues=tuple(all_issues),
+        nodes=tuple(node_reports),
+        summary=summary,
+    )
+    return report, cfg
+
+
+def inspect_submission(payload, *, resolver=None, selected_indices=None) -> VPNInspectionReport:
+    """Validate and aggregate all node/schema diagnostics without resolving DNS unless resolver is supplied."""
+    try:
+        report, _ = _inspect_and_optionally_build(payload, resolver=resolver, selected_indices=selected_indices, build=False)
+        return report
+    except VPNConfigurationError:
+        raise
+    except Exception:
+        _fail('VPN submission is invalid or could not be safely processed')
+
+
+def parse_submission(payload, *, resolver=None, selected_indices=None):
+    """Validate fields or Clash YAML and return a redacted frozen result.
+
+    resolver, when supplied, is called with an ASCII lowercase hostname and must
+    return a list/tuple of 1..16 global IPv4 strings. EVERY answer is validated;
+    the smallest address is pinned, with the original/explicit TLS name retained.
+    This module does not create a resolver or perform any network operations.
+    All external exceptions are converted to constant sanitized public errors.
+    """
+    try:
+        return _parse_submission(payload, resolver, selected_indices=selected_indices)
+    except VPNConfigurationError:
+        raise
+    except Exception:
+        _fail('VPN submission is invalid or could not be safely processed')
+
+
+def _parse_submission(payload, resolver, *, selected_indices=None):
+    report, cfg = _inspect_and_optionally_build(payload, resolver=resolver, selected_indices=selected_indices, build=True)
+    if cfg is not None:
+        return cfg
+    first_err = next((iss for iss in report.issues if iss.severity == 'error'), None)
+    msg = first_err.message if first_err is not None else 'VPN submission is invalid or could not be safely processed'
+    code = first_err.code if first_err is not None else 'vpn_validation_failed'
+    raise VPNConfigurationError(msg, code=code, details=report.to_details_dict()) from None

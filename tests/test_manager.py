@@ -1425,6 +1425,101 @@ class HTTPSecurityTests(unittest.TestCase):
         self.assertEqual((st_post, res_post['cleared_bytes']), (200, 4096))
         self.assertEqual(self.fake.calls, [('debian-cache',), ('debian-clear-cache', {'dry_run': False})])
 
+    def test_g01_vpn_inspect_token_and_details_sanitization(self):
+        # Auth & same-origin enforcement + large wire cap on /api/preinstall/vpn/inspect
+        self.assertEqual(self.request('/api/preinstall/vpn/inspect', 'POST', {'submission': {'input_mode': 'fields', 'nodes': []}}, {'Content-Type': 'application/json', 'Origin': self.origin})[0], 401)
+        self.assertEqual(self.request('/api/preinstall/vpn/inspect', 'POST', {'submission': {'input_mode': 'fields', 'nodes': []}}, {**self.auth(), 'Content-Type': 'application/json'})[0], 403)
+
+        tmp_root = Path(tempfile.mkdtemp(prefix='gvm-g01-mgr-', dir='/tmp')).resolve(strict=True)
+        try:
+            state_dir = tmp_root / 'state'
+            state_dir.mkdir(mode=0o700)
+            yfile = tmp_root / 'sub.yaml'
+            yaml_body = "proxies:\n" + "".join(
+                f"  - name: secret-node-{i}\n    type: anytls\n    server: 1.2.3.{i}\n    port: 443\n    password: pw{i}\n"
+                for i in range(1, 20)
+            )
+            yfile.write_text(yaml_body, encoding='utf-8')
+            yfile.chmod(0o600)
+
+            with patch.object(m, 'STATE_DIR', state_dir), \
+                 patch.object(m, 'CONFIG_PATH', state_dir / 'config.json'):
+                ctrl = object.__new__(m.Controller)
+                ctrl._vpn_inspect_secret = m.secrets.token_bytes(32)
+                with patch.object(self.server, 'controller', ctrl):
+                    # 1. Inspect with >16 nodes -> 200 ok=True, valid=False, requires_subset_selection=True
+                    st1, r1, _ = self.request(
+                        '/api/preinstall/vpn/inspect', 'POST',
+                        {'submission': {'input_mode': 'yaml_path', 'path': str(yfile)}},
+                        self.mutation_headers(),
+                    )
+                    self.assertEqual(st1, 200)
+                    self.assertTrue(r1['ok'])
+                    self.assertFalse(r1['valid'])
+                    self.assertTrue(r1['requires_subset_selection'])
+                    self.assertEqual(len(r1['nodes']), 19)
+                    self.assertNotIn('secret-node', json.dumps(r1))
+
+                    # 2. Validate yaml_path + selected_indices WITHOUT inspect_token -> rejected!
+                    st_no_tok, r_no_tok, _ = self.request(
+                        '/api/preinstall/vpn/validate', 'POST',
+                        {'submission': {'input_mode': 'yaml_path', 'path': str(yfile)}, 'allow_resolve': False, 'selected_indices': [1, 2]},
+                        self.mutation_headers(),
+                    )
+                    self.assertEqual((st_no_tok, r_no_tok['code']), (400, 'vpn_validation_failed'))
+
+                    # 3. Inspect with selected_indices=[1, 2] -> signed inspect_token -> validate succeeds!
+                    st2, r2, _ = self.request(
+                        '/api/preinstall/vpn/inspect', 'POST',
+                        {'submission': {'input_mode': 'yaml_path', 'path': str(yfile)}, 'selected_indices': [1, 2]},
+                        self.mutation_headers(),
+                    )
+                    self.assertEqual(st2, 200)
+                    self.assertTrue(r2['ok'])
+                    self.assertTrue(r2['valid'])
+                    tok = r2.get('inspect_token')
+                    self.assertTrue(isinstance(tok, str) and '.' in tok)
+
+                    # Tampered selected_indices fails token verification cleanly
+                    st_bad, _, _ = self.request(
+                        '/api/preinstall/vpn/validate', 'POST',
+                        {'submission': {'input_mode': 'yaml_path', 'path': str(yfile)}, 'allow_resolve': False, 'selected_indices': [1, 3], 'inspect_token': tok},
+                        self.mutation_headers(),
+                    )
+                    self.assertEqual(st_bad, 400)
+
+                    # Valid token succeeds
+                    st_ok, r_ok, _ = self.request(
+                        '/api/preinstall/vpn/validate', 'POST',
+                        {'submission': {'input_mode': 'yaml_path', 'path': str(yfile)}, 'allow_resolve': False, 'selected_indices': [1, 2], 'inspect_token': tok},
+                        self.mutation_headers(),
+                    )
+                    self.assertEqual(st_ok, 200)
+                    self.assertEqual(r_ok['summary']['node_count'], 2)
+
+                    # 4. Issues capped at 32 & unknown keypaths stripped by _sanitize_validation_details
+                    raw_many = {
+                        'ok': False, 'total_nodes': 5, 'requires_subset_selection': False,
+                        'issues': [{'severity': 'error', 'code': 'invalid_port', 'node_index': 1, 'keypath': 'evil-key', 'yaml_line': i, 'message': 'x'} for i in range(1, 45)],
+                        'nodes': [],
+                    }
+                    sanitized = ctrl._sanitize_validation_details(raw_many)
+                    self.assertEqual(len(sanitized['issues']), 32)
+                    self.assertTrue(sanitized['issues_truncated'])
+                    self.assertIsNone(sanitized['issues'][0]['keypath'])
+
+                    # 5. input_mode='vm' rejects selected_indices with uniform error & no details
+                    with patch.object(ctrl, '_vm', side_effect=AssertionError('must reject before vm lookup')):
+                        st_vm, r_vm, _ = self.request(
+                            '/api/preinstall/vpn/validate', 'POST',
+                            {'submission': {'input_mode': 'vm', 'vm': 'any'}, 'allow_resolve': False, 'selected_indices': [1]},
+                            self.mutation_headers(),
+                        )
+                    self.assertEqual((st_vm, r_vm['code']), (400, 'vpn_validation_failed'))
+                    self.assertNotIn('details', r_vm)
+        finally:
+            shutil.rmtree(tmp_root)
+
 
 class BootstrapTests(PrivateFixture):
     def setUp(self):

@@ -41,7 +41,7 @@ test('static audit: zero hostLabel references, zero inline handlers in index.htm
   assert.doesNotMatch(INDEX_HTML, /\bon[a-z]+\s*=/i, 'index.html must not contain inline on*= handlers');
 });
 
-function createFakeDomHarness({ hostPlatform = null, enginePlatform = 'macos', buildStatus = null, templateFeatures = null, staleHelperBinary = false, goldenOperation = null, vms = null } = {}) {
+function createFakeDomHarness({ hostPlatform = null, enginePlatform = 'macos', buildStatus = null, templateFeatures = null, staleHelperBinary = false, goldenOperation = null, vms = null, extraFetch = null } = {}) {
   class FakeClassList {
     constructor(el) { this.el = el; this.set = new Set(); }
     add(...xs) { xs.forEach((x) => x && this.set.add(x)); this.el.className = [...this.set].join(' '); }
@@ -234,6 +234,10 @@ function createFakeDomHarness({ hostPlatform = null, enginePlatform = 'macos', b
     fetch: async (url, init = {}) => {
       const u = String(url);
       requests.push({ url: u, method: init.method || 'GET', body: init.body ? JSON.parse(init.body) : null });
+      if (typeof extraFetch === 'function') {
+        const custom = await extraFetch(u, init);
+        if (custom) return custom;
+      }
       let bodyObj = { ok: true };
       if (u.endsWith('/api/state')) bodyObj = statePayload;
       else if (u.endsWith('/api/debian/state')) bodyObj = debianStatePayload;
@@ -590,4 +594,102 @@ test('G06: Advanced menu exposes clear download cache action and calls cache pre
   const clearReq = origFetch.find((r) => r.url.endsWith('/api/debian/cache/clear') && r.method === 'POST');
   assert.ok(clearReq, 'Confirming modal must POST /api/debian/cache/clear');
   assert.deepEqual(clearReq.body, { dry_run: false });
+});
+
+test('G01: debian bind VPN modal inspects YAML, renders multi-issue table, and completes >16 subset validation', async () => {
+  const vmStopped = {
+    name: 'dev-vpn', state: 'stopped', cpu: 2, memory_gib: 4, disk_gib: 16, allocated_mib: 512,
+    vpn_configured: false, clipboard_enabled: true, clipboard_applicable: true,
+    headless_effective: false, network: { mode: 'offline', runtime_mode: null }, shares: [],
+  };
+  const inspectNodes = Array.from({ length: 18 }, (_, i) => ({
+    index: i + 1,
+    display_label: `节点 ${String(i + 1).padStart(2, '0')}`,
+    protocol: i === 17 ? 'socks5' : 'anytls',
+    dialer_proxy_index: null,
+    chain_exit_only: i === 17,
+    selectable: true,
+    yaml_line: i + 3,
+    issue_codes: i === 1 ? ['invalid_port'] : [],
+  }));
+  const h = createFakeDomHarness({
+    hostPlatform: 'macos',
+    enginePlatform: 'macos',
+    goldenReady: true,
+    vms: [vmStopped],
+    extraFetch: async (url, init) => {
+      const body = init?.body ? JSON.parse(init.body) : {};
+      if (url.endsWith('/api/preinstall/vpn/inspect')) {
+        if (Array.isArray(body.selected_indices)) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              ok: true, valid: true, total_nodes: 18, max_selectable_nodes: 16, requires_subset_selection: true,
+              selected_indices: body.selected_indices, inspect_token: 'deb.tok', issues: [], nodes: inspectNodes,
+            }),
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true, valid: false, total_nodes: 18, max_selectable_nodes: 16, requires_subset_selection: true,
+            issues: [
+              { severity: 'error', code: 'too_many_nodes', node_index: null, keypath: 'proxies', yaml_line: null, message: 'SECRET' },
+              { severity: 'error', code: 'invalid_port', node_index: 2, keypath: 'port', yaml_line: 14, message: 'BAD' },
+            ],
+            nodes: inspectNodes,
+          }),
+        };
+      }
+      if (url.endsWith('/api/preinstall/vpn/validate')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true, configuration_id: 'f'.repeat(32), summary: { node_count: 15, endpoint_count: 15, protocols: ['anytls'], warnings: [], normalization_required: false },
+          }),
+        };
+      }
+      if (url.endsWith('/api/debian/vms/dev-vpn/vpn')) {
+        return { ok: true, status: 200, json: async () => ({ ok: true }) };
+      }
+      return null;
+    },
+  });
+  await flushMicrotasks(10);
+
+  const menuBtn = h.body.querySelectorAll('.debian-menu-item').find((b) => b.textContent.includes('设置代理节点'));
+  assert.ok(menuBtn);
+  menuBtn.click();
+  await flushMicrotasks(6);
+
+  const modal = h.body.querySelector('.debian-modal');
+  assert.ok(modal);
+  const pathInput = modal.querySelectorAll('input').find((inp) => String(inp.id || '').startsWith('debian-f-path-'));
+  assert.ok(pathInput);
+  pathInput.value = '/Users/op/sub.yaml';
+
+  const inspectBtn = modal.querySelectorAll('button').find((b) => b.textContent === '体检配置');
+  assert.ok(inspectBtn);
+  inspectBtn.click();
+  await flushMicrotasks(10);
+
+  const diagBox = modal.querySelector('.debian-vpn-diagnostics');
+  assert.equal(diagBox.hidden, false);
+  assert.match(diagBox.textContent, /节点 02 · 第 14 行 · 字段 port.*1–65535/);
+
+  const subsetBox = modal.querySelector('.debian-vpn-subset');
+  assert.equal(subsetBox.hidden, false);
+  assert.match(subsetBox.textContent, /仅作链式出口（不可作上游）/);
+
+  const form = modal.children[0];
+  await form.listeners.submit[0]({ preventDefault() {} });
+  await flushMicrotasks(10);
+
+  const valReq = h.requests.find((r) => r.url.endsWith('/api/preinstall/vpn/validate'));
+  assert.ok(valReq);
+  assert.ok(Array.isArray(valReq.body.selected_indices) && valReq.body.selected_indices.length <= 16);
+  assert.equal(valReq.body.inspect_token, 'deb.tok');
 });

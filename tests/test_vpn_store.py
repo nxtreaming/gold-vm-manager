@@ -994,6 +994,57 @@ class PLAN009InsecureTLSStoreTests(unittest.TestCase):
         self.assertEqual(plain['summary']['warnings'], [])
         self.assertIs(plain['summary']['normalization_required'], False)
 
+    def test_g01_inspect_submission_and_file_change_detection(self):
+        with self.assertRaises(store.VPNStoreError) as ctx_bad_path:
+            store.inspect_submission(self.state, {'input_mode': 'yaml_path', 'path': 'relative.yaml'})
+        self.assertEqual(ctx_bad_path.exception.code, 'yaml_path_invalid')
+
+        yfile = self.root / 'g01-sub.yaml'
+        with self.assertRaises(store.VPNStoreError) as ctx_missing:
+            store.inspect_submission(self.state, {'input_mode': 'yaml_path', 'path': str(yfile)})
+        self.assertEqual(ctx_missing.exception.code, 'yaml_file_unsafe')
+
+        nodes_list = [
+            {'name': f'n{i}', 'type': 'anytls', 'server': f'1.2.3.{i}', 'port': 443, 'password': f'pw{i}'}
+            for i in range(1, 19)
+        ]
+        nodes_yaml = "proxies:\n" + "".join(
+            f"  - name: n{i}\n    type: anytls\n    server: 1.2.3.{i}\n    port: 443\n    password: pw{i}\n"
+            for i in range(1, 19)
+        )
+        yfile.write_text(nodes_yaml, encoding='utf-8')
+        os.chmod(yfile, 0o600)
+        self.run.side_effect = None
+        self.run.return_value = mock.Mock(returncode=0, stdout=json.dumps({'proxies': nodes_list}).encode())
+
+        rep, meta = store.inspect_submission(self.state, {'input_mode': 'yaml_path', 'path': str(yfile)})
+        self.assertFalse(rep.ok)
+        self.assertTrue(rep.requires_subset_selection)
+        self.assertIsInstance(meta, dict)
+        self.assertFalse(self.inputs.exists())  # Zero ticket written on inspect!
+
+        rep_sub, meta_sub = store.inspect_submission(
+            self.state, {'input_mode': 'yaml_path', 'path': str(yfile)}, selected_indices=[1, 2],
+        )
+        self.assertTrue(rep_sub.ok)
+        self.assertEqual(rep_sub.selected_indices, (1, 2))
+
+        stored = store.store_submission(
+            self.state, {'input_mode': 'yaml_path', 'path': str(yfile)},
+            allow_resolve=False, now=NOW, selected_indices=[1, 2], expected_file_meta=meta_sub,
+        )
+        self.assertEqual(stored['summary']['node_count'], 2)
+
+        # Mutate the YAML file between inspect and validate -> yaml_file_changed rejected!
+        yfile.write_text(nodes_yaml + "# changed\n", encoding='utf-8')
+        os.chmod(yfile, 0o600)
+        with self.assertRaises(store.VPNStoreError) as ctx_changed:
+            store.store_submission(
+                self.state, {'input_mode': 'yaml_path', 'path': str(yfile)},
+                allow_resolve=False, now=NOW, selected_indices=[1, 2], expected_file_meta=meta_sub,
+            )
+        self.assertEqual(ctx_changed.exception.code, 'yaml_file_changed')
+
 
 if __name__ == '__main__':
     unittest.main()

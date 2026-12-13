@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Local-only, authenticated controller for fixed, protected Tart VMs."""
 import argparse
+import base64
 from collections import deque
 from datetime import datetime, timezone
 import hashlib
@@ -30,6 +31,7 @@ import runtime_shares as shares_lib
 import managed_registry
 import process_identity
 import setup_profile
+import vpn_config
 import vpn_store
 import github_star
 import debian_artifacts as dart
@@ -51,6 +53,7 @@ else:
 APP = 'gold-vm-manager'
 VERSION = '1.7.17'
 VPN_VALIDATE_PATH = '/api/preinstall/vpn/validate'
+VPN_INSPECT_PATH = '/api/preinstall/vpn/inspect'
 # Cover JSON escaping for the 256 KiB input limit without raising other routes' caps.
 VPN_VALIDATE_MAX_WIRE = 6 * 256 * 1024 + 16384
 PREINSTALL_PHASE_FIELDS = frozenset(('id', 'mode', 'name', 'phase', 'pid', 'progress', 'started_at',
@@ -209,6 +212,7 @@ class Controller:
         self._diagnostics_last_reveal_at = None
         self._diagnostics_summary_cache = None
         self._diagnostics_exports = {}
+        self._vpn_inspect_secret = secrets.token_bytes(32)
         diag.configure_sink(STATE_DIR)
         self.github_star = github_star.StarService(
             lambda: private_json(STATE_DIR / "github-star.json", {}),
@@ -619,20 +623,241 @@ class Controller:
     def preinstall_examples(self):
         return {'ok': True, **oneclick.examples()}
 
+    _ALLOWED_DETAILS_KEYPATHS = (
+        vpn_config.ALLOWED_ISSUE_KEYPATH_OPTIONS
+        | frozenset({'root', 'proxies', 'proxies[i]', 'type', 'submission', 'yaml_text'})
+    )
+    _ALLOWED_ISSUE_CODE_RE = re.compile(r'^[a-z0-9_]{1,48}$')
+    _INSPECT_TOKEN_TTL_SECONDS = 600
+
+    def _get_vpn_inspect_secret(self):
+        secret = getattr(self, '_vpn_inspect_secret', None)
+        if not isinstance(secret, bytes) or len(secret) < 32:
+            secret = secrets.token_bytes(32)
+            self._vpn_inspect_secret = secret
+        return secret
+
+    def _sign_inspect_token(self, *, path_str, file_meta, selected_indices):
+        if not isinstance(path_str, str) or not isinstance(file_meta, dict) or selected_indices is None:
+            return None
+        payload_obj = {
+            'path_sha256': hashlib.sha256(path_str.encode('utf-8')).hexdigest(),
+            'meta': {k: int(v) for k, v in sorted(file_meta.items()) if type(k) is str and type(v) is int},
+            'selected': [int(i) for i in selected_indices],
+            'exp': int(time.time()) + self._INSPECT_TOKEN_TTL_SECONDS,
+        }
+        body = base64.urlsafe_b64encode(
+            json.dumps(payload_obj, sort_keys=True, separators=(',', ':')).encode('utf-8')
+        ).rstrip(b'=').decode('ascii')
+        sig = base64.urlsafe_b64encode(
+            hmac.new(self._get_vpn_inspect_secret(), body.encode('ascii'), hashlib.sha256).digest()
+        ).rstrip(b'=').decode('ascii')
+        return f'{body}.{sig}'
+
+    def _verify_inspect_token(self, token, *, path_str, selected_indices):
+        if type(token) is not str or '.' not in token or len(token) > 2048:
+            return None
+        parts = token.split('.')
+        if len(parts) != 2:
+            return None
+        body_b64, sig_b64 = parts
+        expected_sig = base64.urlsafe_b64encode(
+            hmac.new(self._get_vpn_inspect_secret(), body_b64.encode('ascii'), hashlib.sha256).digest()
+        ).rstrip(b'=').decode('ascii')
+        if not hmac.compare_digest(sig_b64, expected_sig):
+            return None
+        try:
+            padded = body_b64 + '=' * (-len(body_b64) % 4)
+            decoded = json.loads(base64.urlsafe_b64decode(padded.encode('ascii')).decode('utf-8'))
+        except (ValueError, UnicodeError):
+            return None
+        if type(decoded) is not dict or set(decoded) != {'path_sha256', 'meta', 'selected', 'exp'}:
+            return None
+        exp = decoded.get('exp')
+        if type(exp) is not int or time.time() > exp:
+            return None
+        if decoded.get('path_sha256') != hashlib.sha256(path_str.encode('utf-8')).hexdigest():
+            return None
+        if decoded.get('selected') != [int(i) for i in selected_indices]:
+            return None
+        meta = decoded.get('meta')
+        if type(meta) is not dict or not meta or not all(type(k) is str and type(v) is int for k, v in meta.items()):
+            return None
+        return meta
+
+    def _sanitize_validation_details(self, raw_details, *, inspect_token=None):
+        if type(raw_details) is not dict:
+            return None
+        raw_issues = raw_details.get('issues')
+        clean_issues = []
+        truncated = bool(raw_details.get('issues_truncated'))
+        if isinstance(raw_issues, list):
+            if len(raw_issues) > 32:
+                truncated = True
+            for iss in raw_issues[:32]:
+                if type(iss) is not dict:
+                    continue
+                sev = iss.get('severity') if iss.get('severity') in ('error', 'warning', 'info') else 'error'
+                code = iss.get('code')
+                if type(code) is not str or not self._ALLOWED_ISSUE_CODE_RE.fullmatch(code):
+                    code = 'vpn_validation_failed'
+                nidx = iss.get('node_index')
+                nidx = nidx if (type(nidx) is int and 1 <= nidx <= vpn_config.MAX_TREE_NODES) else None
+                kp = iss.get('keypath')
+                kp = kp if (type(kp) is str and kp in self._ALLOWED_DETAILS_KEYPATHS) else None
+                ln = iss.get('yaml_line')
+                ln = ln if (type(ln) is int and 1 <= ln <= 999999) else None
+                msg = iss.get('message')
+                msg = str(msg)[:300] if type(msg) is str and msg else '配置校验未通过'
+                clean_issues.append({
+                    'severity': sev, 'code': code, 'node_index': nidx,
+                    'keypath': kp, 'yaml_line': ln, 'message': msg,
+                })
+        clean_nodes = []
+        raw_nodes = raw_details.get('nodes')
+        if isinstance(raw_nodes, list):
+            for nd in raw_nodes:
+                if type(nd) is not dict:
+                    continue
+                idx = nd.get('index')
+                if type(idx) is not int or not 1 <= idx <= vpn_config.MAX_TREE_NODES:
+                    continue
+                proto = nd.get('protocol')
+                proto = proto if (type(proto) is str and proto in vpn_config.KNOWN_SUPPORTED_TYPES) else None
+                dp_idx = nd.get('dialer_proxy_index')
+                dp_idx = dp_idx if (type(dp_idx) is int and 1 <= dp_idx <= vpn_config.MAX_TREE_NODES) else None
+                yl = nd.get('yaml_line')
+                yl = yl if (type(yl) is int and 1 <= yl <= 999999) else None
+                icodes = [
+                    c for c in (nd.get('issue_codes') or [])
+                    if type(c) is str and self._ALLOWED_ISSUE_CODE_RE.fullmatch(c)
+                ][:16]
+                clean_nodes.append({
+                    'index': idx,
+                    'display_label': f'节点 {idx:02d}',
+                    'protocol': proto,
+                    'dialer_proxy_index': dp_idx,
+                    'chain_exit_only': bool(nd.get('chain_exit_only')),
+                    'selectable': bool(nd.get('selectable')),
+                    'yaml_line': yl,
+                    'issue_codes': icodes,
+                })
+        sel = raw_details.get('selected_indices')
+        clean_sel = [i for i in sel if type(i) is int and i >= 1][:vpn_config.MAX_NODES] if isinstance(sel, list) else None
+        out = {
+            'ok': bool(raw_details.get('ok')),
+            'total_nodes': int(raw_details.get('total_nodes')) if type(raw_details.get('total_nodes')) is int else 0,
+            'max_selectable_nodes': vpn_config.MAX_NODES,
+            'requires_subset_selection': bool(raw_details.get('requires_subset_selection')),
+            'selected_indices': clean_sel,
+            'issues_truncated': truncated,
+            'issues': clean_issues,
+            'nodes': clean_nodes,
+        }
+        if isinstance(inspect_token, str):
+            out['inspect_token'] = inspect_token
+        return out
+
+    def inspect_vpn(self, payload):
+        from vpn_config import VPNConfigurationError
+        if type(payload) is not dict or not {'submission'} <= set(payload) <= {'submission', 'selected_indices'}:
+            raise AppError('节点检查请求无效', 'vpn_validation_failed')
+        submission = payload['submission']
+        selected_indices = payload.get('selected_indices')
+        if selected_indices is not None and type(selected_indices) is not list:
+            raise AppError('节点筛选索引格式无效', 'vpn_validation_failed')
+        if type(submission) is dict and submission.get('input_mode') == 'vm':
+            raise AppError('沿用既有 VM 配置无需重新检查结构', 'vpn_validation_failed')
+        try:
+            report, file_meta = vpn_store.inspect_submission(
+                STATE_DIR, submission, selected_indices=selected_indices,
+            )
+        except VPNConfigurationError as exc:
+            details = self._sanitize_validation_details(exc.details)
+            if details is None:
+                err_code = exc.code if self._ALLOWED_ISSUE_CODE_RE.fullmatch(getattr(exc, 'code', '') or '') else 'vpn_validation_failed'
+                details = {
+                    'total_nodes': 0, 'max_selectable_nodes': vpn_config.MAX_NODES,
+                    'requires_subset_selection': False, 'selected_indices': None, 'issues_truncated': False,
+                    'issues': [{'severity': 'error', 'code': err_code, 'node_index': None, 'keypath': None, 'yaml_line': None, 'message': '节点或 YAML 未通过校验'}],
+                    'nodes': [],
+                }
+            details.pop('ok', None)
+            return {'ok': True, 'valid': False, **details}
+        except vpn_store.VPNStoreError as exc:
+            err_code = exc.code if self._ALLOWED_ISSUE_CODE_RE.fullmatch(getattr(exc, 'code', '') or '') else 'vpn_validation_failed'
+            details = self._sanitize_validation_details(exc.details) or {
+                'total_nodes': 0, 'max_selectable_nodes': vpn_config.MAX_NODES,
+                'requires_subset_selection': False, 'selected_indices': None, 'issues_truncated': False,
+                'issues': [{'severity': 'error', 'code': err_code, 'node_index': None, 'keypath': None, 'yaml_line': None, 'message': '无法读取本地 YAML 文件'}],
+                'nodes': [],
+            }
+            details.pop('ok', None)
+            return {'ok': True, 'valid': False, **details}
+        tok = None
+        if file_meta is not None and report.selected_indices is not None:
+            tok = self._sign_inspect_token(
+                path_str=submission['path'], file_meta=file_meta, selected_indices=report.selected_indices,
+            )
+        details = self._sanitize_validation_details(report.to_details_dict(), inspect_token=tok) or {}
+        details.pop('ok', None)
+        return {'ok': True, 'valid': bool(report.ok), **details}
+
     def validate_vpn(self, payload):
         from vpn_config import VPNConfigurationError
-        if type(payload) is not dict or set(payload) != {'submission', 'allow_resolve'} or type(payload['allow_resolve']) is not bool:
+        if (type(payload) is not dict
+                or not {'submission', 'allow_resolve'} <= set(payload) <= {'submission', 'allow_resolve', 'selected_indices', 'inspect_token'}
+                or type(payload['allow_resolve']) is not bool):
             raise AppError('节点校验请求无效', 'vpn_validation_failed')
         submission = payload['submission']
+        selected_indices = payload.get('selected_indices')
+        inspect_token = payload.get('inspect_token')
+        if selected_indices is not None and type(selected_indices) is not list:
+            raise AppError('节点校验请求无效', 'vpn_validation_failed')
+        if inspect_token is not None and type(inspect_token) is not str:
+            raise AppError('节点校验请求无效', 'vpn_validation_failed')
         if type(submission) is dict and submission.get('input_mode') == 'vm':
+            if selected_indices is not None or inspect_token is not None:
+                raise AppError('节点校验请求无效', 'vpn_validation_failed')
             if pcompat.IS_WINDOWS:
                 raise AppError('Windows 不支持 macOS Tart 预装流程', 'unsupported_platform', 501)
             return {'ok': True, **self._reuse_vpn(submission, payload['allow_resolve'])}
+        expected_file_meta = None
+        if (type(submission) is dict and submission.get('input_mode') == 'yaml_path'
+                and selected_indices is not None):
+            path_str = submission.get('path')
+            if type(path_str) is not str or not inspect_token:
+                raise AppError('请先检查 YAML 配置并确认所选节点后再提交', 'vpn_validation_failed')
+            expected_file_meta = self._verify_inspect_token(
+                inspect_token, path_str=path_str, selected_indices=selected_indices,
+            ) if all(type(i) is int and 1 <= i <= vpn_config.MAX_TREE_NODES for i in selected_indices) and 1 <= len(selected_indices) <= vpn_config.MAX_NODES else None
+            if expected_file_meta is None:
+                raise AppError('检查令牌无效或已过期，请重新检查配置文件', 'vpn_validation_failed')
         try:
-            stored = vpn_store.store_submission(STATE_DIR, submission, allow_resolve=payload['allow_resolve'])
-        except (VPNConfigurationError, vpn_store.VPNStoreError):
+            stored = vpn_store.store_submission(
+                STATE_DIR,
+                submission,
+                allow_resolve=payload['allow_resolve'],
+                selected_indices=selected_indices,
+                expected_file_meta=expected_file_meta,
+            )
+        except (VPNConfigurationError, vpn_store.VPNStoreError) as exc:
+            details = self._sanitize_validation_details(getattr(exc, 'details', None))
+            if details is None and isinstance(exc, vpn_store.VPNStoreError):
+                err_code = exc.code if self._ALLOWED_ISSUE_CODE_RE.fullmatch(getattr(exc, 'code', '') or '') else 'vpn_validation_failed'
+                details = {
+                    'ok': False, 'total_nodes': 0, 'max_selectable_nodes': vpn_config.MAX_NODES,
+                    'requires_subset_selection': False, 'selected_indices': None, 'issues_truncated': False,
+                    'issues': [{'severity': 'error', 'code': err_code, 'node_index': None, 'keypath': None, 'yaml_line': None, 'message': '无法安全读取或校验提交的 YAML'}],
+                    'nodes': [],
+                }
             # No submitted value or underlying parser/OS output crosses the API boundary.
-            raise AppError('节点或 YAML 未通过校验；请检查本地文件路径、权限及模板中的协议和节点字段。', 'vpn_validation_failed') from None
+            raise AppError(
+                '节点或 YAML 未通过校验；请检查本地文件路径、权限及模板中的协议和节点字段。',
+                'vpn_validation_failed',
+                400,
+                details=details,
+            ) from None
         return {'ok': True, **stored}
 
     def _reuse_vpn(self, submission, allow_resolve):
@@ -1801,7 +2026,7 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError:
                 raise AppError('请求长度错误') from None
             path = parsed.path
-            is_vpn_wire_route = path == VPN_VALIDATE_PATH or bool(re.fullmatch(r'/api/debian/vms/[^/]+/vpn', path))
+            is_vpn_wire_route = path in (VPN_VALIDATE_PATH, VPN_INSPECT_PATH) or bool(re.fullmatch(r'/api/debian/vms/[^/]+/vpn', path))
             max_wire = VPN_VALIDATE_MAX_WIRE if is_vpn_wire_route else 65536
             if not 0 <= length <= max_wire:
                 raise AppError('请求过大或没有长度', 'invalid_length', 413)
@@ -1815,6 +2040,8 @@ class Handler(BaseHTTPRequestHandler):
                 raise AppError('JSON 格式错误') from None
             if path == VPN_VALIDATE_PATH:
                 value = self.server.controller.validate_vpn(payload)
+            elif path == VPN_INSPECT_PATH:
+                value = self.server.controller.inspect_vpn(payload)
             elif path in ('/api/project-star/start', '/api/project-star/poll', '/api/project-star/cancel'):
                 value = self.server.controller.project_star(path.rsplit('/', 1)[1], payload)
             elif path.startswith('/api/addon/'):

@@ -1227,3 +1227,64 @@ test('PLAN_009: resume also needs the separate box, and any input change clears 
   assert.throws(() => ui.resumePayload({ id: JOB_ID, name: 'new VM' }, { id: ID, expires: Infinity, normalization: true, insecureTls: true },
     { connected: true, waitingJob: waitingJob() }, 0, true, false), /证书校验/);
 });
+
+test('G01: preinstall renders mapped multi-issue diagnostics (ignoring raw err.message) and supports >16 subset selection', async () => {
+  const f = fixture();
+  let inspectCalled = 0;
+  f.handlers['/api/preinstall/vpn/validate'] = ({ body }) => {
+    if (!Array.isArray(body.selected_indices)) {
+      const e = new Error('<script>alert(1)</script> RAW_SECRET_NAME');
+      e.code = 'vpn_validation_failed';
+      e.details = {
+        ok: false, total_nodes: 18, max_selectable_nodes: 16, requires_subset_selection: true,
+        issues: [
+          { severity: 'error', code: 'too_many_nodes', node_index: null, keypath: 'proxies', yaml_line: null, message: 'SECRET' },
+          { severity: 'error', code: 'unmapped_future_code', node_index: 2, keypath: 'port', yaml_line: 12, message: 'LEAKED_ERR' },
+        ],
+        nodes: [],
+      };
+      throw e;
+    }
+    return { ...validated(), summary: { node_count: body.selected_indices.length, endpoint_count: body.selected_indices.length, protocols: ['anytls'], warnings: [], normalization_required: false } };
+  };
+  f.handlers['/api/preinstall/vpn/inspect'] = ({ body }) => {
+    inspectCalled += 1;
+    const nodes = Array.from({ length: 18 }, (_, idx) => ({
+      index: idx + 1, display_label: `节点 ${String(idx + 1).padStart(2, '0')}`,
+      protocol: 'anytls', dialer_proxy_index: null, chain_exit_only: false, selectable: true, yaml_line: idx + 2, issue_codes: [],
+    }));
+    if (Array.isArray(body.selected_indices)) {
+      return { ok: true, valid: true, total_nodes: 18, max_selectable_nodes: 16, requires_subset_selection: true, selected_indices: body.selected_indices, inspect_token: 'tok.sig', issues: [], nodes };
+    }
+    return {
+      ok: true, valid: false, total_nodes: 18, max_selectable_nodes: 16, requires_subset_selection: true,
+      issues: [
+        { severity: 'error', code: 'too_many_nodes', node_index: null, keypath: 'proxies', yaml_line: null, message: 'LEAK' },
+        { severity: 'error', code: 'unmapped_future_code', node_index: 2, keypath: 'port', yaml_line: 12, message: 'LEAKED_ERR' },
+      ],
+      nodes,
+    };
+  };
+
+  await f.controller.open();
+  await f.set('yamlPath', YAML_PATH);
+  await f.n('validate').click();
+
+  assert.equal(inspectCalled, 1, 'too_many_nodes must auto-fetch inspect nodes list');
+  const diagText = f.n('vpn-diagnostics').textContent;
+  assert.match(diagText, /超过 16 个上限/);
+  assert.match(diagText, /节点 02 · 第 12 行 · 字段 port.*未知校验项/);
+  assert.equal(diagText.includes('RAW_SECRET_NAME'), false);
+  assert.equal(diagText.includes('LEAKED_ERR'), false);
+  assert.equal(f.n('error').textContent.includes('<script>'), false);
+
+  const cbs = f.n('vpn-subset').children.filter(c => c.tagName === 'LABEL').map(l => l.children[0]);
+  assert.equal(cbs.length, 18);
+  assert.equal(cbs.filter(c => c.checked).length, 16);
+
+  // Re-submitting validate attaches selected_indices and inspect_token and succeeds!
+  await f.n('validate').click();
+  const lastVal = f.calls.filter(c => c.route.endsWith('/vpn/validate')).pop();
+  assert.equal(lastVal.options.body.selected_indices.length, 16);
+  assert.equal(lastVal.options.body.inspect_token, 'tok.sig');
+});
