@@ -136,12 +136,24 @@ class TestDebianClipboardDefaults(unittest.TestCase):
             .replace('sleep 0.5', 'sleep 0.05')
             .replace('sleep 2', 'sleep 0.15')
         )
+        root_fwd = ''
+        if '# Root-side one-shot clipboard state forwarder' in script:
+            fwd_start = script.index('# Root-side one-shot clipboard state forwarder')
+            root_fwd = (
+                '\n' + script[fwd_start:]
+                .replace('/dev/hvc0', str(hvc_log))
+                .replace('/run/user/$_gid/gold-clipboard/state.json', f'{xdg_dir}/gold-clipboard/state.json')
+                .replace('sleep 0.5', 'sleep 0.05')
+            )
         # Wrap in the EXACT single-quote structure of `su - golduser -c '...'`!
         wait_vc = f' && [ -f "{vncconfig_log}" ]' if (clipboard_enabled and vncconfig_help) else ''
+        wait_hvc = f' && [ -s "{hvc_log}" ]' if (not clipboard_enabled and root_fwd) else ''
         outer = (
             f"bash -c '\n{run_snippet}\n"
             f"for _t in $(seq 1 40); do [ -f \"$CLIP_DIR/state.json\" ]{wait_vc} && break; sleep 0.05; done\n"
             f"kill \"$XVNC_PID\" 2>/dev/null || true\n'"
+            + root_fwd
+            + (f"\nfor _t in $(seq 1 40); do [ -s \"{hvc_log}\" ]{wait_hvc} && break; sleep 0.05; done\nwait\n" if root_fwd else '')
         )
         env = {
             'PATH': f'{bin_dir}:/usr/bin:/bin',

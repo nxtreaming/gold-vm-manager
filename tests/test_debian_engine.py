@@ -1008,5 +1008,81 @@ class PLAN009DebianInsecureTLSGateTests(unittest.TestCase):
         return DebianRegistryAndControllerTests._issue_vpn_ticket(self)
 
 
+class PLAN010HeadlessEngineTests(unittest.TestCase):
+    """G07: Engine headless start reservation, action gates, outdated launcher check, and state fields."""
+
+    setUp = DebianRegistryAndControllerTests.setUp
+
+    def test_headless_start_reservation_state_gates_and_outdated_launcher(self):
+        artifacts.import_golden_template(self.state_dir, self.src_disk, self.src_efi)
+        ctrl = debian_engine.DebianController(self.state_dir, ROOT)
+        ctrl.create_vm({'name': 'hl-vm', 'cpus': 2, 'memory_gib': 4})
+        vm_id = dreg.load_debian_registry(self.state_dir)['vms']['hl-vm']['vm_id']
+        vdir = dreg.vm_dir(self.state_dir, vm_id)
+
+        # Reject headless on non-start actions & non-bool values.
+        with self.assertRaises(debian_engine.DebianControllerError):
+            ctrl.action('hl-vm', {'action': 'shutdown', 'headless': True})
+        with self.assertRaises(debian_engine.DebianControllerError):
+            ctrl.action('hl-vm', {'action': 'start', 'headless': 'yes'})
+
+        captured_argv = []
+
+        class _FakeProc:
+            pid = 4242
+            def poll(self): return None
+            def wait(self, timeout=None): return 0
+
+        with patch.object(artifacts, 'golden_status', return_value={
+            'gvproxy_ready': True, 'mihomo_ready': True, 'golden_ready': True, 'helper_ready': True,
+        }), patch.object(debian_engine.subprocess, 'Popen', side_effect=lambda argv, **kw: (captured_argv.append(argv), _FakeProc())[1]):
+            res = ctrl.action('hl-vm', {'action': 'start', 'network_mode': 'offline', 'headless': True})
+        self.assertTrue(res['ok'])
+        self.assertIs(res['headless'], True)
+        self.assertIn('--headless', captured_argv[0])
+
+        # Reservation written to status.json before launcher overwrites it keeps headless=True across state().
+        res_status = debian_engine.registry.read_private(vdir / 'status.json')
+        self.assertIs(res_status['headless'], True)
+        self.assertIsNone(res_status['vnc_port'])
+
+        with patch.object(ctrl, '_live_state', return_value=('starting', res_status, 4242)):
+            vm_view = ctrl.state()['vms'][0]
+            self.assertIs(vm_view['headless_effective'], True)
+            self.assertIs(vm_view['clipboard_applicable'], False)
+            self.assertIsNone(vm_view['clipboard_effective'])
+            self.assertIsNone(vm_view['vnc_port'])
+            self.assertIs(vm_view['vnc_ready'], False)
+
+            for blocked_act in ('open-vnc', 'copy-vnc-password', 'reveal-vnc-password'):
+                with patch.object(ctrl, '_verify_gvproxy_listening', side_effect=AssertionError('must block before gvproxy probe')):
+                    with self.assertRaises(debian_engine.DebianControllerError) as ctx:
+                        ctrl.action('hl-vm', {'action': blocked_act})
+                self.assertEqual((ctx.exception.code, ctx.exception.status), ('headless_mode_no_desktop', 409))
+
+        # Running headless state also blocks open-vnc / copy-vnc-password / reveal-vnc-password.
+        run_status = {**res_status, 'state': 'running', 'headless': True, 'headless_ready': True, 'launcher_pid': 4242}
+        with patch.object(ctrl, '_live_state', return_value=('running', run_status, 4242)):
+            vm_view2 = ctrl.state()['vms'][0]
+            self.assertIs(vm_view2['headless_effective'], True)
+            self.assertIs(vm_view2['headless_ready'], True)
+            for blocked_act in ('open-vnc', 'copy-vnc-password', 'reveal-vnc-password'):
+                with self.assertRaises(debian_engine.DebianControllerError) as ctx:
+                    ctrl.action('hl-vm', {'action': blocked_act})
+                self.assertEqual((ctx.exception.code, ctx.exception.status), ('headless_mode_no_desktop', 409))
+
+        # Outdated launcher without --headless must fail closed (launcher_outdated, 409).
+        stale_src = self.state_dir / 'stale-src'
+        stale_src.mkdir()
+        (stale_src / 'debian_launcher.py').write_text('def run_vm(): pass\n', encoding='utf-8')
+        ctrl.source_dir = stale_src
+        with patch.object(artifacts, 'golden_status', return_value={
+            'gvproxy_ready': True, 'mihomo_ready': True, 'golden_ready': True, 'helper_ready': True,
+        }), patch.object(ctrl, '_live_state', return_value=('stopped', {}, None)):
+            with self.assertRaises(debian_engine.DebianControllerError) as ctx_old:
+                ctrl.action('hl-vm', {'action': 'start', 'network_mode': 'offline', 'headless': True})
+        self.assertEqual((ctx_old.exception.code, ctx_old.exception.status), ('launcher_outdated', 409))
+
+
 if __name__ == '__main__':
     unittest.main()

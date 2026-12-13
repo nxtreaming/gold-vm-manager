@@ -41,7 +41,7 @@ test('static audit: zero hostLabel references, zero inline handlers in index.htm
   assert.doesNotMatch(INDEX_HTML, /\bon[a-z]+\s*=/i, 'index.html must not contain inline on*= handlers');
 });
 
-function createFakeDomHarness({ hostPlatform = null, enginePlatform = 'macos', buildStatus = null, templateFeatures = null, staleHelperBinary = false, goldenOperation = null } = {}) {
+function createFakeDomHarness({ hostPlatform = null, enginePlatform = 'macos', buildStatus = null, templateFeatures = null, staleHelperBinary = false, goldenOperation = null, vms = null } = {}) {
   class FakeClassList {
     constructor(el) { this.el = el; this.set = new Set(); }
     add(...xs) { xs.forEach((x) => x && this.set.add(x)); this.el.className = [...this.set].join(' '); }
@@ -197,7 +197,7 @@ function createFakeDomHarness({ hostPlatform = null, enginePlatform = 'macos', b
     },
     golden_operation: goldenOperation,
     golden_build: buildStatus,
-    vms: [{
+    vms: Array.isArray(vms) ? vms : [{
       id: 'vm_test_1',
       name: 'demo-deb',
       state: 'stopped',
@@ -505,4 +505,59 @@ test('PLAN_006 T-16: debian VPN modal supports AnyTLS protocol selection, visibi
   });
   assert.equal('tls' in submitted, false);
   assert.equal('network' in submitted, false);
+});
+
+test('G07: Headless background VM UI displays honest copy, hides desktop/password actions, and labels clipboard non-applicable', async () => {
+  const vmStopped = {
+    name: 'dev-hl', state: 'stopped', cpu: 2, memory_gib: 4, disk_gib: 16, allocated_mib: 512,
+    vpn_configured: false, clipboard_enabled: true, clipboard_applicable: true,
+    headless_effective: false, network: { mode: 'offline', runtime_mode: null }, shares: [],
+  };
+  const h = createFakeDomHarness({
+    hostPlatform: 'macos',
+    enginePlatform: 'macos',
+    vms: [vmStopped],
+  });
+  await flushMicrotasks(10);
+
+  // Stopped menu offers headless launch opening confirmation modal with non-interactive wording.
+  const menuItems = h.body.querySelectorAll('.debian-menu-item');
+  const hlBtn = menuItems.find((b) => b.textContent.includes('无桌面后台启动'));
+  assert.ok(hlBtn, 'Stopped VM menu must offer headless background launch');
+  hlBtn.click();
+  await flushMicrotasks(6);
+
+  const modal = h.body.querySelector('.debian-modal');
+  assert.ok(modal, 'Headless confirm modal must appear');
+  assert.match(modal.textContent, /不启动桌面|无法交互输入命令/);
+  assert.match(modal.textContent, /\/home\/golduser\/\.config\/gold-headless\/autostart/);
+  const submitBtn = modal.querySelectorAll('button').find((b) => b.textContent.includes('离线无桌面启动'));
+  assert.ok(submitBtn);
+  const modalForm = modal.children[0];
+  await modalForm.listeners.submit[0]({ preventDefault() {} });
+  await flushMicrotasks(8);
+
+  const startReq = h.requests.find((r) => r.url.endsWith('/api/debian/vms/dev-hl/action'));
+  assert.ok(startReq, 'Must POST /action on headless start confirm');
+  assert.deepEqual(startReq.body, { action: 'start', network_mode: 'offline', headless: true });
+
+  // Running headless VM shows headless chip, non-applicable clipboard text, no password line, and no 打开桌面 button.
+  const hRun = createFakeDomHarness({
+    hostPlatform: 'macos',
+    enginePlatform: 'macos',
+    vms: [{
+      name: 'dev-hl', state: 'running', cpu: 2, memory_gib: 4, disk_gib: 16, allocated_mib: 512,
+      vpn_configured: true, headless_effective: true, headless_ready: true, vnc_ready: false,
+      clipboard_enabled: false, clipboard_applicable: false, clipboard_effective: null, clipboard_guest_enforced: null,
+      network: { mode: 'protected', runtime_mode: 'protected' }, shares: [],
+    }],
+  });
+  await flushMicrotasks(10);
+  const cardText = hRun.body.textContent;
+  assert.match(cardText, /运行中 · 无桌面后台（不可交互）/);
+  assert.match(cardText, /剪贴板：无桌面后台模式未启用/);
+  assert.equal(cardText.includes('客机侧强制状态未知'), false);
+  const allBtns = hRun.body.querySelectorAll('button');
+  assert.equal(allBtns.some((b) => b.textContent === '打开桌面'), false);
+  assert.equal(allBtns.some((b) => b.textContent === '显示密码'), false);
 });

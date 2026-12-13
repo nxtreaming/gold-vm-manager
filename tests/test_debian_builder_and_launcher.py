@@ -1432,5 +1432,343 @@ class TestBuildTimeoutCliAndPrecedence(unittest.TestCase):
             shutil.rmtree(tmp, ignore_errors=True)
 
 
+class PLAN010HeadlessBootAndSecretsTests(unittest.TestCase):
+    """G07: Verify headless boot scripts, hook security boundaries, hvc0 root lock, and dual-platform launcher invariants."""
+
+    def test_headless_boot_scripts_both_transports_enforce_security_and_bash_syntax(self):
+        for transport in ('virtiofs', 'qemu-iso-davfs'):
+            script = debian_launcher._build_guest_boot_script(
+                network_mode='protected',
+                share_mounts=[('gvm-s0', 'work', False)],
+                clipboard_enabled=False,
+                share_transport=transport,
+                share_port=18080 if transport == 'qemu-iso-davfs' else None,
+                secrets_nonce='a' * 32,
+                ready_nonce='b' * 32,
+                headless=True,
+            )
+            self.assertTrue(script.startswith('#!/usr/bin/env bash\n'))
+            self.assertNotIn('set -x', script)
+            self.assertIn('GVM_SECRETS_CONSUMED=' + 'a' * 32, script)
+            self.assertIn('GVM_HEADLESS_READY=' + 'b' * 32, script)
+            self.assertNotIn('Xtigervnc :1', script)
+            self.assertNotIn('claude-desktop', script)
+            self.assertNotIn('vncpasswd', script)
+            self.assertNotIn('ime_packages', script)
+            self.assertIn('/run/gold-headless.env', script)
+            self.assertIn('realpath -e -- "$HOOK"', script)
+            self.assertIn("stat -Lc '%d' /home", script)
+            self.assertIn('/mnt/*', script)
+            self.assertIn('runuser -u golduser -- /usr/bin/setsid -f', script)
+            self.assertIn('exec >>"/home/golduser/.local/state/gold-headless/autostart.log" 2>&1 </dev/null', script)
+            # Zero root writes inside /home/golduser outside the dropped-privilege subshell.
+            sub_start = script.index('runuser -u golduser')
+            root_part = script[:sub_start]
+            for dangerous in ('mkdir -p "/home/golduser', '> /home/golduser', '>>/home/golduser', 'chown golduser', 'chmod 0700 /home/golduser', 'touch /home/golduser'):
+                self.assertNotIn(dangerous, root_part)
+            self.assertNotIn('/mnt/shared/work/', script.split('mount -t', 1)[-1])
+            if transport == 'virtiofs':
+                self.assertIn('chmod 0600 /dev/hvc0', script)
+            # Syntax-check via bash -n when bash is available on host.
+            bash_bin = shutil.which('bash')
+            if bash_bin:
+                res = subprocess.run([bash_bin, '-n'], input=script.encode('utf-8'), capture_output=True)
+                self.assertEqual(res.returncode, 0, res.stderr.decode('utf-8', 'replace'))
+
+    def test_desktop_boot_script_removes_golduser_serial_writes_and_build_seed_is_0700(self):
+        script = debian_launcher._build_guest_boot_script(
+            network_mode='offline',
+            share_mounts=[],
+            clipboard_enabled=False,
+            share_transport='virtiofs',
+            secrets_nonce='c' * 32,
+            ready_nonce='d' * 32,
+            headless=False,
+        )
+        self.assertIn('chmod 0600 /dev/hvc0', script)
+        su_start = script.index("su - golduser -c '")
+        su_end = script.index("\n# Root-side one-shot clipboard state forwarder", su_start)
+        golduser_block = script[su_start:su_end]
+        self.assertNotIn('/dev/hvc0', golduser_block)
+        self.assertIn('GOLD_CLIPBOARD_ENFORCED', script[su_end:])
+        self.assertIn('GVM_SECRETS_CONSUMED=' + 'c' * 32, script)
+
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            seed_iso = work / 'seed.iso'
+            captured = {}
+
+            def fake_write_iso(iso_path, vol_id, files):
+                captured['user_data'] = files['user-data'].decode('utf-8')
+                iso_path.write_bytes(b'ISO')
+
+            with patch.object(debian_launcher.iso9660_builder, 'write_iso_file', side_effect=fake_write_iso), \
+                 patch.object(debian_launcher.pcompat, 'IS_WINDOWS', True):
+                debian_launcher.build_seed_iso(
+                    seed_iso, work_root=work, instance_id='i-1', hostname='h-1', boot_script='echo ok\n',
+                )
+            self.assertIn("permissions: '0700'", captured['user_data'])
+            self.assertNotIn('0755', captured['user_data'])
+
+    def test_macos_headless_run_vm_receipt_wipes_secrets_without_vnc_or_port_checks(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            state_dir = root / 'state'
+            vm_id = '99887766' + 'c' * 24
+            vdir = dreg.vm_dir(state_dir, vm_id)
+            for d in (artifacts.debian_root(state_dir), dreg.vms_root(state_dir), vdir):
+                d.mkdir(mode=0o700, parents=True, exist_ok=True)
+                d.chmod(0o700)
+            managed_registry.write_private(vdir / 'config.json', {
+                'vm_id': vm_id, 'name': 'hl-vm', 'engine': 'debian-vz', 'os': 'debian-13-arm64',
+                'cpus': 2, 'memory_gib': 4, 'disk_gib': 16.0, 'mac': '52:54:00:77:88:99',
+                'vnc_port': 5919, 'vpn_configured': True, 'created_at': '2026-12-01T00:00:00+00:00',
+            })
+            (vdir / 'disk.raw').write_bytes(b'')
+            (vdir / 'efi-vars.bin').write_bytes(b'EFI')
+            managed_registry.write_private(vdir / 'vnc-secret.json', {'version': 1, 'password': 'pw-must-not-stage'})
+            managed_registry.write_private(vdir / 'shares.json', {'version': 1, 'shares': []})
+            managed_registry.write_private(vdir / 'vpn-bundle.json', {
+                'version': 1,
+                'endpoints': [['tcp', '1.2.3.4', 443]],
+                'mihomo_config': {'proxies': [{'name': 'proxy-1', 'type': 'trojan'}]},
+            })
+            fake_helper = root / 'GoldDebianVM'
+            fake_helper.write_bytes(b'BIN')
+            fake_helper.chmod(0o700)
+            fake_gv = root / 'gvproxy'
+            fake_gv.write_bytes(b'GV')
+            fake_gv.chmod(0o700)
+            fake_mihomo = root / 'mihomo'
+            fake_mihomo.write_bytes(b'MIHOMO')
+            fake_mihomo.chmod(0o700)
+
+            seen = {'secrets_nonces': [], 'ready_nonces': [], 'gv_yamls': []}
+
+            def fake_build_boot(*args, **kwargs):
+                seen['secrets_nonces'].append(kwargs.get('secrets_nonce'))
+                seen['ready_nonces'].append(kwargs.get('ready_nonce'))
+                return '#!/usr/bin/env bash\n'
+
+            class _HLBackend:
+                pid = 6161
+                returncode = None
+                def poll(self): return None
+                def send_signal(self, _s): self.returncode = 0
+                def wait(self, timeout=None): return 0
+                def kill(self): self.returncode = -9
+
+            class _HLChild:
+                pid = 6262
+                returncode = None
+                def __init__(self, ready_path: Path, serial_log: Path):
+                    self.ready_path = ready_path
+                    self.serial_log = serial_log
+                    self.polls = 0
+                def poll(self):
+                    self.polls += 1
+                    if self.polls == 1:
+                        self.ready_path.write_text('READY\n', encoding='utf-8')
+                    elif self.polls == 3 and seen['secrets_nonces'] and seen['ready_nonces']:
+                        self.serial_log.write_text(
+                            f"GVM_SECRETS_CONSUMED={seen['secrets_nonces'][0]}\n"
+                            f"GVM_HEADLESS_HOOK=absent\n"
+                            f"GVM_HEADLESS_READY={seen['ready_nonces'][0]}\n",
+                            encoding='utf-8',
+                        )
+                    return self.returncode
+                def send_signal(self, sig):
+                    if sig == signal.SIGUSR2:
+                        self.returncode = 0
+                def wait(self, timeout=None): return 0
+                def kill(self): self.returncode = -9
+
+            class _DummySock:
+                def __init__(self): self._rfd, self._wfd = os.pipe()
+                def bind(self, _p): pass
+                def connect(self, _p): pass
+                def setsockopt(self, *a): pass
+                def send(self, b): return len(b)
+                def setblocking(self, flag): os.set_blocking(self._rfd, flag)
+                def fileno(self): return self._rfd
+                def recvmsg(self, _n): raise BlockingIOError
+                def close(self):
+                    for fd in (self._rfd, self._wfd):
+                        try: os.close(fd)
+                        except OSError: pass
+
+            def fake_popen(cmd, **kw):
+                cmd_s = [str(c) for c in cmd]
+                if any('gvproxy' in c for c in cmd_s):
+                    cfg_p = Path(cmd_s[cmd_s.index('--config') + 1])
+                    seen['gv_yamls'].append(cfg_p.read_text(encoding='utf-8'))
+                    sock_arg = cmd_s[cmd_s.index('--listen-vfkit') + 1].replace('unixgram://', '')
+                    Path(sock_arg).touch()
+                    return _HLBackend()
+                seen['helper_cmd'] = cmd_s
+                ready_p = Path(cmd_s[cmd_s.index('--ready-file') + 1])
+                serial_p = Path(cmd_s[cmd_s.index('--serial-log') + 1])
+                return _HLChild(ready_p, serial_p)
+
+            real_build = debian_launcher._build_guest_boot_script
+            with patch.object(artifacts, 'ensure_helper_binary', return_value=fake_helper), \
+                 patch.object(artifacts, 'ensure_debian_gvproxy', return_value=fake_gv), \
+                 patch.object(artifacts, 'ensure_mihomo_linux', return_value=fake_mihomo), \
+                 patch.object(artifacts, 'short_socket_dir', side_effect=lambda p='gl-': Path(tempfile.mkdtemp(prefix=p, dir=str(root)))), \
+                 patch.object(debian_launcher, 'build_seed_iso', side_effect=lambda iso, **kw: iso.write_bytes(b'ISO')), \
+                 patch.object(debian_launcher, '_build_guest_boot_script', side_effect=lambda **kw: (seen['secrets_nonces'].append(kw['secrets_nonce']), seen['ready_nonces'].append(kw['ready_nonce']), real_build(**kw))[2]), \
+                 patch.object(debian_launcher.subprocess, 'Popen', side_effect=fake_popen), \
+                 patch.object(debian_launcher.socket, 'socket', side_effect=lambda *a, **kw: _DummySock()), \
+                 patch.object(debian_launcher, '_check_gvproxy_vnc_listener', side_effect=AssertionError('must skip VNC port check in headless mode')), \
+                 patch.object(debian_launcher.pcompat, 'IS_WINDOWS', False):
+                rc = debian_launcher.run_vm(
+                    state_dir=state_dir,
+                    source_dir=ROOT,
+                    vm_id=vm_id,
+                    network_mode='protected',
+                    self_test=True,
+                    headless=True,
+                )
+            self.assertEqual(rc, 0)
+            self.assertEqual(len(seen['secrets_nonces']), 1)
+            self.assertEqual(len(seen['ready_nonces']), 1)
+            self.assertNotEqual(seen['secrets_nonces'][0], seen['ready_nonces'][0])
+            self.assertNotIn('forwards:', seen['gv_yamls'][0])
+            self.assertFalse(any('gvm-vnc:' in c for c in seen['helper_cmd']))
+            st = managed_registry.read_private(vdir / 'status.json')
+            self.assertIs(st['headless'], True)
+            self.assertIs(st['headless_ready'], True)
+            self.assertIsNone(st['vnc_port'])
+            self.assertIs(st['vnc_ready'], False)
+
+    def test_macos_desktop_receipt_before_vnc_ready_wipes_idempotently_and_no_120s_wipe(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            state_dir = root / 'state'
+            vm_id = '11223344' + 'd' * 24
+            vdir = dreg.vm_dir(state_dir, vm_id)
+            for d in (artifacts.debian_root(state_dir), dreg.vms_root(state_dir), vdir):
+                d.mkdir(mode=0o700, parents=True, exist_ok=True)
+                d.chmod(0o700)
+            managed_registry.write_private(vdir / 'config.json', {
+                'vm_id': vm_id, 'name': 'desk-rcpt', 'engine': 'debian-vz', 'os': 'debian-13-arm64',
+                'cpus': 2, 'memory_gib': 4, 'disk_gib': 16.0, 'mac': '52:54:00:aa:bb:cc',
+                'vnc_port': 5920, 'vpn_configured': True, 'created_at': '2026-12-01T00:00:00+00:00',
+            })
+            (vdir / 'disk.raw').write_bytes(b'')
+            (vdir / 'efi-vars.bin').write_bytes(b'EFI')
+            managed_registry.write_private(vdir / 'vnc-secret.json', {'version': 1, 'password': 'pw-desktop'})
+            managed_registry.write_private(vdir / 'shares.json', {'version': 1, 'shares': []})
+            managed_registry.write_private(vdir / 'vpn-bundle.json', {
+                'version': 1,
+                'endpoints': [['tcp', '1.2.3.4', 443]],
+                'mihomo_config': {'proxies': [{'name': 'proxy-1', 'type': 'trojan'}]},
+            })
+            fake_helper = root / 'GoldDebianVM-r'
+            fake_helper.write_bytes(b'BIN')
+            fake_helper.chmod(0o700)
+            fake_gv = root / 'gvproxy-r'
+            fake_gv.write_bytes(b'GV')
+            fake_gv.chmod(0o700)
+            fake_mihomo = root / 'mihomo-r'
+            fake_mihomo.write_bytes(b'MIHOMO')
+            fake_mihomo.chmod(0o700)
+
+            seen = {'nonces': [], 'cleanup_calls': 0, 'vnc_banner_ready': False}
+
+            class _B:
+                pid = 7171
+                returncode = None
+                def poll(self): return None
+                def send_signal(self, _s): self.returncode = 0
+                def wait(self, timeout=None): return 0
+                def kill(self): self.returncode = -9
+
+            class _C:
+                pid = 7272
+                returncode = None
+                def __init__(self, rp: Path, sl: Path):
+                    self.rp, self.sl, self.polls = rp, sl, 0
+                def poll(self):
+                    self.polls += 1
+                    if self.polls == 1:
+                        self.rp.write_text('READY\n', encoding='utf-8')
+                    elif self.polls == 2:
+                        self.sl.write_text(f"GVM_SECRETS_CONSUMED={seen['nonces'][0]}\n", encoding='utf-8')
+                    elif self.polls >= 5:
+                        seen['vnc_banner_ready'] = True
+                    return self.returncode
+                def send_signal(self, s):
+                    if s == signal.SIGUSR2:
+                        self.returncode = 0
+                def wait(self, timeout=None): return 0
+                def kill(self): self.returncode = -9
+
+            class _DummySock:
+                def __init__(self): self._rfd, self._wfd = os.pipe()
+                def bind(self, _p): pass
+                def connect(self, _p): pass
+                def setsockopt(self, *a): pass
+                def send(self, b): return len(b)
+                def setblocking(self, flag): os.set_blocking(self._rfd, flag)
+                def fileno(self): return self._rfd
+                def recvmsg(self, _n): raise BlockingIOError
+                def close(self):
+                    for fd in (self._rfd, self._wfd):
+                        try: os.close(fd)
+                        except OSError: pass
+
+            def fake_popen(cmd, **kw):
+                cmd_s = [str(c) for c in cmd]
+                if any('gvproxy' in c for c in cmd_s):
+                    Path(cmd_s[cmd_s.index('--listen-vfkit') + 1].replace('unixgram://', '')).touch()
+                    return _B()
+                return _C(Path(cmd_s[cmd_s.index('--ready-file') + 1]), Path(cmd_s[cmd_s.index('--serial-log') + 1]))
+
+            real_clean = debian_launcher._cleanup_stage_secrets
+            real_build = debian_launcher._build_guest_boot_script
+
+            def count_clean(paths):
+                seen['cleanup_calls'] += 1
+                return real_clean(paths)
+
+            with patch.object(artifacts, 'ensure_helper_binary', return_value=fake_helper), \
+                 patch.object(artifacts, 'ensure_debian_gvproxy', return_value=fake_gv), \
+                 patch.object(artifacts, 'ensure_mihomo_linux', return_value=fake_mihomo), \
+                 patch.object(artifacts, 'short_socket_dir', side_effect=lambda p='gl-': Path(tempfile.mkdtemp(prefix=p, dir=str(root)))), \
+                 patch.object(debian_launcher, 'build_seed_iso', side_effect=lambda iso, **kw: iso.write_bytes(b'ISO')), \
+                 patch.object(debian_launcher, '_build_guest_boot_script', side_effect=lambda **kw: (seen['nonces'].append(kw['secrets_nonce']), real_build(**kw))[1]), \
+                 patch.object(debian_launcher, '_cleanup_stage_secrets', side_effect=count_clean), \
+                 patch.object(debian_launcher.subprocess, 'Popen', side_effect=fake_popen), \
+                 patch.object(debian_launcher.socket, 'socket', side_effect=lambda *a, **kw: _DummySock()), \
+                 patch.object(debian_launcher, '_probe_rfb', side_effect=lambda *a, **k: 'RFB 003.008' if seen['vnc_banner_ready'] else None), \
+                 patch.object(debian_launcher, '_check_gvproxy_vnc_listener', return_value='owned'), \
+                 patch.object(debian_launcher.pcompat, 'IS_WINDOWS', False):
+                rc = debian_launcher.run_vm(
+                    state_dir=state_dir, source_dir=ROOT, vm_id=vm_id,
+                    network_mode='protected', self_test=True, headless=False,
+                )
+            self.assertEqual(rc, 0)
+            self.assertGreaterEqual(seen['cleanup_calls'], 3)
+
+    def test_qemu_cmd_omits_secrets_cdrom_when_headless_offline_and_no_shares(self):
+        cmd_hl = debian_launcher.build_qemu_vm_command(
+            qemu_bin=Path('qemu.exe'),
+            ovmf_code=Path('OVMF_CODE.fd'),
+            efi_vars=Path('efi.fd'),
+            disk_path=Path('disk.qcow2'),
+            disk_format='qcow2',
+            seed_iso=Path('seed.iso'),
+            secrets_iso=None,
+            mac='52:54:00:11:22:33',
+            cpus=2,
+            memory_mib=2048,
+            relay_port=15000,
+            qmp_port=15001,
+            serial_log=Path('serial.log'),
+        )
+        self.assertFalse(any('dev-secrets' in arg or 'cd-secrets' in arg for arg in cmd_hl))
+
+
 if __name__ == '__main__':
     unittest.main()

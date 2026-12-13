@@ -75,6 +75,18 @@ def _effective_clipboard(status: dict, is_active: bool) -> bool | None:
     return val2 if type(val2) is bool else None
 
 
+def _is_status_headless(status: dict | None, is_active: bool, operation: dict | None = None) -> bool:
+    if not is_active:
+        return False
+    if isinstance(status, dict):
+        raw = status.get('headless')
+        if type(raw) is bool:
+            return raw
+    if isinstance(operation, dict) and type(operation.get('headless')) is bool:
+        return bool(operation['headless'])
+    return False
+
+
 def _wipe_vnc_pass_file(path: Path) -> None:
     try:
         if path.is_file() and not pcompat.is_reparse_or_symlink(path):
@@ -862,11 +874,14 @@ class DebianController:
                 elif not last_err and vm_state == 'unknown':
                     last_err = '虚拟机运行锁或进程状态异常，已锁定删除与修改操作，请先核查进程'
 
+                op = self.operations.get(name)
+                headless_eff = _is_status_headless(status, is_active, op)
+                clipboard_applicable = not headless_eff
                 clip_cfg = entry.get('clipboard_enabled', True) is not False
-                clip_eff = _effective_clipboard(status, is_active)
+                clip_eff = _effective_clipboard(status, is_active) if clipboard_applicable else None
                 raw_enforced = status.get('clipboard_guest_enforced')
                 clip_guest_enforced = (
-                    raw_enforced if (is_active and type(raw_enforced) is bool) else None
+                    raw_enforced if (is_active and clipboard_applicable and type(raw_enforced) is bool) else None
                 )
                 vms.append({
                     'id': name,
@@ -875,15 +890,18 @@ class DebianController:
                     'engine': entry.get('engine', artifacts.active_engine_name()),
                     'os': entry.get('os', artifacts.active_guest_os()),
                     'state': vm_state,
+                    'headless_effective': headless_eff,
+                    'headless_ready': bool(vm_state == 'running' and headless_eff and status.get('headless_ready')),
                     'cpu': entry['cpus'],
                     'memory_gib': entry['memory_gib'],
                     'disk_gib': logical_gib or entry.get('disk_gib', 16.0),
                     'allocated_mib': allocated_mib,
-                    'vnc_port': entry['vnc_port'],
-                    'vnc_ready': bool(vm_state == 'running' and status.get('vnc_ready')),
+                    'vnc_port': None if headless_eff else entry['vnc_port'],
+                    'vnc_ready': False if headless_eff else bool(vm_state == 'running' and status.get('vnc_ready')),
                     'vpn_configured': bool(entry.get('vpn_configured')),
                     'vpn_summary': vpn_summary,
                     'clipboard_enabled': clip_cfg,
+                    'clipboard_applicable': clipboard_applicable,
                     'clipboard_effective': clip_eff,
                     'clipboard_guest_enforced': clip_guest_enforced,
                     'clipboard_locked': False,
@@ -1392,8 +1410,9 @@ class DebianController:
             with self.lock:
                 self.operations.pop(name, None)
         is_active = vm_state in ('starting', 'running', 'stopping')
+        headless_eff = _is_status_headless(status, is_active)
         restart_required = is_active
-        clip_eff = _effective_clipboard(status, is_active)
+        clip_eff = _effective_clipboard(status, is_active) if not headless_eff else None
         msg = (
             '双向剪贴板已设为开机默认开启；当前运行中的虚拟机需重启后生效' if (enabled and restart_required)
             else '双向剪贴板已设为开机默认开启，下次启动自动生效' if enabled
@@ -1575,11 +1594,17 @@ class DebianController:
         return {'ok': True, 'message': '已安全回收孤儿虚拟机进程并清理临时运行目录'}
 
     def action(self, name: str, payload: dict) -> dict:
-        if type(payload) is not dict or set(payload) - {'action', 'confirm_name', 'network_mode'}:
+        if type(payload) is not dict or set(payload) - {'action', 'confirm_name', 'network_mode', 'headless'}:
             raise DebianControllerError('操作请求格式错误')
         act = payload.get('action')
         if act not in ('start', 'shutdown', 'force-stop', 'recover', 'open-vnc', 'copy-vnc-password', 'reveal-vnc-password'):
             raise DebianControllerError('不支持此 Debian VM 操作')
+        if 'headless' in payload:
+            if act != 'start':
+                raise DebianControllerError('仅启动操作支持 headless 参数')
+            if type(payload.get('headless')) is not bool:
+                raise DebianControllerError('headless 参数必须是布尔值')
+        requested_headless = bool(payload.get('headless', False))
         if act == 'force-stop' and payload.get('confirm_name') != name:
             raise DebianControllerError('请在确认对话框中确认强制停止该虚拟机', 'confirmation_required', 400)
         if act == 'recover' and 'confirm_name' in payload and payload.get('confirm_name') != name:
@@ -1591,8 +1616,11 @@ class DebianController:
         with self.lock:
             entry = self._require_entry(name)
             vm_id = entry['vm_id']
-            if name in self.operations:
-                if act == 'open-vnc' and self.operations[name].get('action') == 'open-vnc':
+            cur_op = self.operations.get(name)
+            if cur_op is not None:
+                if act in ('open-vnc', 'copy-vnc-password', 'reveal-vnc-password') and cur_op.get('headless'):
+                    raise DebianControllerError('此虚拟机当前以无桌面后台模式运行，未启动图形桌面', 'headless_mode_no_desktop', 409)
+                if act == 'open-vnc' and cur_op.get('action') == 'open-vnc':
                     return {'ok': True, 'viewer': 'tigervnc', 'reused': True, 'message': '桌面窗口正在打开，请稍候'}
                 raise DebianControllerError('此 VM 正在执行操作', 'busy', 409)
             vm_state, status, pid = self._live_state(vm_id)
@@ -1613,8 +1641,9 @@ class DebianController:
                     raise DebianControllerError('不支持的网络模式（仅支持 protected 或 offline）')
                 if mode == 'protected' and not entry.get('vpn_configured'):
                     raise DebianControllerError('请先为此虚拟机绑定独立 VPN 节点，或选择离线沙箱模式启动', 'vpn_required', 409)
-                self.operations[name] = {'action': 'start', 'started_at': _now_iso()}
+                self.operations[name] = {'action': 'start', 'headless': requested_headless, 'started_at': _now_iso()}
                 start_mode = mode
+                start_headless = requested_headless
                 vnc_port = int(entry['vnc_port'])
             elif act == 'recover' or (act == 'force-stop' and vm_state == 'orphaned'):
                 if vm_state != 'orphaned':
@@ -1655,15 +1684,21 @@ class DebianController:
                     emit_args = (name, 'force-stop', '已发送强制停止信号（用户明确确认）')
                     result = {'ok': True, 'message': '正在强制停止 Debian 虚拟机'}
             elif act == 'open-vnc':
+                if _is_status_headless(status, vm_state in ('starting', 'running', 'stopping')):
+                    raise DebianControllerError('此虚拟机当前以无桌面后台模式运行，未启动图形桌面', 'headless_mode_no_desktop', 409)
                 if vm_state != 'running':
                     raise DebianControllerError('请先启动虚拟机再打开桌面窗口', 'wrong_state', 409)
                 vnc_port = int(entry['vnc_port'])
                 self.operations[name] = {'action': 'open-vnc', 'started_at': _now_iso()}
             elif act == 'copy-vnc-password':
+                if _is_status_headless(status, vm_state in ('starting', 'running', 'stopping')):
+                    raise DebianControllerError('此虚拟机当前以无桌面后台模式运行，未启动图形桌面', 'headless_mode_no_desktop', 409)
                 if vm_state in ('unknown', 'orphaned'):
                     raise DebianControllerError('虚拟机状态异常，暂时无法复制桌面密码', 'wrong_state', 409)
                 self.operations[name] = {'action': 'copy-vnc-password', 'started_at': _now_iso()}
             elif act == 'reveal-vnc-password':
+                if _is_status_headless(status, vm_state in ('starting', 'running', 'stopping')):
+                    raise DebianControllerError('此虚拟机当前以无桌面后台模式运行，未启动图形桌面', 'headless_mode_no_desktop', 409)
                 if vm_state in ('unknown', 'orphaned'):
                     raise DebianControllerError('虚拟机状态异常，暂时无法查看桌面密码', 'wrong_state', 409)
                 try:
@@ -1687,12 +1722,24 @@ class DebianController:
                     raise DebianControllerError('缺少已校验的 Linux ARM64 Mihomo 核心，请先在准备工具中下载校验', 'mihomo_missing', 409)
 
                 clip_enabled = entry.get('clipboard_enabled', True) is not False
-                self._spawn_launcher(name, vm_id, start_mode, vnc_port, clipboard_enabled=clip_enabled)
-                msg = ('正在启动受保护 Debian 13 虚拟机（独立 Mihomo + DebianPacketPolicy 硬锁出口）'
-                       if start_mode == 'protected'
-                       else '正在以纯离线沙箱模式启动 Debian 13 虚拟机（无外网出口）')
+                self._spawn_launcher(
+                    name,
+                    vm_id,
+                    start_mode,
+                    vnc_port,
+                    clipboard_enabled=clip_enabled,
+                    headless=start_headless,
+                )
+                if start_headless:
+                    msg = ('正在以无桌面后台模式启动 Debian 13 虚拟机（独立 Mihomo + 零入站端口）'
+                           if start_mode == 'protected'
+                           else '正在以离线无桌面后台模式启动 Debian 13 虚拟机（无外网出口 · 零入站端口）')
+                else:
+                    msg = ('正在启动受保护 Debian 13 虚拟机（独立 Mihomo + DebianPacketPolicy 硬锁出口）'
+                           if start_mode == 'protected'
+                           else '正在以纯离线沙箱模式启动 Debian 13 虚拟机（无外网出口）')
                 emit_args = (name, 'start', msg)
-                result = {'ok': True, 'message': msg, 'network_mode': start_mode}
+                result = {'ok': True, 'message': msg, 'network_mode': start_mode, 'headless': start_headless}
             elif act == 'recover' or (act == 'force-stop' and vm_state == 'orphaned'):
                 result = self._recover_orphaned(vm_id, status)
                 emit_args = (name, 'recover', '已安全回收孤儿虚拟机进程并清理临时目录')
@@ -1801,7 +1848,16 @@ class DebianController:
             return result
         raise DebianControllerError('未知操作')
 
-    def _spawn_launcher(self, name: str, vm_id: str, network_mode: str, vnc_port: int, *, clipboard_enabled: bool = True) -> None:
+    def _spawn_launcher(
+        self,
+        name: str,
+        vm_id: str,
+        network_mode: str,
+        vnc_port: int,
+        *,
+        clipboard_enabled: bool = True,
+        headless: bool = False,
+    ) -> None:
         vdir = dreg.vm_dir(self.state_dir, vm_id)
         # Validate launcher and prepare log file BEFORE writing starting reservation!
         launcher = registry.safe_path(self.source_dir / 'debian_launcher.py', must_exist=True)
@@ -1811,24 +1867,27 @@ class DebianController:
         if logfile.is_symlink():
             raise DebianControllerError('启动日志路径异常', 'unsafe_log', 500)
         env = pcompat.clean_subprocess_env()
-        launcher_supports_no_clip = False
-        if not clipboard_enabled:
-            try:
-                launcher_supports_no_clip = '--no-clipboard' in launcher.read_text(encoding='utf-8', errors='ignore')
-            except OSError:
-                launcher_supports_no_clip = False
+        try:
+            launcher_source = launcher.read_text(encoding='utf-8', errors='ignore')
+        except OSError:
+            launcher_source = ''
+        if headless and '--headless' not in launcher_source:
+            raise DebianControllerError('当前内置启动器版本不支持无桌面后台运行模式', 'launcher_outdated', 409)
+        launcher_supports_no_clip = (not clipboard_enabled) and ('--no-clipboard' in launcher_source)
         status_reservation = {
             'version': 1,
             'vm_id': vm_id,
             'state': 'starting',
             'network_mode': network_mode,
             'network_protected': True,
-            'clipboard_enabled': bool(clipboard_enabled) if (clipboard_enabled or launcher_supports_no_clip) else None,
+            'headless': bool(headless),
+            'clipboard_enabled': (None if headless else (bool(clipboard_enabled) if (clipboard_enabled or launcher_supports_no_clip) else None)),
             'launcher_pid': None,
             'vm_pid': None,
             'gvproxy_pid': None,
-            'vnc_port': vnc_port,
+            'vnc_port': None if headless else vnc_port,
             'vnc_ready': False,
+            'headless_ready': False,
             'started_unix': time.time(),
             'active_shares': [],
             'packet_stats': {},
@@ -1840,6 +1899,8 @@ class DebianController:
             '--vm-id', vm_id,
             '--network-mode', network_mode,
         ]
+        if headless:
+            argv.append('--headless')
         # Default-on omits flag for backward compatibility with older launcher copies; only explicit off passes --no-clipboard if supported.
         if not clipboard_enabled and launcher_supports_no_clip:
             argv.append('--no-clipboard')

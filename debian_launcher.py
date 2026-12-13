@@ -372,6 +372,8 @@ def _build_guest_boot_script(
     share_transport: str = 'virtiofs',
     share_port: int | None = None,
     secrets_nonce: str = '',
+    ready_nonce: str = '',
+    headless: bool = False,
 ) -> str:
     """Return a secret-free bash boot script injected via cloud-init seed ISO.
 
@@ -380,10 +382,14 @@ def _build_guest_boot_script(
       VirtioFS shares (`gvm-vnc`, `gvm-vpn`) and are unmounted immediately.
     - On Windows QEMU (`qemu-iso-davfs`): VNC/VPN/share secrets arrive via a separate
       private read-only ISO (`LABEL=GVMSECRETS`), consumed, unmounted immediately,
-      and ejected via QMP once VNC is ready.
+      and ejected via QMP once consumed or VNC is ready.
     """
     clip_flag = '1' if clipboard_enabled else '0'
     serial_dev = '/dev/ttyS0' if share_transport == 'qemu-iso-davfs' else '/dev/hvc0'
+    secrets_nonce_line = (
+        f'([ -w {serial_dev} ] && echo "GVM_SECRETS_CONSUMED={secrets_nonce}" > {serial_dev}) || true\n'
+        if secrets_nonce else ''
+    )
     if share_transport == 'virtiofs':
         mount_lines = ['mkdir -p /mnt/shared']
         for tag, name, read_only in share_mounts:
@@ -395,7 +401,11 @@ def _build_guest_boot_script(
                 f'mkdir -p {q_dest} && mount -t virtiofs -o {opts} {q_tag} {q_dest} 2>/dev/null || true'
             )
         mount_block = '\n'.join(mount_lines)
-        secret_preamble = ''
+        secret_preamble = (
+            '# Keep /dev/hvc0 root-only (never chmod 0666) so unprivileged golduser cannot flood serial.log or spoof markers.\n'
+            'chown root:root /dev/hvc0 2>/dev/null || true\n'
+            'chmod 0600 /dev/hvc0 2>/dev/null || true'
+        )
         vpn_source_block = """# Start per-VM Mihomo core from read-only VirtioFS share gvm-vpn
 mkdir -p /run/gold-vpn /etc/mihomo
 chmod 0700 /run/gold-vpn /etc/mihomo
@@ -416,7 +426,11 @@ else
   umount /run/gold-vpn 2>/dev/null || true
   echo "GOLD_MIHOMO_FAILED: missing mihomo binary or config.yaml" > /dev/hvc0 2>/dev/null || true
 fi"""
-        vnc_secret_block = """# Provision VNC-only secret from private 0700 VirtioFS share gvm-vnc and unmount immediately.
+        if headless:
+            vnc_secret_block = ''
+            secret_cleanup = secrets_nonce_line if network_mode == 'protected' else ''
+        else:
+            vnc_secret_block = """# Provision VNC-only secret from private 0700 VirtioFS share gvm-vnc and unmount immediately.
 mkdir -p /run/gold-vnc /home/golduser/.vnc /home/golduser/.config/openbox
 chmod 0700 /run/gold-vnc /home/golduser/.vnc
 mount -t virtiofs -o ro gvm-vnc /run/gold-vnc 2>/dev/null || true
@@ -427,13 +441,20 @@ if [ -f /run/gold-vnc/vnc-pass ]; then
 fi
 umount /run/gold-vnc 2>/dev/null || true
 rmdir /run/gold-vnc 2>/dev/null || true"""
-        secret_cleanup = ''
+            secret_cleanup = secrets_nonce_line
     elif share_transport == 'qemu-iso-davfs':
-        secret_preamble = """# Keep /dev/ttyS0 root-only (never chmod 0666) so unprivileged golduser cannot flood serial.log or spoof markers.
-# Mount private read-only GVMSECRETS ISO once, consume secrets, then unmount.
-mkdir -p /run/gold-secrets /etc/mihomo /home/golduser/.vnc /home/golduser/.config/openbox
-chmod 0700 /run/gold-secrets /etc/mihomo /home/golduser/.vnc
-mount -t iso9660 -o ro LABEL=GVMSECRETS /run/gold-secrets 2>/dev/null || true"""
+        has_qemu_secrets = (not headless) or (network_mode == 'protected') or bool(share_mounts)
+        if has_qemu_secrets:
+            vnc_mkdir = ' /home/golduser/.vnc /home/golduser/.config/openbox' if not headless else ''
+            secret_preamble = (
+                '# Keep /dev/ttyS0 root-only (never chmod 0666) so unprivileged golduser cannot flood serial.log or spoof markers.\n'
+                '# Mount private read-only GVMSECRETS ISO once, consume secrets, then unmount.\n'
+                f'mkdir -p /run/gold-secrets /etc/mihomo{vnc_mkdir}\n'
+                f'chmod 0700 /run/gold-secrets /etc/mihomo{(" /home/golduser/.vnc" if not headless else "")}\n'
+                'mount -t iso9660 -o ro LABEL=GVMSECRETS /run/gold-secrets 2>/dev/null || true'
+            )
+        else:
+            secret_preamble = '# Keep /dev/ttyS0 root-only (never chmod 0666).'
         mount_lines = ['mkdir -p /mnt/shared']
         if share_mounts and share_port is not None:
             mount_lines.append(
@@ -475,33 +496,29 @@ if [ -f /run/gold-secrets/mihomo ] && [ -f /run/gold-secrets/config.yaml ]; then
 else
   echo "GOLD_MIHOMO_FAILED: missing mihomo binary or config.yaml" > /dev/ttyS0 2>/dev/null || true
 fi"""
-        vnc_secret_block = """# Provision VNC-only secret from private GVMSECRETS ISO
+        if headless:
+            vnc_secret_block = ''
+        else:
+            vnc_secret_block = """# Provision VNC-only secret from private GVMSECRETS ISO
 if [ -f /run/gold-secrets/vnc-pass ]; then
   vncpasswd -f < /run/gold-secrets/vnc-pass > /home/golduser/.vnc/passwd
   chown -R golduser:golduser /home/golduser/.vnc /home/golduser/.config
   chmod 0600 /home/golduser/.vnc/passwd
 fi"""
-        nonce_line = (
-            f'([ -w /dev/ttyS0 ] && echo "GVM_SECRETS_CONSUMED={secrets_nonce}" > /dev/ttyS0) || true\n'
-            if secrets_nonce else ''
-        )
+        has_qemu_secrets = (not headless) or (network_mode == 'protected') or bool(share_mounts)
         secret_cleanup = (
             'umount /run/gold-secrets 2>/dev/null || true\n'
             'rmdir /run/gold-secrets 2>/dev/null || true\n'
-            + nonce_line
+            + (secrets_nonce_line if has_qemu_secrets else '')
+            if has_qemu_secrets else ''
         )
     else:
         raise ValueError(f'Unsupported share_transport: {share_transport}')
 
     if network_mode == 'protected':
-        vpn_block = f"""
-{vpn_source_block}
-export http_proxy="http://127.0.0.1:{GUEST_MIHOMO_PORT}"
-export https_proxy="http://127.0.0.1:{GUEST_MIHOMO_PORT}"
-export HTTP_PROXY="$http_proxy"
-export HTTPS_PROXY="$https_proxy"
-export ALL_PROXY="socks5h://127.0.0.1:{GUEST_MIHOMO_PORT}"
-# Older templates acquire the desktop input method through the guest proxy.
+        ime_install_block = ''
+        if not headless:
+            ime_install_block = f"""# Older templates acquire the desktop input method through the guest proxy.
 ime_packages=({' '.join(artifacts.PINYIN_PACKAGES)})
 if ! dpkg-query -W -f='${{db:Status-Status}}\\n' "${{ime_packages[@]}}" 2>/dev/null | grep -xc installed | grep -qx "${{#ime_packages[@]}}"; then
   touch /run/gold-ime-preparing
@@ -513,7 +530,15 @@ if ! dpkg-query -W -f='${{db:Status-Status}}\\n' "${{ime_packages[@]}}" 2>/dev/n
     apt-get "${{apt_opts[@]}}" update && apt-get "${{apt_opts[@]}}" install -y --no-install-recommends "${{ime_packages[@]}}"
   ) >/var/log/gold-ime-install.log 2>&1 &
 fi
-# Detect the public exit through the same explicit proxy the desktop uses.
+"""
+        vpn_block = f"""
+{vpn_source_block}
+export http_proxy="http://127.0.0.1:{GUEST_MIHOMO_PORT}"
+export https_proxy="http://127.0.0.1:{GUEST_MIHOMO_PORT}"
+export HTTP_PROXY="$http_proxy"
+export HTTPS_PROXY="$https_proxy"
+export ALL_PROXY="socks5h://127.0.0.1:{GUEST_MIHOMO_PORT}"
+{ime_install_block}# Detect the public exit through the same explicit proxy the desktop uses.
 # Start independently so a slow geolocation service cannot delay VNC.
 (
   log_console() {{
@@ -584,6 +609,76 @@ WRAP
 chmod 0755 /usr/local/bin/gold-browser
 """
         proxy_exports = ''
+
+    if headless:
+        ready_marker_line = (
+            f'([ -w {serial_dev} ] && echo "GVM_HEADLESS_READY={ready_nonce}" > {serial_dev}) || true\n'
+            if ready_nonce else ''
+        )
+        env_lines = 'GOLD_HEADLESS=1\n'
+        if network_mode == 'protected':
+            env_lines += (
+                f'http_proxy=http://127.0.0.1:{GUEST_MIHOMO_PORT}\n'
+                f'https_proxy=http://127.0.0.1:{GUEST_MIHOMO_PORT}\n'
+                f'HTTP_PROXY=http://127.0.0.1:{GUEST_MIHOMO_PORT}\n'
+                f'HTTPS_PROXY=http://127.0.0.1:{GUEST_MIHOMO_PORT}\n'
+                f'ALL_PROXY=socks5h://127.0.0.1:{GUEST_MIHOMO_PORT}\n'
+            )
+        script = f"""#!/usr/bin/env bash
+set -u
+{secret_preamble}
+{mount_block}
+{vpn_block}
+
+{secret_cleanup}
+pkill -f Xtigervnc 2>/dev/null || true
+install -m 0644 -o root -g root /dev/stdin /run/gold-headless.env <<'HEADLESS_ENV'
+{env_lines.rstrip()}
+HEADLESS_ENV
+# Zero root writes inside /home/golduser: root inspects read-only, log dir and redirection run unprivileged.
+HOOK="/home/golduser/.config/gold-headless/autostart"
+HOOK_PARENT="/home/golduser/.config/gold-headless"
+HOOK_CFG="/home/golduser/.config"
+HOOK_HOME="/home/golduser"
+GOLD_UID="$(id -u golduser 2>/dev/null || echo '')"
+if [ -z "$GOLD_UID" ] || [ -L "$HOOK_HOME" ] || [ -L "$HOOK_CFG" ] || [ -L "$HOOK_PARENT" ] || [ -L "$HOOK" ]; then
+  echo "GVM_HEADLESS_HOOK=rejected" > {serial_dev} 2>/dev/null || true
+elif [ ! -e "$HOOK_HOME" ] || [ ! -e "$HOOK_CFG" ] || [ ! -e "$HOOK_PARENT" ] || [ ! -e "$HOOK" ]; then
+  echo "GVM_HEADLESS_HOOK=absent" > {serial_dev} 2>/dev/null || true
+else
+  CANON_HOOK="$(realpath -e -- "$HOOK" 2>/dev/null || echo '')"
+  HOME_DEV="$(stat -Lc '%d' /home 2>/dev/null || echo h)"
+  HOOK_DEV="$(stat -Lc '%d' "$HOOK" 2>/dev/null || echo x)"
+  _dir_ok() {{
+    [ -d "$1" ] && [ ! -L "$1" ] || return 1
+    _m="$(stat -c '%u:%a' "$1" 2>/dev/null || echo '')"
+    _u="${{_m%%:*}}"; _p="${{_m#*:}}"
+    [ "$_u" = "0" ] || [ "$_u" = "$GOLD_UID" ] || return 1
+    [ $(( (8#$_p) & 8#022 )) -eq 0 ]
+  }}
+  _file_ok() {{
+    [ -f "$HOOK" ] && [ ! -L "$HOOK" ] && [ -x "$HOOK" ] || return 1
+    [ "$CANON_HOOK" = "$HOOK" ] && [ "$HOME_DEV" = "$HOOK_DEV" ] || return 1
+    case "$CANON_HOOK" in /mnt/*) return 1;; esac
+    _m="$(stat -c '%u:%a' "$HOOK" 2>/dev/null || echo '')"
+    _u="${{_m%%:*}}"; _p="${{_m#*:}}"
+    [ "$_u" = "$GOLD_UID" ] && [ $(( (8#$_p) & 8#022 )) -eq 0 ]
+  }}
+  if _dir_ok "$HOOK_HOME" && _dir_ok "$HOOK_CFG" && _dir_ok "$HOOK_PARENT" && _file_ok; then
+    runuser -u golduser -- /usr/bin/setsid -f /bin/sh -c '
+      [ -r /run/gold-headless.env ] && . /run/gold-headless.env
+      umask 077
+      mkdir -p "/home/golduser/.local/state/gold-headless" || exit 0
+      exec >>"/home/golduser/.local/state/gold-headless/autostart.log" 2>&1 </dev/null
+      exec "/home/golduser/.config/gold-headless/autostart"
+    ' </dev/null >/dev/null 2>&1
+    echo "GVM_HEADLESS_HOOK=started" > {serial_dev} 2>/dev/null || true
+  else
+    echo "GVM_HEADLESS_HOOK=rejected" > {serial_dev} 2>/dev/null || true
+  fi
+fi
+{ready_marker_line}"""
+        return script
 
     script = f"""#!/usr/bin/env bash
 set -u
@@ -702,7 +797,6 @@ CONFIG
     XVNC_DEGRADED=1
     if [ "$CLIP_ENABLED" = "0" ]; then
       clip_state disabled_unenforced clipboard_args_rejected none
-      echo "GOLD_CLIPBOARD_UNENFORCED" > {serial_dev} 2>/dev/null || true
     else
       clip_state degraded clipboard_args_rejected "$CLIP_DAEMON"
     fi
@@ -754,10 +848,8 @@ CONFIG
   elif [ "$XVNC_DEGRADED" != "1" ]; then
     if [ -z "$XVNC_CLIP_ARGS" ]; then
       clip_state disabled_unenforced clipboard_args_unprobed none
-      echo "GOLD_CLIPBOARD_UNENFORCED" > {serial_dev} 2>/dev/null || true
     else
       clip_state disabled "" none
-      echo "GOLD_CLIPBOARD_ENFORCED" > {serial_dev} 2>/dev/null || true
     fi
   fi
   tint2 >/tmp/tint2.log 2>&1 &
@@ -767,7 +859,7 @@ CONFIG
     ime_wait=$((ime_wait + 1))
   done
   if [ -e /run/gold-ime-preparing ]; then
-    echo "gold-ime: timed out waiting for IME install after {IME_WAIT_MAX_SECONDS}s" > {serial_dev} 2>/dev/null || true
+    echo "gold-ime: timed out waiting for IME install after {IME_WAIT_MAX_SECONDS}s" >/tmp/gold-ime-session.log 2>&1 || true
   fi
   if command -v fcitx5 >/dev/null; then
     fcitx5 -d >/tmp/gold-ime-session.log 2>&1
@@ -775,20 +867,22 @@ CONFIG
   claude-desktop --no-sandbox --disable-gpu --password-store=basic >/tmp/claude-desk.log 2>&1 &
 ' >/dev/null 2>&1 &
 """
-    if share_transport == 'qemu-iso-davfs' and not clipboard_enabled:
-        script += """# Root-side one-shot clipboard state forwarder (keeps /dev/ttyS0 root-only: P2-1)
+    if not clipboard_enabled:
+        script += f"""# Root-side one-shot clipboard state forwarder (keeps {serial_dev} root-only on both platforms)
 (
-  _cf="/home/golduser/.gold-clipboard/state.json"
+  _gid="$(id -u golduser 2>/dev/null || echo 1000)"
   for _w in $(seq 1 60); do
-    if [ -f "$_cf" ]; then
-      if grep -q '"mode":"disabled_unenforced"' "$_cf" 2>/dev/null; then
-        echo "GOLD_CLIPBOARD_UNENFORCED" > /dev/ttyS0 2>/dev/null || true
-        exit 0
-      elif grep -q '"mode":"disabled"' "$_cf" 2>/dev/null; then
-        echo "GOLD_CLIPBOARD_ENFORCED" > /dev/ttyS0 2>/dev/null || true
-        exit 0
+    for _cf in "/run/user/$_gid/gold-clipboard/state.json" "/home/golduser/.cache/gold-clipboard/state.json" "/home/golduser/.gold-clipboard/state.json"; do
+      if [ -f "$_cf" ]; then
+        if grep -q '"mode":"disabled_unenforced"' "$_cf" 2>/dev/null; then
+          echo "GOLD_CLIPBOARD_UNENFORCED" > {serial_dev} 2>/dev/null || true
+          exit 0
+        elif grep -q '"mode":"disabled"' "$_cf" 2>/dev/null; then
+          echo "GOLD_CLIPBOARD_ENFORCED" > {serial_dev} 2>/dev/null || true
+          exit 0
+        fi
       fi
-    fi
+    done
     sleep 0.5
   done
 ) >/dev/null 2>&1 &
@@ -820,7 +914,7 @@ def build_seed_iso(
         f'{tz_line}'
         'write_files:\n'
         '  - path: /usr/local/bin/gold-start-gui.sh\n'
-        "    permissions: '0755'\n"
+        "    permissions: '0700'\n"
         '    encoding: b64\n'
         f'    content: {b64}\n'
         'runcmd:\n'
@@ -959,7 +1053,7 @@ def build_qemu_vm_command(
     disk_path: Path,
     disk_format: str,
     seed_iso: Path,
-    secrets_iso: Path,
+    secrets_iso: Path | None,
     mac: str,
     cpus: int,
     memory_mib: int,
@@ -1002,33 +1096,55 @@ def build_qemu_vm_command(
         '-drive', f'if=virtio,format={disk_format},file={_qemu_escape(disk_path)}',
         '-drive', f'id=cd-seed,if=none,media=cdrom,readonly=on,format=raw,file={_qemu_escape(seed_iso)}',
         '-device', 'ide-cd,bus=ide.0,id=dev-seed,drive=cd-seed',
-        '-drive', f'id=cd-secrets,if=none,media=cdrom,readonly=on,format=raw,file={_qemu_escape(secrets_iso)}',
-        '-device', 'ide-cd,bus=ide.1,id=dev-secrets,drive=cd-secrets',
+    ]
+    if secrets_iso is not None:
+        cmd.extend([
+            '-drive', f'id=cd-secrets,if=none,media=cdrom,readonly=on,format=raw,file={_qemu_escape(secrets_iso)}',
+            '-device', 'ide-cd,bus=ide.1,id=dev-secrets,drive=cd-secrets',
+        ])
+    cmd.extend([
         '-netdev', f'socket,id=net0,connect=127.0.0.1:{relay_port}',
         '-device', f'virtio-net-pci,netdev=net0,mac={mac}',
         '-device', 'virtio-rng-pci',
         '-chardev', qmp_chardev,
         '-mon', 'chardev=qmp0,mode=control',
         '-serial', f'file:{serial_log}',
-    ]
+    ])
     if start_paused:
         cmd.append('-S')
     return cmd
 
 
-def _offline_policy(guest_mac: str, *, host_share_port: int | None = None) -> debian_policy.DebianPacketPolicy:
-    """First-class zero-egress Debian policy constructed with no external endpoints."""
+def _vm_policy(
+    guest_mac: str,
+    endpoints: Iterable[tuple[str, str, int]] = (),
+    *,
+    offline: bool,
+    host_share_port: int | None = None,
+    headless: bool = False,
+) -> debian_policy.DebianPacketPolicy:
+    """Unified L2/L3/L4 policy factory for Windows QEMU and macOS VZ (desktop and headless)."""
     return debian_policy.DebianPacketPolicy(
         guest_mac,
-        (),
-        vnc_port=GUEST_VNC_PORT,
-        offline=True,
+        endpoints,
+        vnc_port=None if headless else GUEST_VNC_PORT,
+        offline=offline,
         guest_ip=GUEST_IP,
         gateway_ip=GATEWAY_IP,
         gateway_mac=GATEWAY_MAC,
         host_ip=HOST_IP,
         host_share_port=host_share_port,
     )
+
+
+def _offline_policy(
+    guest_mac: str,
+    *,
+    host_share_port: int | None = None,
+    headless: bool = False,
+) -> debian_policy.DebianPacketPolicy:
+    """First-class zero-egress Debian policy constructed with no external endpoints."""
+    return _vm_policy(guest_mac, (), offline=True, host_share_port=host_share_port, headless=headless)
 
 
 def _write_status(vdir: Path, payload: dict) -> None:
@@ -1060,6 +1176,7 @@ def _run_vm_windows_qemu(
     network_mode: str,
     self_test: bool = False,
     clipboard_enabled: bool | None = None,
+    headless: bool = False,
 ) -> int:
     vdir = dreg.vm_dir(state_dir, vm_id)
     registry.safe_path(vdir, must_exist=True)
@@ -1083,6 +1200,7 @@ def _run_vm_windows_qemu(
         'state': 'starting',
         'network_mode': network_mode,
         'network_protected': True,
+        'headless': bool(headless),
         'launcher_pid': os.getpid(),
         'vm_pid': None,
         'gvproxy_pid': None,
@@ -1143,8 +1261,8 @@ def _run_vm_windows_qemu(
                 state_dir=state_dir,
                 expected_backing_generation=str(backing_gen) if backing_gen else None,
             )
-        status['vnc_port'] = vnc_port
-        vnc_password = dreg.read_vnc_password(state_dir, vm_id)
+        status['vnc_port'] = None if headless else vnc_port
+        vnc_password = None if headless else dreg.read_vnc_password(state_dir, vm_id)
 
         configured_shares = dreg.read_debian_shares(state_dir, vm_id)
         enabled_shares = [s for s in configured_shares if s.get('enabled', True)]
@@ -1160,22 +1278,18 @@ def _run_vm_windows_qemu(
                 raise RuntimeError('Protected mode requires validated atomic vpn-bundle.json')
             endpoints = [tuple(ep) for ep in bundle['endpoints']]
             mihomo_cfg = bundle['mihomo_config']
-            policy = debian_policy.DebianPacketPolicy(
+            policy = _vm_policy(
                 mac,
                 endpoints,
-                vnc_port=GUEST_VNC_PORT,
                 offline=False,
-                guest_ip=GUEST_IP,
-                gateway_ip=GATEWAY_IP,
-                gateway_mac=GATEWAY_MAC,
-                host_ip=HOST_IP,
                 host_share_port=share_port,
+                headless=headless,
             )
             mihomo_bin = artifacts.ensure_mihomo_linux(state_dir, allow_download=False, arch='amd64')
         elif network_mode == 'offline':
             mihomo_cfg = None
             mihomo_bin = None
-            policy = _offline_policy(mac, host_share_port=share_port)
+            policy = _offline_policy(mac, host_share_port=share_port, headless=headless)
         else:
             raise RuntimeError('Unsupported network mode: ' + network_mode)
 
@@ -1189,16 +1303,16 @@ def _run_vm_windows_qemu(
             if clipboard_enabled is not None
             else bool(config.get('clipboard_enabled', True))
         )
-        status['clipboard_effective'] = effective_clipboard
-        status['clipboard_guest_enforced'] = True if effective_clipboard else None
+        status['clipboard_effective'] = None if headless else effective_clipboard
+        status['clipboard_guest_enforced'] = None if (headless or not effective_clipboard) else True
         status['active_shares'] = enabled_shares
         status['packet_stats'] = policy.snapshot()
         _write_status(vdir, status)
 
         guest_mounts = [(f'gvm-s{idx}', sh['name'], bool(sh['read_only'])) for idx, sh in enumerate(enabled_shares)]
-        secret_files: dict[str, bytes] = {
-            'vnc-pass': (vnc_password + '\n').encode('utf-8'),
-        }
+        secret_files: dict[str, bytes] = {}
+        if not headless and vnc_password is not None:
+            secret_files['vnc-pass'] = (vnc_password + '\n').encode('utf-8')
         if network_mode == 'protected':
             assert mihomo_bin is not None and mihomo_cfg is not None
             secret_files['mihomo'] = mihomo_bin.read_bytes()
@@ -1209,8 +1323,12 @@ def _run_vm_windows_qemu(
             secret_files['dav-secret'] = (share_server.password + '\n').encode('utf-8')
 
         secrets_nonce = secrets.token_hex(16)
-        secrets_iso = run_dir / 'secrets.iso'
-        iso9660_builder.write_iso_file(secrets_iso, 'GVMSECRETS', secret_files)
+        ready_nonce = secrets.token_hex(16)
+        has_secrets_media = bool(secret_files)
+        secrets_iso: Path | None = None
+        if has_secrets_media:
+            secrets_iso = run_dir / 'secrets.iso'
+            iso9660_builder.write_iso_file(secrets_iso, 'GVMSECRETS', secret_files)
 
         host_tz = _detect_host_timezone() if network_mode == 'offline' else None
         seed_iso = run_dir / 'seed.iso'
@@ -1219,10 +1337,12 @@ def _run_vm_windows_qemu(
             share_mounts=guest_mounts,
             host_timezone=host_tz,
             host_utc_epoch=int(time.time()),
-            clipboard_enabled=effective_clipboard,
+            clipboard_enabled=(False if headless else effective_clipboard),
             share_transport='qemu-iso-davfs',
             share_port=share_port,
             secrets_nonce=secrets_nonce,
+            ready_nonce=ready_nonce,
+            headless=headless,
         )
         build_seed_iso(
             seed_iso,
@@ -1241,6 +1361,11 @@ def _run_vm_windows_qemu(
         serial_log = vdir / 'serial.log'
 
         gv_cfg = run_dir / 'gv.yaml'
+        forwards_block = (
+            ''
+            if headless
+            else '  forwards:\n' f'    "127.0.0.1:{vnc_port}": "{GUEST_IP}:{GUEST_VNC_PORT}"\n'
+        )
         gv_cfg.write_text(
             'stack:\n'
             '  subnet: "192.168.127.0/24"\n'
@@ -1250,8 +1375,7 @@ def _run_vm_windows_qemu(
             f'  gatewayMacAddress: "{GATEWAY_MAC}"\n'
             '  dhcpStaticLeases:\n'
             f'    "{GUEST_IP}": "{mac}"\n'
-            '  forwards:\n'
-            f'    "127.0.0.1:{vnc_port}": "{GUEST_IP}:{GUEST_VNC_PORT}"\n',
+            + forwards_block,
             encoding='utf-8',
         )
 
@@ -1316,13 +1440,19 @@ def _run_vm_windows_qemu(
                     return
                 probe_stop.wait(0.8)
 
-        threading.Thread(target=_probe_loop, daemon=True).start()
+        if not headless:
+            threading.Thread(target=_probe_loop, daemon=True).start()
 
         last_status_flush = time.monotonic()
         t_start = last_status_flush
         sent_acpi = False
-        ejected_secrets = False
+        ejected_secrets = not has_secrets_media
         secrets_marker = f'GVM_SECRETS_CONSUMED={secrets_nonce}'
+        ready_marker = f'GVM_HEADLESS_READY={ready_nonce}'
+        headless_ready = False
+        status['headless_ready'] = False
+        ready_scan_offset = 0
+        receipt_warning_recorded = False
         mihomo_scan_offset = 0
         clip_unenforced_offset = 0
         clip_enforced_offset = 0
@@ -1332,16 +1462,17 @@ def _run_vm_windows_qemu(
             if ejected_secrets:
                 return
             ejected_secrets = True
-            try:
-                assert qmp is not None
-                qmp.eject_device('dev-secrets', force=True)
-            except Exception as exc:
-                status['secrets_wipe_warning'] = f'eject_failed:{type(exc).__name__}'
-            if secrets_iso is not None and secrets_iso.exists():
-                if not _secure_unlink(secrets_iso, retries=6, retry_delay=0.15):
-                    status['secrets_wipe_warning'] = 'secrets_iso_pending_cleanup'
-                else:
-                    status.pop('secrets_wipe_warning', None)
+            if has_secrets_media:
+                try:
+                    assert qmp is not None
+                    qmp.eject_device('dev-secrets', force=True)
+                except Exception as exc:
+                    status['secrets_wipe_warning'] = f'eject_failed:{type(exc).__name__}'
+                if secrets_iso is not None and secrets_iso.exists():
+                    if not _secure_unlink(secrets_iso, retries=6, retry_delay=0.15):
+                        status['secrets_wipe_warning'] = 'secrets_iso_pending_cleanup'
+                    else:
+                        status.pop('secrets_wipe_warning', None)
 
         acpi_tracker = _AcpiShutdownTracker()
         secrets_scan_offset = 0
@@ -1385,7 +1516,7 @@ def _run_vm_windows_qemu(
                         status['mihomo_failed'] = True
                         status['mihomo_error'] = mihomo_err
                         _write_status(vdir, status)
-                if not effective_clipboard:
+                if not headless and not effective_clipboard:
                     if status.get('clipboard_guest_enforced') is not False:
                         clip_unenforced_offset, saw_un = _scan_serial_for_clipboard_unenforced(serial_log, clip_unenforced_offset)
                         if saw_un:
@@ -1399,10 +1530,25 @@ def _run_vm_windows_qemu(
                 if not ejected_secrets:
                     secrets_scan_offset, saw_secrets = _scan_serial_for_marker(serial_log, secrets_scan_offset, secrets_marker)
                     if saw_secrets:
+                        status.pop('secrets_wipe_warning', None)
                         _eject_and_wipe_secrets()
                         _write_status(vdir, status)
+                if headless and not headless_ready:
+                    ready_scan_offset, saw_ready = _scan_serial_for_marker(serial_log, ready_scan_offset, ready_marker)
+                    if saw_ready and ejected_secrets:
+                        headless_ready = True
+                        status['headless_ready'] = True
+                        status['state'] = 'running'
+                        _write_status(vdir, status)
+                        if self_test and not sent_acpi:
+                            graceful_requested = True
 
-            if not status['vnc_ready'] and vnc_banner:
+            if has_secrets_media and not ejected_secrets and not receipt_warning_recorded and (now - t_start > 120.0):
+                receipt_warning_recorded = True
+                status['secrets_wipe_warning'] = 'consumption_receipt_missing'
+                _write_status(vdir, status)
+
+            if not headless and not status['vnc_ready'] and vnc_banner:
                 listener_state = _check_gvproxy_vnc_listener(backend.pid, vnc_port)
                 if listener_state == 'in_use_by_other':
                     raise LauncherError('vnc_port_hijacked', f'本地 VNC 端口 127.0.0.1:{vnc_port} 被非本机 gvproxy 进程占用或绑定到非回环地址')
@@ -1415,8 +1561,12 @@ def _run_vm_windows_qemu(
                     if self_test and not sent_acpi:
                         graceful_requested = True
 
-            if self_test and not status['vnc_ready'] and now - t_start > 90.0:
-                raise RuntimeError('Self-test timeout waiting for VNC RFB banner')
+            if self_test and not (headless_ready if headless else status['vnc_ready']) and now - t_start > 90.0:
+                raise RuntimeError(
+                    'Self-test timeout waiting for headless VM ready marker'
+                    if headless
+                    else 'Self-test timeout waiting for VNC RFB banner'
+                )
             if self_test and sent_acpi and now - t_start > 130.0:
                 raise RuntimeError('Self-test timeout waiting for graceful ACPI poweroff')
 
@@ -1508,6 +1658,7 @@ def run_vm(
     network_mode: str,
     self_test: bool = False,
     clipboard_enabled: bool | None = None,
+    headless: bool = False,
 ) -> int:
     if pcompat.IS_WINDOWS:
         return _run_vm_windows_qemu(
@@ -1517,6 +1668,7 @@ def run_vm(
             network_mode=network_mode,
             self_test=self_test,
             clipboard_enabled=clipboard_enabled,
+            headless=headless,
         )
     os.umask(0o077)
     vdir = dreg.vm_dir(state_dir, vm_id)
@@ -1559,6 +1711,7 @@ def run_vm(
         'state': 'starting',
         'network_mode': network_mode,
         'network_protected': True,
+        'headless': bool(headless),
         'launcher_pid': os.getpid(),
         'vm_pid': None,
         'gvproxy_pid': None,
@@ -1604,15 +1757,16 @@ def run_vm(
             cfg_clip = True
         eff_clip = cfg_clip if clipboard_enabled is None else bool(clipboard_enabled)
         status['clipboard_enabled'] = eff_clip
-        status['clipboard_guest_enforced'] = None if not eff_clip else True
+        status['clipboard_effective'] = None if headless else eff_clip
+        status['clipboard_guest_enforced'] = None if (headless or not eff_clip) else True
         _write_status(vdir, status)
 
         mac = str(config['mac'])
         vnc_port = int(config['vnc_port'])
         cpus = int(config['cpus'])
         memory_mib = int(config['memory_gib']) * 1024
-        status['vnc_port'] = vnc_port
-        vnc_password = dreg.read_vnc_password(state_dir, vm_id)
+        status['vnc_port'] = None if headless else vnc_port
+        vnc_password = None if headless else dreg.read_vnc_password(state_dir, vm_id)
 
         stale_helper_warnings: list[str] = []
         helper_bin = artifacts.ensure_helper_binary(
@@ -1638,20 +1792,17 @@ def run_vm(
                 raise RuntimeError('Protected mode requires validated atomic vpn-bundle.json')
             endpoints = [tuple(ep) for ep in bundle['endpoints']]
             mihomo_cfg = bundle['mihomo_config']
-            policy = debian_policy.DebianPacketPolicy(
+            policy = _vm_policy(
                 mac,
                 endpoints,
-                vnc_port=GUEST_VNC_PORT,
                 offline=False,
-                guest_ip=GUEST_IP,
-                gateway_ip=GATEWAY_IP,
-                gateway_mac=GATEWAY_MAC,
+                headless=headless,
             )
             mihomo_bin = artifacts.ensure_mihomo_linux(state_dir, allow_download=False)
         elif network_mode == 'offline':
             mihomo_cfg = None
             mihomo_bin = None
-            policy = _offline_policy(mac)
+            policy = _offline_policy(mac, headless=headless)
         else:
             raise RuntimeError('Unsupported network mode: ' + network_mode)
 
@@ -1674,13 +1825,14 @@ def run_vm(
         share_args: list[str] = []
         guest_mounts: list[tuple[str, str, bool]] = []
 
-        # Dedicated private 0700 read-only share for VNC password (never in 0755 script!).
-        vnc_stage = run_dir / 'vnc-stage'
-        vnc_stage.mkdir(mode=0o700)
-        vnc_pass_file = vnc_stage / 'vnc-pass'
-        vnc_pass_file.write_text(vnc_password + '\n', encoding='utf-8')
-        os.chmod(vnc_pass_file, 0o600)
-        share_args.extend(['--share', f'gvm-vnc:{vnc_stage}:ro'])
+        # Dedicated private 0700 read-only share for VNC password (omitted in headless mode).
+        if not headless and vnc_password is not None:
+            vnc_stage = run_dir / 'vnc-stage'
+            vnc_stage.mkdir(mode=0o700)
+            vnc_pass_file = vnc_stage / 'vnc-pass'
+            vnc_pass_file.write_text(vnc_password + '\n', encoding='utf-8')
+            os.chmod(vnc_pass_file, 0o600)
+            share_args.extend(['--share', f'gvm-vnc:{vnc_stage}:ro'])
 
         if network_mode == 'protected':
             assert mihomo_bin is not None and mihomo_cfg is not None
@@ -1702,6 +1854,9 @@ def run_vm(
             share_args.extend(['--share', f'{tag}:{sh["path"]}:{mode}'])
             guest_mounts.append((tag, sh['name'], bool(sh['read_only'])))
 
+        secrets_nonce = secrets.token_hex(16)
+        ready_nonce = secrets.token_hex(16)
+        has_secrets_media = (not headless) or (network_mode == 'protected')
         seed_iso = run_dir / 'seed.iso'
         host_tz = _detect_host_timezone() if network_mode == 'offline' else None
         host_epoch = int(time.time()) if network_mode == 'offline' else None
@@ -1710,7 +1865,10 @@ def run_vm(
             share_mounts=guest_mounts,
             host_timezone=host_tz,
             host_utc_epoch=host_epoch,
-            clipboard_enabled=eff_clip,
+            clipboard_enabled=(False if headless else eff_clip),
+            secrets_nonce=secrets_nonce,
+            ready_nonce=ready_nonce,
+            headless=headless,
         )
         build_seed_iso(
             seed_iso,
@@ -1729,6 +1887,11 @@ def run_vm(
         gv_sock = sock_dir / 'gv.sock'
         client_sock = sock_dir / 'f.sock'
         gv_cfg = run_dir / 'gv.yaml'
+        forwards_block = (
+            ''
+            if headless
+            else '  forwards:\n' f'    "127.0.0.1:{vnc_port}": "{GUEST_IP}:{GUEST_VNC_PORT}"\n'
+        )
         gv_cfg.write_text(
             'stack:\n'
             '  subnet: "192.168.127.0/24"\n'
@@ -1738,8 +1901,7 @@ def run_vm(
             f'  gatewayMacAddress: "{GATEWAY_MAC}"\n'
             '  dhcpStaticLeases:\n'
             f'    "{GUEST_IP}": "{mac}"\n'
-            '  forwards:\n'
-            f'    "127.0.0.1:{vnc_port}": "{GUEST_IP}:{GUEST_VNC_PORT}"\n',
+            + forwards_block,
             encoding='utf-8',
         )
         status['gvproxy_config'] = str(gv_cfg)
@@ -1815,15 +1977,25 @@ def run_vm(
                         vnc_banner.append(banner)
                 probe_stop.wait(0.8)
 
-        threading.Thread(target=_probe_loop, daemon=True).start()
+        if not headless:
+            threading.Thread(target=_probe_loop, daemon=True).start()
 
         last_status_flush = time.monotonic()
         t_start = last_status_flush
         last_port_check = t_start
         last_serial_check = t_start
         last_clip_serial_check = t_start
+        last_receipt_scan = 0.0
         serial_offset = 0
         clip_serial_offset = 0
+        secrets_scan_offset = 0
+        ready_scan_offset = 0
+        secrets_marker = f'GVM_SECRETS_CONSUMED={secrets_nonce}'
+        ready_marker = f'GVM_HEADLESS_READY={ready_nonce}'
+        secrets_wiped = not has_secrets_media
+        headless_ready = False
+        status['headless_ready'] = False
+        receipt_warning_recorded = False
         vm_ready = False
         backend_dead = False
         backend_error: str | None = None
@@ -1876,13 +2048,43 @@ def run_vm(
                     _write_status(vdir, status)
                     last_status_flush = now
 
+            # Scan serial receipts (GVM_SECRETS_CONSUMED + GVM_HEADLESS_READY) and idempotently scrub secrets.
+            if (not secrets_wiped or (headless and not headless_ready)) and (now - last_receipt_scan >= 0.5) and serial_log.is_file():
+                last_receipt_scan = now
+                if not secrets_wiped:
+                    secrets_scan_offset, saw_secrets = _scan_serial_for_marker(serial_log, secrets_scan_offset, secrets_marker)
+                    if saw_secrets:
+                        secrets_wiped = True
+                        status.pop('secrets_wipe_warning', None)
+                        _cleanup_stage_secrets((vnc_pass_file, vpn_config_file))
+                        _write_status(vdir, status)
+                if headless and not headless_ready:
+                    ready_scan_offset, saw_ready = _scan_serial_for_marker(serial_log, ready_scan_offset, ready_marker)
+                    if saw_ready and secrets_wiped:
+                        headless_ready = True
+                        status['headless_ready'] = True
+                        if status['state'] == 'starting':
+                            status['state'] = 'running'
+                        _write_status(vdir, status)
+                        if self_test and not acpi.sent_initial:
+                            graceful_requested = True
+                            user_requested_stop = True
+
+            if has_secrets_media and not secrets_wiped and not receipt_warning_recorded and (now - t_start > 120.0):
+                receipt_warning_recorded = True
+                status['secrets_wipe_warning'] = 'consumption_receipt_missing'
+                _write_status(vdir, status)
+
             # M-13 + NEW-L-4 + M-3: Verify VNC listener belongs to our gvproxy before setting vnc_ready=True,
-            # and immediately scrub staged secret files once vnc_ready first becomes True.
-            if not status['vnc_ready'] and vnc_banner:
+            # and immediately scrub staged secret files once vnc_ready first becomes True (idempotent).
+            if not headless and not status['vnc_ready'] and vnc_banner:
                 owner = _check_gvproxy_vnc_listener(backend.pid, vnc_port)
                 if owner == 'owned':
                     status['vnc_ready'] = True
                     vnc_verified.set()
+                    if not secrets_wiped:
+                        secrets_wiped = True
+                        status.pop('secrets_wipe_warning', None)
                     _cleanup_stage_secrets((vnc_pass_file, vpn_config_file))
                     status['packet_stats'] = policy.snapshot()
                     _write_status(vdir, status)
@@ -1897,7 +2099,7 @@ def run_vm(
                     )
                 else:
                     vnc_banner.clear()
-            elif not status['vnc_ready'] and not backend_dead and (now - last_port_check >= 2.0):
+            elif not headless and not status['vnc_ready'] and not backend_dead and (now - last_port_check >= 2.0):
                 last_port_check = now
                 if _check_gvproxy_vnc_listener(backend.pid, vnc_port) == 'in_use_by_other':
                     raise LauncherError(
@@ -1921,7 +2123,8 @@ def run_vm(
                     last_status_flush = now
 
             if (
-                not eff_clip
+                not headless
+                and not eff_clip
                 and status.get('clipboard_guest_enforced') is not False
                 and (now - last_clip_serial_check >= 2.0)
             ):
@@ -1940,8 +2143,12 @@ def run_vm(
                     _write_status(vdir, status)
                     last_status_flush = now
 
-            if self_test and not status['vnc_ready'] and now - t_start > 45.0:
-                raise RuntimeError('Self-test timeout waiting for VNC RFB banner')
+            if self_test and not (headless_ready if headless else status['vnc_ready']) and now - t_start > 45.0:
+                raise RuntimeError(
+                    'Self-test timeout waiting for headless VM ready marker'
+                    if headless
+                    else 'Self-test timeout waiting for VNC RFB banner'
+                )
             if self_test and acpi.sent_initial and now - t_start > 75.0:
                 raise RuntimeError('Self-test timeout waiting for graceful ACPI poweroff')
 
@@ -2046,6 +2253,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument('--source-dir', type=Path, default=Path(__file__).resolve().parent)
     ap.add_argument('--vm-id', required=True)
     ap.add_argument('--network-mode', choices=('protected', 'offline'), default='protected')
+    ap.add_argument('--headless', action='store_true')
     ap.add_argument('--self-test', action='store_true')
     clip_grp = ap.add_mutually_exclusive_group()
     clip_grp.add_argument('--clipboard', dest='clipboard_enabled', action='store_true', default=None)
@@ -2059,6 +2267,7 @@ def main(argv: list[str] | None = None) -> int:
         network_mode=args.network_mode,
         self_test=args.self_test,
         clipboard_enabled=args.clipboard_enabled,
+        headless=args.headless,
     )
 
 

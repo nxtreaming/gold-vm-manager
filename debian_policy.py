@@ -30,7 +30,7 @@ class DebianPacketPolicy(packet_policy.PacketPolicy):
         guest_mac: str,
         endpoints: Iterable[tuple[str, str, int]] = (),
         *,
-        vnc_port: int = 5901,
+        vnc_port: int | None = 5901,
         offline: bool = False,
         guest_ip: str = '192.168.127.2',
         gateway_ip: str = '192.168.127.1',
@@ -44,14 +44,17 @@ class DebianPacketPolicy(packet_policy.PacketPolicy):
         dhcp_timeout: float = 30.0,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
-        if type(vnc_port) is not int or not 1 <= vnc_port <= 65535 or vnc_port == 53:
-            raise ValueError('vnc_port must be a valid non-DNS TCP port')
+        if vnc_port is not None and (type(vnc_port) is not int or not 1 <= vnc_port <= 65535 or vnc_port == 53):
+            raise ValueError('vnc_port must be None or a valid non-DNS TCP port')
         if type(offline) is not bool:
             raise ValueError('offline must be bool')
         if host_share_port is not None:
+            disallowed_ports = {53, 18765}
+            if vnc_port is not None:
+                disallowed_ports.add(vnc_port)
             if (type(host_share_port) is not int
                     or not 1024 <= host_share_port <= 65535
-                    or host_share_port in (vnc_port, 53, 18765)
+                    or host_share_port in disallowed_ports
                     or 5910 <= host_share_port <= 5999):
                 raise ValueError('host_share_port must be a valid ephemeral non-control TCP port distinct from vnc_port')
         parsed_endpoints = frozenset(self._endpoint(item) for item in endpoints)
@@ -75,7 +78,7 @@ class DebianPacketPolicy(packet_policy.PacketPolicy):
                for a in (self.guest_ip, self.gateway_ip, self.host_ip)):
             raise ValueError('guest, gateway and host must be usable 192.168.127.0/24 addresses')
 
-        self._allow_management = True
+        self._allow_management = vnc_port is not None
         self._vnc_port = vnc_port
         self._host_share_port = host_share_port
         self._offline = offline
@@ -170,7 +173,12 @@ class DebianPacketPolicy(packet_policy.PacketPolicy):
         peer, peer_port, local_port = (
             (p.dst, p.dport, p.sport) if outbound else (p.src, p.sport, p.dport)
         )
-        management = p.protocol == 6 and peer == self.gateway_ip and local_port == self._vnc_port
+        management = (
+            self._vnc_port is not None
+            and p.protocol == 6
+            and peer == self.gateway_ip
+            and local_port == self._vnc_port
+        )
         local_share = (
             self._host_share_port is not None
             and p.protocol == 6

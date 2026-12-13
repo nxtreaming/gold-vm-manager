@@ -53,6 +53,10 @@
     golden_build_stalled: '准备过程长时间无网络或安装进展。请点「重新准备」，检查代理端口与节点连通性后重试。',
     debian_download_failed: 'Debian 13 系统镜像下载失败。请点「重新准备」，尝试切换国内镜像源（如中科大/南大）或填写代理端口后重试。',
     debian_disk_write_failed: '写入本地磁盘缓存失败，请检查本机剩余磁盘空间后重试。',
+    headless_mode_no_desktop: '该虚拟机当前以无桌面后台模式运行，未启动图形桌面，无法打开桌面或查看 VNC 密码。',
+    launcher_outdated: '当前内置启动器版本不支持无桌面后台运行模式，请升级或重新安装应用组件后再试。',
+    insufficient_disk_space: '本地磁盘可用空间不足，无法继续下载或构建；可清理旧下载缓存或释放磁盘空间后重试。',
+    build_in_progress: '已有母镜像准备或构建任务正在执行，请等待完成后再清理缓存。',
   };
 
   const BUILD_PROXY_STORAGE_KEY = 'gold-debian-build-proxy-port';
@@ -216,6 +220,7 @@
         const err = new Error(hint || fallback);
         err.code = data.code;
         err.status = resp.status;
+        err.details = data && typeof data.details === 'object' ? data.details : null;
         throw err;
       }
       return data;
@@ -818,6 +823,25 @@
       await act(vm, 'start', { network_mode: 'offline' });
       showNotice(`正在离线启动「${vm.name}」，这次不能上网`);
     }, vm);
+  }
+
+  function handleStartHeadless(vm) {
+    const mode = vm.vpn_configured ? 'protected' : 'offline';
+    openModal({
+      title: `无桌面后台启动「${vm.name}」（不可交互）？`,
+      description: '无桌面后台运行（不可交互）：不启动桌面、Chromium 与 Claude Desktop，也不开放 VNC 或 SSH 登录端口（无法交互输入命令）。仅会以 golduser 身份自动运行您此前在桌面模式下放到客机 /home/golduser/.config/gold-headless/autostart 的脚本；需要与宿主机交换文件请在脚本内读写已挂载的 /mnt/shared/<共享名>。',
+      submitLabel: vm.vpn_configured ? '无桌面后台启动' : '离线无桌面启动',
+      onSubmit: async () => {
+        await withBusy(async () => {
+          await act(vm, 'start', { network_mode: mode, headless: true });
+          showNotice(
+            mode === 'protected'
+              ? `正在以无桌面后台模式启动「${vm.name}」（经代理节点上网 · 零入站端口）`
+              : `正在以离线无桌面后台模式启动「${vm.name}」（无外网 · 零入站端口）`,
+          );
+        }, vm);
+      },
+    });
   }
 
   function handleStart(vm) {
@@ -1603,7 +1627,10 @@
   // ---------- rendering ----------
 
   function chipFor(vm) {
-    if (vm.state === 'running') return el('span', 'chip running', vm.vnc_ready ? '运行中' : '运行中 · 桌面还在启动');
+    if (vm.state === 'running') {
+      if (vm.headless_effective) return el('span', 'chip running', '运行中 · 无桌面后台（不可交互）');
+      return el('span', 'chip running', vm.vnc_ready ? '运行中' : '运行中 · 桌面还在启动');
+    }
     if (vm.state === 'starting') return el('span', 'chip suspended', '正在启动');
     if (vm.state === 'stopping') return el('span', 'chip suspended', '正在关机');
     if (vm.state === 'orphaned') return el('span', 'chip missing', '有残留进程');
@@ -1634,7 +1661,7 @@
   }
 
   function passwordLine(vm) {
-    if (vm.state === 'unknown' || vm.state === 'orphaned') return null;
+    if (vm.state === 'unknown' || vm.state === 'orphaned' || vm.headless_effective) return null;
     const shown = revealedPasswords.get(vm.name) || '';
     const line = el('p', 'debian-card-line debian-password-line');
     line.append(el('span', 'debian-line-label', '密码'));
@@ -1726,14 +1753,19 @@
     if (vm.state === 'stopped') {
       row.append(btn('启动', 'button button-primary', () => handleStart(latestVM(vm)), { disabled: dis, key: k('primary') }));
       row.append(menuFor(vm, [
+        { label: '无桌面后台启动（不可交互）…', onClick: () => handleStartHeadless(latestVM(vm)) },
         { label: vm.vpn_configured ? '更换代理节点' : '设置代理节点', onClick: () => openBindVPNModal(latestVM(vm)) },
         shareItem,
         clipItem,
         { label: '删除', danger: true, onClick: () => handleDelete(latestVM(vm)) },
       ]));
     } else if (vm.state === 'running') {
-      row.append(btn('打开桌面', 'button button-primary', () => handleOpenDesktop(latestVM(vm)), { disabled: dis, key: k('primary') }));
-      row.append(btn('关机', 'button button-secondary', () => handleShutdown(latestVM(vm)), { disabled: dis, key: k('shutdown') }));
+      if (vm.headless_effective) {
+        row.append(btn('关机', 'button button-primary', () => handleShutdown(latestVM(vm)), { disabled: dis, key: k('shutdown') }));
+      } else {
+        row.append(btn('打开桌面', 'button button-primary', () => handleOpenDesktop(latestVM(vm)), { disabled: dis, key: k('primary') }));
+        row.append(btn('关机', 'button button-secondary', () => handleShutdown(latestVM(vm)), { disabled: dis, key: k('shutdown') }));
+      }
       row.append(menuFor(vm, [
         shareItem,
         clipItem,
@@ -1764,9 +1796,9 @@
   function cardModel(vm) {
     const shares = Array.isArray(vm.shares) ? vm.shares : [];
     return JSON.stringify([
-      vm.name, vm.state, Boolean(vm.vnc_ready), vm.cpu, vm.memory_gib, gib(vm.allocated_mib),
+      vm.name, vm.state, Boolean(vm.vnc_ready), Boolean(vm.headless_effective), Boolean(vm.headless_ready), vm.cpu, vm.memory_gib, gib(vm.allocated_mib),
       Boolean(vm.vpn_configured), vm.network?.runtime_mode || null,
-      vm.clipboard_enabled !== false, vm.clipboard_effective ?? null, vm.clipboard_guest_enforced ?? null,
+      vm.clipboard_enabled !== false, vm.clipboard_applicable !== false, vm.clipboard_effective ?? null, vm.clipboard_guest_enforced ?? null,
       Boolean(vm.stale_helper_binary),
       shares.map((s) => [s.id || null, s.name, s.path, Boolean(s.read_only), s.enabled !== false, Boolean(s.invalid)]),
       vm.last_error || null,
@@ -1790,15 +1822,17 @@
     const clipOn = vm.clipboard_enabled !== false;
     const eff = vm.clipboard_effective;
     const running = vm.state === 'running';
-    const clipText = running && (eff === null || eff === undefined)
-      ? `剪贴板：${clipOn ? '已设为开启' : '已设为关闭'}（本次启动状态未知，重启后生效）`
-      : running && eff !== clipOn
-        ? `剪贴板：${clipOn ? '已设为开启' : '已设为关闭'}（重启后生效）`
-        : running && !clipOn && vm.clipboard_guest_enforced === false
-          ? '剪贴板：已关闭（客机侧未能强制，仅宿主机查看器拦截）'
-          : running && !clipOn && vm.clipboard_guest_enforced === null
-            ? '剪贴板：已关闭（客机侧强制状态未知，由宿主机查看器拦截）'
-            : (clipOn ? '剪贴板：已开启（客机可读写宿主机剪贴板）' : '剪贴板：已关闭');
+    const clipText = vm.clipboard_applicable === false
+      ? '剪贴板：无桌面后台模式未启用'
+      : (running && (eff === null || eff === undefined)
+        ? `剪贴板：${clipOn ? '已设为开启' : '已设为关闭'}（本次启动状态未知，重启后生效）`
+        : running && eff !== clipOn
+          ? `剪贴板：${clipOn ? '已设为开启' : '已设为关闭'}（重启后生效）`
+          : running && !clipOn && vm.clipboard_guest_enforced === false
+            ? '剪贴板：已关闭（客机侧未能强制，仅宿主机查看器拦截）'
+            : running && !clipOn && vm.clipboard_guest_enforced === null
+              ? '剪贴板：已关闭（客机侧强制状态未知，由宿主机查看器拦截）'
+              : (clipOn ? '剪贴板：已开启（客机可读写宿主机剪贴板）' : '剪贴板：已关闭'));
     card.append(el('p', 'debian-card-facts', `${vm.cpu} 核 · ${vm.memory_gib} GiB 内存 · 已用 ${gib(vm.allocated_mib)} · ${clipText}`));
     card.append(networkLine(vm));
     const pl = passwordLine(vm);
@@ -2092,7 +2126,7 @@
     const focusKey = document.activeElement?.dataset?.dk || '';
     const openMenus = new Set([...document.querySelectorAll('details[open][data-dk]')].map((d) => d.dataset.dk));
 
-    const nSig = JSON.stringify([token, Boolean(lastData), vms.map((v) => [v.name, v.state, Boolean(v.vnc_ready)])]);
+    const nSig = JSON.stringify([token, Boolean(lastData), vms.map((v) => [v.name, v.state, Boolean(v.vnc_ready), Boolean(v.headless_effective)])]);
     if (force || nSig !== navSig) {
       navSig = nSig;
       renderSidebar(vms, token && Boolean(lastData));
