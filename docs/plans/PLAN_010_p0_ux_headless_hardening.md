@@ -1,181 +1,360 @@
-# PLAN_010: 底座高优先级体验止血与无头轻量运行改造（G01 / G06 / G12 / G07）
+# PLAN_010: P0–P1 环境可靠性与轻量执行增强设计方案（v2 修订版）
 
-- **版本**：v1.0（待独立方案审查）
-- **日期**：2026-12-13
-- **主干基线**：`origin/main` @ `1aa6488`（`v1.7.17` + README 更新）
-- **开发分支**：`feat/p0-ux-headless`（独立 worktree `/Users/mima0000/project2026/cc/gvm-wt-p0-ux-headless`）
-- **目标**：在不弱化任何现有安全边界的前提下，一次闭环解决开源底座最影响首次可用性与日常资源占用的四项高优先级缺口：**G01（配置兼容性与无值定位诊断）**、**G06（镜像下载前空间预检与安全断点续传）**、**G12（一句话脱敏故障摘要预览）**、**G07（Debian 纯 CLI 无头轻量模式）**。
+> 版本：`v2.0`（对应 `REVIEW_PLAN_010_p0_ux_headless_hardening.md` 全面修订版）
+> 分支：`feat/p0-ux-headless`（基于 `origin/main` `v1.7.17` / `1aa6488`）
+> 范围：**G01**（VPN/YAML 全量聚合体检与 >16 节点筛选）、**G06**（磁盘预检、HTTP `Range` 断点续传与下载缓存清理）、**G12**（诊断单源脱敏故障摘要）、**G07**（Debian 无桌面共享目录协同运行模式）
 
 ---
 
-## 1. 背景、目标与非目标
+## 0. 背景与总目标
 
-### 1.1 背景
-1. **G01（配置导入诊断盲区）**：`vpn_config.py` 出于防秘密回显考虑只抛固定常量文案 `VPNConfigurationError`，且 `manager.py:604-608` 与 `static/preinstall.js:501-505` 进一步吞掉全部细节返回单一笼统错误；同时 `_plan_chain` 中的 `_anytls_static` 早于 `_node` 端口检查执行，多处错误仅报首错，且 `>16` 节点配置整份拒收，用户无法定位原因（对应 Issue #6 等真实挫折）。
-2. **G06（安装下载重传与满盘）**：`debian_builder.ensure_debian_base_image` 已有源回退与 60s 慢速切换，但每次均通过 `tempfile.mkstemp` 从零下载（不支持 HTTP `Range` 断点续传），且下载与构建启动前未校验宿主机可用磁盘空间，慢网中断重头再来或下满才报写入错误。
-3. **G12（脱敏诊断难一眼看懂）**：`diagnostics.py` 已支持导出脱敏 ZIP 包，但弹窗缺少面向用户的“失败阶段 + 一句话结论 + 一键复制无敏感摘要”，用户仍需把 ZIP 发给作者人工拆包排查。
-4. **G07（无头轻量模式缺失）**：`debian_launcher.py` 每次启动 Debian VM 均无条件拉起 `Xtigervnc :1`、`openbox`、`tint2`、`fcitx5` 与 `claude-desktop --no-sandbox --disable-gpu`，即使仅跑纯 CLI / 后台自动化任务也会白白消耗内存电量并增加无沙箱 Electron 常驻攻击面。
-
-### 1.2 非目标（保持红线）
-- **绝不**在任何错误提示、诊断接口或摘要文本中回显用户输入的密码、UUID、服务器 IP/域名、node `name`、YAML 原文或本机文件路径。
-- **绝不**放开 YAML 锚点（`&`）、别名（`*`）、合并键（`<<`）、标签（`!`）、重复键、`proxy-providers`/`rule-providers`/`script`/`listeners`、私网/保留 IP、53 端口、`disable-sni: true`、`vmess`/`wireguard` 未审协议，也不放宽最终入库 `MAX_NODES = 16` 上限。
-- **绝不**改动 `vpn_store` 沿用已有 VM 节点（`input_mode == 'vm'`）的统一错误语义（`test_manager.py:902-932`）。
-- **绝不**改动 `packet_policy.py`、`debian_policy.py` 二层网络硬围栏及现有共享目录安全约束。
+基于 `v1.7.17` 源码实测与社区痛点交叉分析，开源底座用户的核心摩擦集中在「配置导入排错不透明」「大镜像下载中断重下与满盘构建失败」「排障导出重量过高」「低功耗长期后台运行缺乏无桌面模式」。本方案在**不突破任何既有安全边界**（HTTP 错误边界脱敏、PacketPolicy Fail-Closed、不削弱剪贴板/凭证/锁机制）的前提下，完成 4 项高杠杆增强，并逐条闭环首轮独立评审指出的全部 **1 个阻断项（B1）、6 个高危项（H1–H6）、9 个中危项（M1–M9）、7 个低危项（L1–L7）**。
 
 ---
 
-## 2. 总体架构与模块职责
+## 1. G01：VPN / YAML 全量聚合体检与 >16 节点筛选
 
-### 2.1 G01：配置无值定位诊断、阶段纠偏与超限子集选择
+### 1.1 目标与安全红线
 
-#### A. 结构化无值诊断模型（`vpn_config.py`、`safe_yaml.py`）
-1. **错误数据结构**：新增 `VPNValidationIssue`（普通不可变 `dict` 结构，序列化后仅含以下白名单键）：
-   - `code: str`：稳定机器枚举码（正则 `^[a-z0-9_]{1,64}$`），例如：
-     - YAML 解析类：`yaml_empty_or_too_large`、`yaml_multiple_documents`、`yaml_anchor_or_alias`、`yaml_merge_key`、`yaml_duplicate_key`、`yaml_tag_rejected`、`yaml_non_string_key`、`yaml_float_or_date_rejected`、`yaml_structural_limit`、`yaml_syntax_error`
-     - 结构/顶层类：`unsupported_root_key`、`invalid_root_type`、`relay_group_unsupported`、`node_count_empty`、`node_count_exceeded`、`forbidden_directive`
-     - 节点字段类：`unsupported_proxy_type`、`unsupported_proxy_option`、`invalid_port_type`、`invalid_port_range`、`invalid_port_53`、`invalid_server`、`domain_resolve_required`、`hostname_resolve_failed`、`empty_or_invalid_password`、`invalid_uuid`、`invalid_ss_cipher`、`invalid_boolean`、`insecure_sni_disabled`、`invalid_alpn`、`invalid_fingerprint`、`invalid_reality_opts`、`invalid_obfs`、`invalid_anytls_session`、`dialer_proxy_empty`、`dialer_proxy_reserved`、`dialer_proxy_missing_target`、`dialer_proxy_duplicate_target`、`dialer_proxy_self_or_loop`、`dialer_proxy_chain_too_long`、`dialer_proxy_invalid_upstream_type`、`chain_only_requires_dialer`、`udp_chain_unsupported`、`udp_chain_anytls_upstream`、`entry_exit_endpoint_collision`
-   - `node_index: int | None`：1-based 节点序号（顶层/语法错误时为 `None`）。
-   - `key_path: str`：严格受限的无值路径（正则 `^[A-Za-z0-9_.\[\]-]{1,96}$`，如 `proxies[2].port`、`proxies[1].dialer-proxy`、`root`、`yaml`），**永不包含节点 `name` 或用户输入字段名以外的自由文本**；未知字段场景仅报 `proxies[2]` + `code='unsupported_proxy_option'`，不回显未知键本身，防止把意外写入密钥位置的键名泄露出去。
-   - `line: int | None`：仅当 YAML 词法/结构阶段可安全定位时提供 1-based 行号，**绝不附带行文本**。
-2. **双解析器同步安全报错**：
-   - `safe_yaml.py`：`SafeYAMLError(ValueError)` 新增可选字段 `code: str = 'yaml_syntax_error'` 与 `line: int | None = None`（由现有词法/缩进扫描器直接记录行号）。
-   - `vpn_config._RUBY_YAML`：在 `rescue` 中仅向标准错误输出严格受控的两段短标记 `<code>:<line_or_0>`（其中 `code` 为固定词 `size|documents|limit|alias|anchor|tag|duplicate|key|type|syntax`），Python 侧正则白名单匹配映射为 `VPNValidationIssue`，其余一律回落到 `yaml_syntax_error`；**绝不让 Ruby 异常原话跨越子进程边界**。
-3. **阶段序调整与多错误聚合**：
-   - `VPNConfigurationError(ValueError)` 新增可选关键字参数 `issues: tuple[dict, ...] = ()`，`str(exc)` 保持原有固定常量英文文案以 100% 兼容既有单测。
-   - 当 `_safe_yaml` 与 `_reject_directives` 通过且 `raw_nodes` 为非空列表时：
-     - **节点数 `> MAX_NODES (16)`**：记录 `node_count_exceeded`（附结构化计数 `found_count`），同时仍可走只读预检模式列出各节点兼容状态供子集勾选。
-     - **静态多错误收集（最多 `MAX_ISSUES = 32` 条）**：对每个节点先执行通用基础字段检查（`type` 白名单 → 未知键检查 → `server` 格式 / 端口整数与范围 → `tls`/`sni`/`skip-cert-verify`/`disable-sni` → 协议凭据与静态选项 → `dialer-proxy` 静态与 DAG 校验），**单节点报错不中止后续节点**；仅在全部静态校验无误且未传 `inspect_only` 时，才进入需 DNS 的 `_endpoint` 解析与 `_guest_policy` 生成。
-     - 由此彻底消除“Sample 08 端口错误被 `_anytls_static` 抢报成文本错误”的误导，且一次展示所有静态错误。
+1. 用户提交 YAML 文本、本地 YAML 文件路径或表单字段后，不再在第 1 个错误处即中断，而是返回**全量可定位诊断列表**与修复建议。
+2. 支持对超过 16 节点（上限扩展到预检最多 `MAX_INSPECT_NODES = 128` 个）的机场订阅文件进行安全体检，允许用户在前端勾选 `1..16` 个有效节点子集后提交验证与落盘。
+3. **绝对红线**：
+   - `input_mode == 'vm'` 的 `_reuse_vpn()` 路径保持**单条完全相同的统一报错文**且 `details=None`，禁止向 `vm` 模式传入 `selected_indices`；
+   - 任何错误响应的 `message`、`hint`、`key_path`、`issue.code` 均**严禁拼入原始 YAML 键值、服务器地址、端口、密码、UUID、文件路径或操作系统报错**；
+   - `inspect` 接口返回结果受封闭枚举与路径文法约束；`preinstall.js` 保持忽略 `err.message`，仅渲染经过代码表映射或校验的 `err.details.issues`，绝不引入 `innerHTML`。
 
-#### B. `>16` 节点子集导入与只读预检接口（`vpn_config.py`、`vpn_store.py`、`manager.py`）
-1. **安全前提**：
-   - `MAX_NODES = 16` 永不放宽；`selected_indices` 仅在 `yaml` / `yaml_path` 模式下受支持，要求为 `1..128` 范围内的去重正整数列表且 `1 <= len <= 16`。
-   - 新增 `vpn_config.inspect_submission(payload)`（只读，不解析 DNS、不写票据、不连网）：支持 `yaml` / `yaml_path` / `fields`，上限 `MAX_INSPECT_NODES = 128`，返回：
-     - `ok: bool`（当无任何错误且 `1 <= node_count <= 16` 时为 `True`）
-     - `node_count: int`、`max_nodes: int`、`over_limit: bool`
-     - `nodes: list[dict]`：每项仅含 `{index: int, type: str | None, supported: bool, dialer_index: int | None, issues: list[dict]}`——**绝不返回 `name`、`server`、`port`、`password`、`uuid`、`sni` 等任何原始输入值**。
-     - `issues: list[dict]`：全局与逐节点诊断列表（最多 32 条）。
-2. **裁剪校验**：
-   - `store_submission` 与 `manager.validate_vpn` 新增可选 `selected_indices`（在校验提交结构白名单内显式允许）。选中后将对应 1-based 节点抽取为有序子集（`<= 16`），对子集完整执行 `parse_submission`；若所选节点包含 `dialer-proxy` 而其目标节点不在 `selected_indices` 中，精确报 `dialer_proxy_missing_target` 提示补选上游节点。
-3. **API 与前端**：
-   - 新增路由 `POST /api/preinstall/vpn/inspect`（仅本机受信任 Token + 同源校验，走 `validate_vpn` 同等安全护栏）。
-   - `manager.validate_vpn` 对 `input_mode != 'vm'` 的 `VPNConfigurationError` / `VPNStoreError` 在 `AppError` 扩展 `issues`（白名单字段数组）与 `over_limit: bool`，仍保持 `code='vpn_validation_failed'`；对 `input_mode == 'vm'` 保持原样单一固定错误，绝不增设任何细分信息。
-   - `static/debian.js` 与 `static/preinstall.js`：
-     - 在 YAML 区域增加**支持协议与限制兼容矩阵**；
-     - 校验失败时保留「节点校验失败」主标题并通过**本地白名单翻译字典**逐条渲染 `issues`（如「第 2 个节点 · `port`：端口必须是 1–65535 的整数」），绝不直接拼接未经校验的服务端字符串；
-     - 当遇到 `over_limit: true` 时调用 `/api/preinstall/vpn/inspect` 展示节点序号勾选列表（如 `节点 #1 [anytls] ✅` / `节点 #4 [vmess] ❌ 不支持的协议`，自动按 `dialer_index` 联动提示上游依赖），用户勾选 `1..16` 个后提交 `selected_indices` 完成校验与绑定。
+### 1.2 数据结构与闭集语法（H1, H2, M2）
+
+在 `vpn_config.py` 新增冻结数据类与常量集：
+
+```python
+MAX_NODES = 16
+MAX_INSPECT_NODES = 128
+
+KNOWN_SUPPORTED_TYPES = frozenset({
+    'anytls', 'ss', 'shadowsocks', 'vless', 'trojan', 'hysteria2', 'tuic',
+})
+KNOWN_UNSUPPORTED_TYPES = frozenset({
+    'vmess', 'wireguard', 'ssr', 'shadowsocksr', 'snell',
+    'hysteria', 'http', 'socks5', 'ssh', 'direct', 'reject',
+})
+
+ALLOWED_ISSUE_KEYPATH_OPTIONS = frozenset({
+    'type', 'name', 'server', 'port', 'password', 'cipher', 'uuid',
+    'network', 'tls', 'servername', 'sni', 'skip-cert-verify', 'alpn',
+    'fingerprint', 'client-fingerprint', 'dialer-proxy', 'flow',
+    'packet-encoding', 'reality-opts', 'ws-opts', 'grpc-opts',
+    'obfs', 'obfs-password', 'up', 'down', 'ports', 'mport',
+    'udp', 'udp-over-tcp', 'version', 'congestion-controller',
+    'udp-relay-mode', 'disable-sni', 'reduce-rtt', 'plugin',
+})
+
+@dataclass(frozen=True)
+class VPNValidationIssue:
+    severity: Literal['error', 'warning']
+    code: str
+    key_path: str
+    node_index: int | None
+    line: int | None
+    message: str
+    hint: str | None = None
+```
+
+- **封闭 `key_path` 构造函数 `_format_issue_key_path(node_index: int | None, option: str | None = None, root_scope: str = 'proxies') -> str`**：
+  - 仅允许产出 `root`、`yaml`、`proxies`、`proxies[{i}]`、`proxies[{i}].{opt}`（其中 `type(i) is int and i >= 1` 且 `opt in ALLOWED_ISSUE_KEYPATH_OPTIONS`）。
+  - 遇到未知字段（如用户私自定义键 `my-secret-tag`）时，`code='unsupported_proxy_option'`，其 `key_path` 强制回退为 `f'proxies[{i}]'`，**禁止把未知键名拼入 `key_path`、`message` 或 `hint`**（M2）。
+- **封闭 `inspect` 节点 `type` 字段（H1）**：
+  - `node_summaries[k].type` 仅当小写后属于 `KNOWN_SUPPORTED_TYPES | KNOWN_UNSUPPORTED_TYPES` 时输出该规范常量字符串；任何其他协议名、数字或异常值统一输出 `None` 并附 `unsupported_proxy_type` 诊断项。
+  - `node_summaries` 严格只包含 `{'index': int, 'type': str | None, 'supported': bool, 'status': 'ok' | 'warning' | 'error', 'issue_codes': list[str]}`，**不包含 `name`、`server`、`port`、用户名或任何原始字段**。
+  - 数量上限元数据仅置于响应顶层 `details`（`node_count`, `max_nodes=16`, `max_inspect_nodes=128`, `over_limit: bool`, `truncated: bool`），不写入每条 `issue` 对象（M2）。
+
+### 1.3 双平台 YAML 解析器行号与错误码对齐（M1）
+
+为消除 macOS（Ruby `Psych`）与 Windows（纯 Python `safe_yaml.py`）的行号偏移与语义分歧：
+
+1. **Ruby `_RUBY_YAML`（`vpn_config.py`）改造**：
+   - 将 LIFO 栈 `.pop` 遍历替换为确定性**递归文档序遍历**；
+   - `Psych::Nodes::Node#start_line` 从 0-based 统一 `+ 1` 转为 1-based；
+   - 映射重复键检测：发现 `seen.key?(k)` 时定位到**重复键节点自身 `key_node.start_line + 1`**，而非映射父节点行号；
+   - `Psych::SyntaxError` 行号裁剪至 `[[e.line.to_i, 1].max, total_lines].min`；
+   - 解析错误以专用退出码 **`3`** 通过 `stdout` 输出单行封闭令牌 `E:<code_token>:<1based_line>`（继续保持 `stderr=DEVNULL`），Python 端用严格正则 `^E:([a-z0-9_]+):([0-9]+)$` 解析并查静态码表映射 `message`/`hint`；退出码 `2` 或正则不匹配时一律按通用解析失败处理，绝不透传原始文本。
+
+2. **Windows `safe_yaml.py` 改造**：
+   - 将逻辑行拆分为记录 `(lineno, indent, text)`，流式容器（`[...]` / `{...}`）跨行时保留起始 `lineno`；
+   - `SafeYAMLError` 增加 `code: str` 与 `line: int | None`，所有结构报错（制表符缩进、重复键、别名/锚点、块标量 `|`/`>`、YAML 1.1 歧义布尔 `yes/no/on/off`、十六进制 `0x1F`、下划线数字 `1_000`、六十进制 `1:30`、超深/超长）统一使用闭集 `code` 与精确 `line`。
+
+3. **双解析器统一错误码对照矩阵**：
+
+| `code` | Ruby `Psych` 检测触发点 | Windows `safe_yaml.py` 检测触发点 | 预期 `line` |
+|---|---|---|---|
+| `yaml_tab_indent` | 词法检查（`Psych::SyntaxError` 或前导 `\t` 行） | 逻辑行前导 `\t` 检查 | 首个含前导 Tab 的物理行 |
+| `yaml_syntax_error` | `Psych::SyntaxError`（非 Tab 类） | 冒号缺失、未闭合引号/流式括号、缩进错位 | 异常语句行（裁剪到 `1..N`） |
+| `yaml_duplicate_key` | mapping 中重复标量键 | 同级 mapping 中重复规范化键 | 重复出现的后键所在物理行 |
+| `yaml_anchor_unsupported` | 存在 `node.anchor` | 行内出现 `&anchor` 标记 | 锚点节点起始行 |
+| `yaml_alias_unsupported` | `Psych::Nodes::Alias` | 行内出现 `*alias` 标记 | 引用节点起始行 |
+| `yaml_block_scalar_unsupported` | 标量 `style` 为 `LITERAL`/`FOLDED` | 值起始为 `|` / `>`（含 `|-`/`>+` 等） | 块标量起始行 |
+| `yaml_ambiguous_scalar` | 未加引号的 `yes/no/on/off/y/n`、十六进制、下划线数字、六十进制 | 未加引号的同集合标量（含未加引号的流式元素） | 该标量所在行 |
+| `yaml_size_limit` / `yaml_depth_limit` | 文本字节/行数/AST 深度超上限 | `MAX_BYTES` / `MAX_LINES` / `MAX_DEPTH` 超限 | 超限行或 `None` |
+
+### 1.4 `_node()` 二阶段拆解与全量报错（H2）
+
+当前 `_node()` 在 DNS 解析 `_endpoint(...)` **之后**才做静态字段校验（导致无网环境或域名错误掩盖后面的 cipher/TLS/UUID/password/Reality/Hysteria2 错误）。本方案将节点验证拆分为严格的 **Phase 1（零 DNS 纯静态校验）** + **Phase 2（DNS 解析与规范化装配）**：
+
+- **Phase 1 — 零 DNS 静态全量采集**（对每个节点顺序执行所有可检查项，将每项错/警 append 到 `issues`，绝不在首错返回）：
+  1. 节点类型检查（必须为 mapping、`type` 为受支持闭集枚举）；
+  2. 未知配置项键检查（白名单对比，未知键报 `unsupported_proxy_option`；若 `key_path` 回退为 `proxies[{idx}]`）；
+  3. 通用基础字段：`name` 非空安全文本、`server` 语法合法（主机名/IPv4/IPv6 格式合法；若是直接 IP 字面量则同步做私网/环回/保留网段检查，不发起 DNS）、`port` 为严格 `int` 且 `1..65535`（支持 `ports`/`mport` 时校验 Hysteria2 端口段语法）；
+  4. **全量协议静态校验（全部从原 `_endpoint()` 之后前移至此阶段）**：
+     - `anytls`：`password` 非空、`tls`/ALPN/fingerprint/`client-fingerprint`/`skip-cert-verify`（含 TLS 关闭告警 `insecure_tls_skip_verify`）、`dialer-proxy` 引用名格式；
+     - `ss` / `shadowsocks`：`cipher` 白名单（AEAD / 2022-blake3 系列）、`password`（含 2022 base64 长度检查）、`udp-over-tcp`/`plugin` 限制；
+     - `vless`：`uuid` 格式、`flow` 枚举、`network`（`tcp`/`ws`/`grpc` 及 `ws-opts`/`grpc-opts`）、`tls`/`reality-opts`（`public-key`/`short-id`）、`packet-encoding`、`fingerprint`、`skip-cert-verify`；
+     - `trojan`：`password`、`network`、`ws-opts`/`grpc-opts`、`tls`/`sni`/`servername`/`fingerprint`/`skip-cert-verify`；
+     - `hysteria2`：`password`、`ports`/`mport`、`up`/`down` 带宽格式、`obfs`/`obfs-password`、`sni`/`alpn`/`fingerprint`/`skip-cert-verify`；
+     - `tuic`：`uuid`、`password`、`congestion-controller`、`udp-relay-mode`、`version`、`alpn`/`sni`/`disable-sni`/`reduce-rtt`/`skip-cert-verify`；
+  5. **跨节点静态一致性与链式 DAG 检查**（`_plan_chain` / `dialer-proxy`）：
+     - 全集内重复 `name` 报错（定位到重复节点的 `proxies[{idx}].name`）；
+     - `dialer-proxy` 目标缺失（含选集外缺失）、自引用、环路、`>2` 跳限制均产生独立结构化 issue。
+
+- **Phase 2 — DNS 解析与 Mihomo/策略产物生成**：
+  - 仅在 Phase 1 产生 **0 个 `error` 级 issue** 且 `allow_resolve=True` 时执行 `_endpoint(...)` 解析 `server`；若 `allow_resolve=False`（`inspect` 预检），**跳过任何外网/系统 DNS 解析**。
+  - 若 `_endpoint(...)` 遇到 DNS 解析失败或解析结果为私网/环回地址，收集所有节点 DNS 错误为统一 `VPNValidationIssue` 后抛出聚合 `VPNConfigurationError(message, issues=...)`。
+  - 通过后应用 `default_name`（`proxy-1 .. proxy-k`）组装输出。
+  - **等价不变式**：任何在 `v1.7.17` 校验通过的合法输入，经 Phase 1 + Phase 2 生成的 `private_json`、`endpoints`、`summary`、`vpn_store.store_saved` 与 `load_configuration` 回放结果与 `v1.7.17` **逐字节完全一致**。
+
+### 1.5 `>16` 节点选择与执行流水线（H3, L3）
+
+1. **严格载荷 schema**：
+   - `POST /api/preinstall/vpn/inspect` 仅接受与 `validate` 相同的输入模式，但允许 `yaml` / `yaml_path` 最高解析 `MAX_INSPECT_NODES = 128` 个节点，`allow_resolve` 固定 `False`。禁止传 `input_mode='vm'`。
+   - `POST /api/preinstall/vpn/validate` 与 `POST /api/debian/vms/<name>/vpn` 在 `input_mode in ('yaml', 'yaml_path')` 时允许附加可选参数 `selected_indices`（仅前端勾选时发送；未勾选时请求体不带该字段以保持既有回归测试 `deepEqual` 契约）及可选 `inspect_token`。
+   - `input_mode == 'fields'` 禁止 `selected_indices`；`input_mode == 'vm'` 禁止任何多余键，保持 `_reuse_vpn()` 单一通用错误响应。
+2. **三段式明确执行流水线**：
+   - **Step A（全文件解析与顶层校验）**：解析完整 YAML（上限 128 节点）；采集顶层规范化警告（如自动忽略 `proxy-groups`/`rules`/`dns` 等 Clash 规则段），检测全文件节点重名映射。
+   - **Step B（严格筛选 `selected_indices`）**：若传入 `selected_indices`，校验其必须为 `list[int]`（排除 `bool`）、非空、`1 <= len <= 16`、严格递增（`selected_indices[i] < selected_indices[i+1]`）且全在 `1..total_nodes` 内。**不传 `selected_indices` 且 `total_nodes > 16` 时**：若为 `inspect` 返回全量诊断及 `over_limit=True`；若为 `validate` 返回含 `over_limit=True, node_count=N, max_nodes=16` 与 `too_many_nodes` error 的聚合错误，不截断、不默认前 16 条。
+   - **Step C（子集重编号与两阶段校验）**：按 `selected_indices` 抽出子集，将内部生成序号重编号为 `1..k`（`proxy-1 .. proxy-k`）并**保留 Step A 的顶层规范化 warning**；诊断报错中 `issue.node_index` 与 `key_path` 使用**原 YAML 1-based 序号**以便用户回文件定位，而输出 Mihomo JSON 与 `summary` 使用规范化 `1..k` 序号，确保 `vpn_store.store_saved` 和 `_check_policy` 回放完全一致。若选中节点通过 `dialer-proxy` 引用了**未被选中**的节点，报 `dialer_proxy_unselected`。
+3. **TOCTOU 防护 `inspect_token`（L3）**：
+   - 仅当 `input_mode == 'yaml_path'` 且走 `inspect` 时，由 `manager.py` 进程启动随机 `secrets.token_bytes(32)` 密钥对 `(resolved_path, st_dev, st_ino, st_size, st_mtime_ns)` 计算 HMAC-SHA256 十六进制标签返回为 `inspect_token`（不泄露任何路径或文件内容）。
+   - 用户后续带着 `yaml_path` + `selected_indices` + `inspect_token` 调用 `validate` 或绑定 VM 时，核对当前文件 `stat` 与原 HMAC 是否一致；若文件已被修改则拒绝并返回 HTTP `409` `yaml_file_changed`（提示用户重新点击检查后再导入）。
+
+### 1.6 API 边界与前端适配（M3, M4）
+
+- `manager.py`：
+  - `is_vpn_wire_route` 纳入 `'/api/preinstall/vpn/inspect'`。
+  - `VPNStoreError` 增加 `code: str = 'vpn_store_error'` 与 `issues: tuple[VPNValidationIssue, ...] = ()`；`_check_policy` 内部回放失败时转为固定结构化 error `code='store_replay_failed'`。
+  - `validate_vpn`（`595-609`）与 `POST /api/debian/vms/<name>/vpn` 在捕获 `VPNConfigurationError`/`VPNStoreError` 时**保留原顶层安全错误文案** `'节点或 YAML 未通过校验；请检查本地文件路径、权限及模板中的协议和节点字段。'` 与 error code `'vpn_validation_failed'`，并通过现有 `AppError(..., details=...)`（`1857-1859` 已自动序列化 `details`）挂载脱敏结构化字段 `{'issues': [...], 'error_count': int, 'warning_count': int, 'over_limit': bool, 'node_count': int | None, 'max_nodes': int}`。
+- `static/debian.js` & `static/preinstall.js`：
+  - `debian.js` 的 `req()` 抛出错误时附加 `err.details = data.details || null`；
+  - `preinstall.js` 与 `debian.js` 的 VPN 弹窗在收到 `err.details?.issues` 或调用 `/api/preinstall/vpn/inspect` 后，使用 `document.createElement` + `textContent` 纯 DOM 渲染可折叠多行诊断列表（序号、行号、字段位置、封闭中文提示与建议；**始终忽略 `err.message`，绝不使用 `innerHTML`**）；当节点总数 `17..128` 时显示节点勾选面板，全选/勾选最多 16 个后即可绑定与保存。
 
 ---
 
-### 2.2 G06：镜像下载前磁盘预检、安全断点续传与缓存自救
+## 2. G06：磁盘空间预检、HTTP `Range` 断点续传与下载缓存清理
 
-#### A. 下载前可用空间预检（`debian_builder.py`）
-1. 在 `ensure_debian_base_image`（以及 `ensure_debian_base_tar` 与 `build_golden_template` 入口）执行任何大文件下载或磁盘克隆前，调用 `shutil.disk_usage` 检查 `cache_dir` / `debian_root` 所在卷可用字节数：
-   - 下载阶段最小要求：`remaining_to_download + 512 MiB`（`512 * 1024 * 1024`）；
-   - 完整母镜像构建最小要求：`6 GiB`（覆盖镜像解压、rootfs 扩盘与安装缓存余量）。
-   - 不足时立即抛出明确错误码 `insufficient_disk_space`（携带所需 GiB 与当前可用 GiB 数值，不泄露用户名路径），触发诊断事件 `stage='error', error_code='insufficient_disk_space'`。
+### 2.1 磁盘空间双层预检（M7）
 
-#### B. 跨中断持久化的 HTTP Range 断点续传（`debian_artifacts.py`、`debian_builder.py`）
-1. **受控临时缓存文件**：
-   - 弃用每次生成随机路径的 `mkstemp`，改为在 `cache_dir` 下使用确定性安全路径：`.{artifact.key}.part` 与 `{artifact.key}.part.json`（均在创建与每次打开前校验 `not is_reparse_or_symlink`、`S_ISREG`、`st_nlink == 1`、当前 UID/Windows 属主权限 `0600`）。
-   - 元数据 JSON（受控字段）：`{'version': 1, 'artifact_key': str, 'source_key': str, 'url': str, 'expected_size': int, 'expected_digest': str, 'etag': str | None, 'last_modified': str | None, 'bytes_downloaded': int}`。
-2. **Range 协商与防混拼红线**：
-   - 仅当本地 `.part` 存在且大小 `0 < existing < candidate.size_bytes`、元数据文件校验合法且 `url == candidate.url`、`expected_size == candidate.size_bytes`、`expected_digest == candidate.digest` 时，通过扩展后的 `debian_artifacts.pinned_urlopen(..., extra_headers={'Range': f'bytes={existing}-'})` 发起续传：
-     - 响应 `206 Partial Content`：校验响应头 `Content-Range` 精确匹配 `^bytes <existing>-(\d+)/(\d+)$`（末字节与总大小合法），且若本地记录了强 `etag` 或 `last_modified` 则要求一致（弱/缺失 ETag 时至少保证 `last_modified` 与总大小一致，否则拒绝拼接并安全归零重下）。
-     - 响应 `200 OK` 或 `416 Range Not Satisfiable`：不追加，归零截断重新全量写入并更新元数据。
-   - **跨源切换零混拼**：从镜像源（如 `ustc`）切换至另一源（如 `official`）时，因为不同源时间戳或镜像包未必完全对齐，必须清空 `.part` 从 `0` 下载，**严禁跨源拼接字节**。
-   - **普通断网/取消保留进度，终局校验不放水**：网络超时/中断/用户取消时保留已落盘合法 `.part`（供下次直接续传，进度文案展示「已从 X MiB 断点续传」）；下载达到 `candidate.size_bytes` 后**仍从头到尾全量计算文件实际哈希 `hash_file(part_path, artifact.hash_algo)`**，校验严格相等后再原子 `os.replace` 为正式镜像并删除 `.part.json`。
-3. **满盘自救清理入口（`debian_builder.py`、`debian_engine.py`、`manager.py`、`static/debian.js`）**：
-   - 新增只读统计与受控清理方法 `clear_download_cache(state_dir, *, dry_run=True)`（对应 `POST /api/debian/golden/cache/clear`，请求体仅 `{dry_run: bool}`）：
-     - 仅扫描并计算/删除 `cache_dir` 下的 `*.part`、`*.part.json` 与已损坏/未完成的残留临时缓存（绝不触碰已创建的 `vms/`、运行锁目录以及已生效的 `golden/` 母镜像）。
-     - 前端在出现 `insufficient_disk_space` 或 `debian_disk_write_failed` 时，于准备面板展示「可释放未完成下载缓存 X MiB（不影响已有虚拟机与已建成模板）」的预览与清理按钮。
+在 `debian_artifacts.py` 新增 `check_disk_space(target_dir: Path, required_bytes: int, *, purpose: str, allow_macos_important_usage: bool = False) -> dict`：
+
+1. **解析目标卷**：解析 `target_dir`（若尚不存在则向上回溯至首个存在的祖先目录，要求非 symlink/reparse），确认对应真实挂载卷。
+2. **明确容量计算公式**：
+   - 下载单制品（`ensure_debian_base_tar` / `ensure_mihomo_linux` / `ensure_debian_gvproxy`）：
+     $$\text{required} = \max(0, \text{expected\_size} - \text{valid\_partial\_bytes}) + 512\,\text{MiB}$$
+   - 母镜像构建（`build_golden_template` 在 `preparing_tools` 之前与解压前执行，统一核对 `debian_root(state_dir)` 所在卷，跨卷传入 `staged_tar` 时仅计入临时工作区目标卷开销）：
+     $$\text{required} = \text{tar\_dl\_remaining} + \text{work\_disk\_peak}\,(5\,\text{GiB}) + \text{import\_copy\_peak} + \text{safety\_headroom}\,(2\,\text{GiB})$$
+     其中：
+     - macOS APFS 同一文件系统支持 `clonefile` 写时复制导入：`import_copy_peak = 0.5 GiB`（约 `7.5 GiB` 总下限）；
+     - Windows（`qemu-img convert` 复制为 `qcow2`）或非 CoW 跨卷场景：`import_copy_peak = 5 GiB`（约 `12.5 GiB` 总下限）。
+3. **macOS 可清除空间处理策略（Hard-block vs Warn）**：
+   - 基线用 `os.statvfs(ancestor).f_bavail * f_frsize` 得 `strict_free_bytes`。
+   - 当 `sys.platform == 'darwin'` 且 `allow_macos_important_usage=True` 且 `strict_free_bytes < required_bytes` 时：若 `GoldDebianVM` CLI 可执行（支持 `--volume-important-bytes <path>` 基于 `NSURLVolumeAvailableCapacityForImportantUsageKey` 查询，1s 超时降级），读取 `important_free_bytes`；
+   - 若 `important_free_bytes >= required_bytes`：**不阻断**，置 `warning = True` 并向构建进度与日志汇报提示「可用物理空间紧张，依赖 macOS 回收可清除空间」；
+   - 若两者均 `< required_bytes`（或非 macOS / helper 不可用时 `strict_free_bytes < required_bytes`）：**强阻断**，抛出 `DebianArtifactError('insufficient_disk_space', ...)`（HTTP `409`，含 `available_mib` 与 `required_mib`）。
+
+### 2.2 按源隔离的 HTTP `Range` / `If-Range` 断点续传（M5, M6, L1）
+
+1. **`pinned_urlopen` 扩展（`debian_artifacts.py:402`）**：
+   - 新增可选参数 `extra_headers: dict[str, str] | None = None`，严格白名单仅允许 `Range` 与 `If-Range`；
+   - `_PinnedHTTPSRedirectHandler.redirect_request()` 在固定端口/HTTPS/SSRF 校验通过后，显式保留原始请求中的 `Range` 与 `If-Range` 头部，防止 GitHub Releases / 清华镜像等重定向到对象存储后丢失断点区间。
+2. **断点续传源选择策略（M5：方案 a「按源文件名隔离 + 优先续传同源」）**：
+   - 每个镜像源使用独立确定性临时文件：`.debian13-{arch}-{source_key}.tar.xz.part`（工具件为 `.mihomo-{version}-{arch}.gz.part` / `.gvproxy-{version}-{plat}.part`）及同目录私有元文件 `{part}.json`（`0o600`，字段 `{source_key, expected_sha256, expected_size, etag, last_modified, downloaded_bytes, updated_at}`）。
+   - 在 `ensure_debian_base_tar` 选择候选列表时，若存在校验合法（非 symlink、单硬链 `nlink==1`、属主一致、`expected_sha256` 一致、`0 < size <= expected_size`）的 `.part` 文件且其 `source_key` 在本次允许的候选列表中，将对应 `source_key` 重排为首选；若该源本次续传失败，降级切换到下一候选源各自的 `.part` 文件，**从根源杜绝两个镜像源向同一个 `.part` 文件混写字节**。任意镜像源完成 SHA-256 全量校验并通过 `os.replace` 原子落盘为正式镜像后，立即清理同制品其他 `.part`/`.part.json` 残余文件。
+3. **HTTP 状态码前置处理与安全打开写回（M6, L1）**：
+   - 调用 `pinned_urlopen(..., extra_headers=...)` 时，必须在捕获通用 `OSError` 前单独捕获 `urllib.error.HTTPError`：
+     - **`206 Partial Content`**：严格正则解析 `Content-Range: ^bytes (\d+)-(\d+)/(\d+|\*)$`：验证 `start == offset`、`end >= start`、若 total 非 `*` 则必须等于 `expected_size` 且 `offset + remaining <= expected_size`。若校验失败（如服务器返回错位范围），立即关闭并删除 `.part`/`.part.json` 后重试全量。
+     - **`200 OK`**：镜像站不支持或忽略 `Range`；立即对已打开的 `fd` 执行 `os.lseek(fd, 0, os.SEEK_SET)` + `os.ftruncate(fd, 0)` 从字节 `0` 覆写，重置 `.part.json`。
+     - **`416 Range Not Satisfiable`**：核对当前已 `fstat` 确认的 `offset`：若 `offset == expected_size`，**跳过下载直接进入 SHA-256 校验**；若 `offset != expected_size`（过长或失效），立即关闭并清理 `.part`/`.part.json` 后重头下载（每次尝试最多 1 次）。
+   - **单 FD 原子校验写回与 Checkpoint（L1）**：打开 `.part` 时用 `pcompat.open_nofollow(..., os.O_RDWR | os.O_CREAT, 0o600)`；续传前检查 `os.fstat(fd)` 的 `(st_dev, st_ino, st_size == offset, st_nlink == 1)`（Windows 同步做 `verify_windows_owner`）。流式写入每满 `16 MiB` 执行 `os.fsync(fd)` 并原子替换 `.part.json`（`mkstemp` + `fsync` + `os.replace`）。`cancel_check()` 或 `_MIRROR_SLOW_WINDOW_SECONDS`（60 秒慢镜触发）中断前先刷新当前 `downloaded_bytes` 至磁盘再退出循环，确保已落盘字节可继续复用。
+4. **`.part` 保留 vs 删除精确语义表**：
+
+| 场景 | `.part` 与 `.part.json` 处理 | 理由 |
+|---|---|---|
+| 网络超时 / 读中断 / 慢镜像触发 | **保留**（fsync 当前字节） | 下次同源优先从断点续传 |
+| 用户取消构建 (`cancel_check`) | **保留**（fsync 当前字节） | 用户重点构建无需重下已获数据 |
+| HTTP `416` 且 `offset == expected_size` | **保留并直跳 SHA-256 校验** | 本地可能已完整，避免白丢几百 MiB |
+| HTTP `200` | **原地 `ftruncate(0)` 覆盖** | 上游忽略 `Range`，回退全量 |
+| HTTP `416` 且 `offset != expected_size` | **立即删除**后从 0 重下 | 本地断点失配 |
+| `Content-Range` 头格式/边界不符 | **立即删除**后从 0 重下 | 防区间漂移损坏产物 |
+| `verify_digest` SHA-256 不匹配 | **立即删除** | 断点数据存在比特损坏或上游被替换 |
+| `.part.json` 损坏 / 哈希变更 / 非法 symlink / `nlink!=1` | **立即删除** | 拒绝不信任断点状态 |
+
+### 2.3 受控下载缓存查看与清理（H4, L2）
+
+1. **接口与返回格式**：
+   - `GET /api/debian/cache`（复用或通过 `POST /api/debian/cache/clear` with `{"dry_run": true}`）：返回统计数字 **不含任何路径或文件名**：
+     `{'ok': True, 'dry_run': bool, 'part_files_count': int, 'part_bytes': int, 'stale_dirs_count': int, 'stale_dirs_bytes': int, 'total_reclaimable_bytes': int, 'cleared_bytes': int}`。
+2. **并发锁层次防死锁契约（H4）**：
+   - 在 `debian_engine.py` 修复既有锁覆盖面：`prepare_golden('import')` 与 `prepare_golden('ensure-tools')` 也在检查完 `self.lock` / 登记 `operations['__golden__']` 之后取得 `_acquire_build_lock(self.state_dir)`（或在释放 `self.lock` 后立即获取 `build.lock`）；
+   - 定义严格加锁偏序：**`Controller.lock`（仅内存态短暂检查） → 释放 `Controller.lock` → `_acquire_build_lock(state_dir, blocking=False)`**；严禁任何函数在持有 `build.lock` 时获取 `Controller.lock`；
+   - `clear_download_cache` 执行步骤：
+     1. 获取 `Controller.lock`：检查 `'__golden__' in self.operations`、任何 VM 处于 `'starting'`/存在运行操作、`golden_build_status().get('active')`；任一为真立即抛出 `409 busy`；若非 `dry_run` 则临时登记 `self.operations['__golden__'] = {'action': 'cache-clear', ...}`；释放 `Controller.lock`。
+     2. 非阻塞尝试 `_acquire_build_lock(state_dir)`（`dry_run` 也尝试，若被占则返回 `409 build_in_progress`），在 `finally` 中解锁释放 `build.lock` 与 `operations['__golden__']`。
+3. **绝对精准的文件清理白名单与非跟随统计（H4, L2）**：
+   - `downloads/` 目录仅扫描直属文件，且**必须**满足严格正则表达式：
+     - `^\.debian13-(?:arm64|amd64)(?:-[a-z0-9_-]+)?\.tar\.xz\.part(?:\.json)?$`
+     - `^\.(?:mihomo|gvproxy)-[a-z0-9._-]+\.part(?:\.json)?$`
+   - 删除前强制 `lstat()` 检查：`S_ISREG`、`nlink == 1`、`not is_reparse_or_symlink`、POSIX `st_uid == os.getuid()` 或 Windows `verify_windows_owner`。
+   - `tmp/` 目录仅针对**无锁的** `gold-deb-builder-*` 过期工作目录调用 `_cleanup_stale_builder_dirs`（统计大小采用 `os.scandir` 显式 `follow_symlinks=False` + 条目与深度上限保护，防止恶意深度目录遍历 L2）。
+   - **明确永不触碰名单**：已验签落盘的 `debian13-*.tar.xz`、`golden/`、`vms/`、`bin/`、`tmp/run-*`、`build.lock`。
 
 ---
 
-### 2.3 G12：基于既有白名单的「一句话脱敏故障摘要」
-1. **单源数据不变量（`diagnostics.py`）**：
-   - 新增纯函数 `build_fault_summary(summary_obj: dict) -> dict`，**唯一输入**为 `export_diagnostics_bundle` 同源构造的脱敏 `summary_obj`（严禁另读未脱敏日志文件）。
-   - 返回固定结构：
-     ```json
-     {
-       "status_kind": "build_failed | network_failed | env_missing | disk_low | healthy",
-       "failed_stage": "downloading_debian | preflight | ...",
-       "error_code": "proxy_not_http_protocol",
-       "headline": "准备环境在「下载系统」阶段停止：所填本地端口不是 HTTP 代理（疑似填成了 SOCKS5 端口）。",
-       "next_action": "请在代理软件中确认 HTTP/混合端口（如 7897 / 7890）后重试。",
-       "copy_text": "GoldVM 脱敏诊断摘要\n版本: ... | 平台: ... | 剩余磁盘: ... GiB\n阶段: ... | 错误码: ...\n结论: ...\n建议: ..."
-     }
-     ```
-   - 新增摘要构建辅助 `collect_redacted_summary_only(...) -> tuple[dict, dict]`（不写磁盘 ZIP、不碰桌面，仅内存组装 `summary_obj` 并生成 `fault_summary`），对应只读路由 `GET /api/diagnostics/summary`；同时 `export_diagnostics_bundle` 的返回值 `public_info` 新增 `fault_summary` 字段。
-2. **前端展示（`static/index.html`、`static/diagnostics.js`）**：
-   - 打开「导出脱敏诊断日志」弹窗即自动加载并渲染 `fault_summary` 预览区（阶段标签 + 一句话结论 + 建议 + 「复制脱敏摘要」按钮）；默认仅驻留本机，绝不自动外发。
+## 3. G12：诊断单源脱敏故障摘要（M8, L4）
+
+### 3.1 单一构建源与 Zero-Side-Effect 路径（M8）
+
+在 `diagnostics.py` 抽离纯粹静态聚合函数：
+
+```python
+def _build_summary_obj(
+    state_dir: Path,
+    *,
+    registry_snapshot: dict | None = None,
+    macos_snapshot: dict | None = None,
+    debian_snapshot: dict | None = None,
+    proxy_port: int | None = None,
+    dns_probe: bool = False,
+) -> dict
+```
+
+- `export_diagnostics_bundle(...)` 调用 `_build_summary_obj(..., dns_probe=True)` 生成包内 `summary.json`（行为与现有测试兼容，保留桌面导出路径逻辑）；
+- 新增 `collect_redacted_summary_only(state_dir, ...)` 固定传入 **`dns_probe=False`**，从根源上保证：
+  1. **绝不**调用 `_check_dns_fake_ip_suspected()`（零外部/系统 DNS 探测，零端口等待）；
+  2. **绝不**调用 `_resolve_desktop_dir()`（避免在 macOS 弹出或触发 Desktop 目录 TCC 权限检查）；
+  3. **绝不**调用 `_ensure_private_diagnostics_dir()` 或 `_write_exclusive_zip()`（零磁盘写入）。
+
+### 3.2 严格脱敏格式与限流（L4, M8）
+
+- **单行 / 多行简短复制文本 `copy_text`**（固定 5 行左右，约 350 字符内）：
+  - 包含：App 版本、OS 大类与架构（如 `macOS arm64` / `Windows amd64`，**省略具体系统小版本号、用户名与主机名**）、VM 统计总数与状态分布、Debian 母镜像/组件就绪标记、近条异常代码（`error_codes`）；
+  - **字段安全门控**：所有放入 `copy_text` 的错误/原因代码必须经 `_clean_code(val)`（`^[a-z0-9_-]{1,48}$`）再映射为固定短代码/标签；**严格剔除** `proxy_port`、本地磁盘路径、IP、节点名与日志行原文（L4）。
+- **端点与并发限流**：
+  - 在 `manager.py` 注册 `GET /api/diagnostics/summary`（遵循现有回环地址与 `Authorization` token 鉴权）；
+  - 通过模块级 `threading.Lock` 保护，配合 `1.0s` 单调时钟微缓存（`TTL = 1.0s`），防止前端频繁刷新或恶意高频请求打爆 `ps`/磁盘扫描线程。
+- **前端界面（`static/index.html` + `static/diagnostics.js`）**：
+  - 在 `#diagnostics-dialog` 内新增「查看脱敏故障摘要」卡片及「复制简短故障摘要」按钮（与既有「导出完整诊断包」按钮并列），使用 `textContent` 显示摘要并通过剪贴板 API 一键复制。
 
 ---
 
-### 2.4 G07：Debian 纯 CLI 无头轻量运行模式（Headless Mode）
-1. **注册表与 API 契约（`debian_registry.py`、`debian_engine.py`、`manager.py`、`API_CONTRACT.md`）**：
-   - `debian-registry.json` 条目新增可选布尔字段 `headless: bool`（缺省 `False`）。`_validate_registry` 严格校验若存在 `headless` 必须是 `bool`。
-   - `create_vm` 允许可选布尔 `headless: bool = False`；新增 `POST /api/debian/vms/<name>/headless`（请求体 `{enabled: bool}`，与 `/clipboard` 对称，运行中修改时提示「下次启动生效」）；`action('start')` 允许可选覆盖参数 `headless: bool`（未传则取 `entry.get('headless', False)`）。
-   - `debian_engine.state()` 每个 VM 返回新增：`headless_enabled: bool`（已保存默认模式）、`headless_effective: bool | None`（运行态实际启动模式）。
-2. **Launcher 与秘密生命周期防泄漏保证（`debian_launcher.py`）**：
-   - CLI 新增互斥参数 `--headless` / `--desktop`（默认 `--desktop` 保持 100% 向后兼容）。`debian_engine._spawn_launcher` 探针检测 `--headless` 支持情况并在 `status.json` 写入 `headless: bool`。
-   - **客机引导分叉 `_build_guest_boot_script(..., headless: bool = False)`**：
-     - 当 `headless=True` 时：
-       - **跳过** `Xtigervnc`、`openbox`、`tint2`、`vncconfig`、`fcitx5`（及 `ime_packages` 安装）；
-       - **跳过** 启动 `claude-desktop --no-sandbox --disable-gpu`；
-       - **保留** 宿主机网络围栏、`mihomo` 启动、代理环境变量、时区同步、共享目录挂载及串口回执；
-       - 不写入 `vnc-pass` 秘密文件（`vnc_pass_file = None`）。
-   - **关键安全修正（无 VNC 场景下的 `vpn_config_file` 擦除时机）**：
-     - 现有 `debian_launcher.py:1886` 仅在 `vnc_ready` 变 `True` 时调用 `_cleanup_stage_secrets`。
-     - 当 `headless=True` 时不会探测 VNC；因此在 `headless=True` 下：
-       1. 在 `_build_guest_boot_script` 的 `secret_cleanup` 后通过串口输出固定消费回执 `GVM_SECRETS_CONSUMED=<secrets_nonce>`（复用既有 `secrets_nonce` 机制，并把 `vmshare` 与 `qemu-iso-davfs` 两路均对齐支持串口消费回执）；
-       2. 主循环检测到 `GVM_SECRETS_CONSUMED=<secrets_nonce>`（或 `vm_ready` 后最长兜底超时如 120s 确认客机已进入运行后）立即调用 `_cleanup_stage_secrets((vpn_config_file,))` 覆写并删除暂存配置文件；进程 `finally` 兜底照旧保留。
-   - **禁用桌面动作兜底**：当 `headless_effective is True` 时，调用 `action('open-vnc')` 立即以 `409 headless_mode_no_desktop` 明确拒绝（不返回模糊的 `vnc_not_ready`）。
-3. **前端交互（`static/debian.js`）**：
-   - VM 卡片顶部信息行展示运行模式（`桌面模式` / `纯 CLI 无头模式` 及待重启生效提示）；操作菜单支持切换「默认使用纯 CLI 无头模式 / 默认使用桌面模式」；无头运行态隐藏或禁用「打开桌面」并在提示中解释原因。
+## 4. G07：Debian 无桌面共享目录协同运行模式
+
+### 4.1 B1 决策与定位：无桌面共享目录协同模式（方案 a）
+
+**明确选型方案（a）—— 零图形界面、零入站网络端口、基于宿主机共享目录与预置服务的自动化执行模式**：
+
+1. **命名与 UI 如实告知文案（B1 要求 #1、#2）**：
+   - UI 名称统一为**「纯 CLI 无桌面运行（共享目录协同 · 无 SSH / 无图形界面）」**；
+   - 在启动确认说明与卡片提示明确告知用户：
+     > *“本模式不启动桌面环境（Xtigervnc / Openbox / fcitx5 / Chromium / Claude Desktop），可显著降低内存与耗电；同时**不开放 VNC 与 SSH 端口，无法通过远程终端登录交互**。请在桌面模式下提前配置好客机自启服务/脚本，启动后通过挂载的 `/mnt/shared/<共享名>` 交换任务与产物，或查看串口启动日志。”*
+2. **安全边界**：
+   - 保持 `ssh_host_*` 删除状态（零 SSH daemon、零公钥注入面）；
+   - `DebianPacketPolicy(..., vnc_port=None)` 对**所有**入站 TCP 端口实现零放行；`gv.yaml` 完全省略 `forwards:` 段；
+   - **绝不**自动执行宿主机共享目录 `/mnt/shared/<name>` 中的任意文件（防止读写共享目录成为宿主机命令注入提权通道）；
+   - 无需重构已有 `golden` 母镜像即可直接支持现有已完成构建的 Debian 13 镜像。
+
+### 4.2 双端底层对称改造与凭证闭环（H5, H6, L6）
+
+1. **`debian_policy.py`（H6，同时确保 `packet_policy.py` 保持 0 改动）**：
+   - `DebianPacketPolicy.__init__(..., vnc_port: int | None = 5901, ...)`:
+     - 若 `vnc_port is not None`，仍要求 `type(vnc_port) is int and 1 <= vnc_port <= 65535 and vnc_port != 53`；
+     - `host_share_port` 校验仅在 `vnc_port is not None` 时排除 `vnc_port`；
+     - `_data()` 第 173 行调整为：
+       `management = (self._vnc_port is not None and p.protocol == 6 and peer == self.gateway_ip and local_port == self._vnc_port)`
+     - 当 `vnc_port is None` 时，所有网关转发来的入站 TCP SYN 包均被策略直接 Fail-Closed 拦截（非 DHCP/ARP 一概丢弃）。
+2. **`debian_launcher.py` 双端对称与凭证回执生命周期（H5, H6, L6）**：
+   - CLI 参数新增 `--headless`（默认 `False`），同时作用于 macOS `run_vm(..., headless: bool = False)` 与 Windows `_run_vm_windows_qemu(..., headless: bool = False)`，并透传至 `_offline_policy(mac, vnc_port=None if headless else GUEST_VNC_PORT)`。
+   - **统一 `secrets_nonce` 与 macOS VirtioFS 回执机制（H5）**：
+     - 无论桌面模式还是无桌面模式，在 macOS `run_vm` 与 Windows `_run_vm_windows_qemu` 均生成 `secrets_nonce = secrets.token_hex(16)`（验证 `^[0-9a-f]{32}$`）；
+     - 保持客机 `/dev/hvc0` 与 `/dev/ttyS0` 严格为 root 只写（不加 `chmod 0666`），非特权 `golduser` 无法伪造串口标记；
+     - 在 `_guest_boot_script(..., headless=False, secrets_nonce=...)` 中：
+       - **Secrets 消费后立即回执**：`virtiofs` 路径在完成 `/run/gold-vpn` 卸载（protected 成功/失败与 offline 分支均覆盖）以及（若非 headless）`/run/gold-vnc` 卸载后，立即由 root 向 `serial_dev` 写入 `GVM_SECRETS_CONSUMED=<secrets_nonce>`；`qemu-iso-davfs` 路径继续在卸载 `/run/gold-secrets` 后写入同一 `GVM_SECRETS_CONSUMED=<secrets_nonce>`；
+       - **取消竞争性固定时间清理（消除 120s 误删风险）**：移除一切固定超时强删未消费凭证的逻辑；宿主轮询若在 120s 内未收到回执或 `vnc_ready` / `GVM_HEADLESS_READY`，仅写 `status['secrets_wipe_warning'] = 'consumption_receipt_missing'` 告警，而正常销毁仅发生在：(a) 收到匹配的 `GVM_SECRETS_CONSUMED=<secrets_nonce>`（Windows QMP 弹出 `dev-secrets` + `_secure_unlink`；macOS 擦除暂存 `vnc-pass`/`vpn-config.yaml`），(b) 桌面模式 `vnc_ready` 成立，或 (c) `finally` 退出清场。
+   - **`headless=True` 在引导脚本及启动器内的精确行为**：
+     - **跳过资源**：不生成/不挂载 `gvm-vnc`（macOS）或不在 `GVMSECRETS` ISO 写入 `vnc-pass`（Windows；若为 offline + 无共享目录 + headless，完全不创建与挂载 `GVMSECRETS` ISO，`has_secrets_media=False`）；
+     - **跳过网络转发与剪贴板转发**：`gv.yaml` 完全省略 `forwards:` 节（L6，与 `debian_builder.py` 一致）；`DebianPacketPolicy` 传 `vnc_port=None`；Windows 分支跳过禁用剪贴板时的 `golduser` 剪贴板状态 root 转发代码块（`debian_launcher.py:778-795`）；
+     - **无桌面客机执行块**：仅执行挂载共享目录（`/mnt/shared/<share>`）与 Mihomo/离线时钟设置；写入非涉密环境文件 `/run/gold-headless.env`（`0644`，含 `GOLD_HEADLESS=1` 与 protected 模式代理变量，供后台服务读取）；跳过所有 `Xtigervnc`/`openbox`/`fcitx5`/`chromium`/`claude-desktop`/剪贴板守护启动步骤；最后输出 `GVM_HEADLESS_READY=<secrets_nonce>`；
+     - **启动器就绪检测 & `--self-test`**：不再启动 VNC 端口探活循环，改为在串口日志监控循环中等待 `GVM_SECRETS_CONSUMED=<secrets_nonce>`（当存在暂存凭证介质时）与 `GVM_HEADLESS_READY=<secrets_nonce>`；`--self-test` 模式下即以二者成功作为通过判据并执行有序关机。
+
+### 4.3 控制器状态机、接口门禁与 UI 闭环（M9, L5, L7）
+
+1. **`status.json` 新字段**：双端启动器初始化及每次刷新 `status.json` 均写入：
+   - `'headless': bool(headless)`
+   - 若 `headless=True`：`'vnc_port': None`, `'vnc_ready': False`, `'clipboard_effective': None`, `'clipboard_guest_enforced': None`。
+2. **`debian_engine.py` 状态与门禁（M9, L5, L7）**：
+   - `action()` 参数白名单新增 `'headless'`：`type(headless) is bool`，默认 `False`；**仅当 `act == 'start'` 时允许传入**，其余 action 传入非缺省/任意 `headless` 均报 `400`；
+   - `_spawn_launcher` 源码能力探测增加 `'--headless'` 标志检查：若请求 `headless=True` 且启动器脚本缺少 `--headless`，**Fail-Closed** 直接返回 `409 launcher_outdated`（与旧版辅助引擎报错风格一致），绝不降级成桌面启动；
+   - **过渡态预约保留（L5）**：`self.operations[name] = {'action': 'start', 'headless': headless, ...}`；在 `state()` 中：
+     - `vm_state == 'starting'` 且尚未读到本次 `status.json` 前，`headless_effective = bool(op.get('headless', False))`；
+     - 有 live `status` 时，`headless_effective = bool(status.get('headless', False))`；停机时为 `False`；
+     - 输出 `clipboard_applicable = not headless_effective`，当 `headless_effective=True` 时 `clipboard_effective=None`、`clipboard_guest_enforced=None`；
+   - **桌面相关 action 严格阻断（M9, L7）**：在 `with self.lock:` 内部、抢占 `self.operations[name]` 与探测 gvproxy/VNC 之前，对 `open-vnc`、`copy-vnc-password`、`reveal-vnc-password` 检查 `if vm_state in ('starting', 'running', 'stopping') and headless_effective:` -> 抛出 `DebianControllerError('此虚拟机当前以纯命令行无桌面模式运行，未启动图形桌面', 'headless_mode_no_desktop', 409)`（停机状态下的 `copy-vnc-password`/`reveal-vnc-password` 保留既有行为不变）。
+   - `debian_launcher.py` / `debian_engine.py` 在 `headless=True` 时完全跳过串口剪贴板强制标记扫描，节省无谓轮询并消除错配告警。
+3. **`static/debian.js` 状态与操作渲染（M9）**：
+   - `chipFor(vm)`（`1606`）：区分 `vm.headless_effective ? '运行中 · 纯 CLI（无桌面）' : (vm.vnc_ready ? '运行中' : '运行中 · 桌面还在启动')`；
+   - `renderCard(vm)`（`1790`）：当 `vm.clipboard_applicable === false` 时显示 `剪贴板：纯 CLI 模式未启用`（避免触发“本次启动状态未知”及“强制状态未知”警告）；
+   - `actionsFor(vm)`：停机状态下除主按钮「启动桌面」外，在操作菜单（或次按钮）提供「纯 CLI 无桌面启动…」，点击后给出不含 SSH/VNC 的明确说明；运行 `headless_effective=True` 时隐藏「打开桌面」「复制/显示桌面密码」；
+   - `cardModel(vm)`（`1764`）与 `navSig`（`2095`）纳入 `Boolean(vm.headless_effective)` 与 `vm.clipboard_applicable !== false`。
 
 ---
 
-## 3. 跨文件改动清单
+## 5. 回滚策略与验收测试矩阵
 
-| 模块 | 改动概要 |
+### 5.1 回滚策略
+
+- 所有改动严格限定在独立特性分支 `feat/p0-ux-headless`，不改动既有 `packet_policy.py`（macOS `PACKET_SHA256` 校验保持原样）及现有 `golden` 母镜像结构。
+- 若发现单功能异常：
+  - **G01**：可独立保留 `_node` Phase 1/2 重构或回退 `inspect` 路由与前端订阅筛选组件，不影响既有单节点/<=16节点 `validate` 语义；
+  - **G06**：`.part` 续传可在 `ensure_debian_base_tar` 无断点时退化为全量直写，`clear_download_cache` 仅清理白名单 `.part` 文件，绝不影响已安装镜像；
+  - **G12**：`/api/diagnostics/summary` 与既有诊断导出完全解耦；
+  - **G07**：`headless` 默认 `False`，不影响既有桌面模式任何启动路径与数据结构。
+
+### 5.2 验收与回归测试矩阵
+
+| 领域 | 测试文件与关键用例 |
 |---|---|
-| `safe_yaml.py` | `SafeYAMLError` 增加 `code` 与 `line` 定位（仅行号，不含行原文） |
-| `vpn_config.py` | `VPNValidationIssue` 模型、`VPNConfigurationError(issues=...)`、`_RUBY_YAML` 稳定 token:line 输出、静态阶段全量错误聚合、修正 `_anytls_static` 阶段序、`inspect_submission` 与子集索引校验 |
-| `vpn_store.py` | 支持 `selected_indices` 子集裁剪传递与 `store_submission` 结构化错误透传 |
-| `manager.py` | 新增 `/api/preinstall/vpn/inspect`、`/api/diagnostics/summary`、`/api/debian/golden/cache/clear`、`/api/debian/vms/<name>/headless`；`validate_vpn` 对非 `vm` 模式透传白名单 `issues` 与 `over_limit` |
-| `debian_artifacts.py` | `pinned_urlopen` 支持受控 `extra_headers`（`Range`）并返回状态码/响应头供断点续传核验 |
-| `debian_builder.py` | 下载/构建前 `shutil.disk_usage` 硬预检、安全 `.part` + `.part.json` 同源 Range 断点续传（禁跨源混拼，全量哈希终验）、`clear_download_cache` |
-| `diagnostics.py` | `build_fault_summary` 与 `collect_redacted_summary_only` 单源脱敏摘要推导 |
-| `debian_registry.py` | 注册表校验并持久化 `headless: bool`，新增 `set_debian_headless` |
-| `debian_launcher.py` | `--headless`/`--desktop` 参数、无头引导脚本（无 GUI/Electron）、串口消费秘密回执清理 `vpn_config_file` |
-| `debian_engine.py` | `create_vm`/`action('start')`/新方法 `set_headless` 接入，无头态拒绝 `open-vnc`，`state()` 暴露 `headless_enabled`/`headless_effective`、`clear_download_cache` |
-| `static/debian.js`, `static/preinstall.js`, `static/diagnostics.js`, `static/index.html`, `static/style.css`, `API_CONTRACT.md` | 兼容矩阵、逐条无值报错、>16 节点序号勾选、磁盘清理预览、一句话摘要卡、无头模式开关与文档同步 |
+| **G01 解析器与全量报错** | `tests/test_vpn_config.py` & `tests/test_safe_yaml.py`：<br>1. 双解析器对齐矩阵测试（同一异常语料在 macOS Ruby `Psych` 与 Windows `safe_yaml` 返回同一 `code` 与物理 `line`，含 Tab、重复键精确行号、EOF 语法截断、锚点/别名、块标量、歧义标量 `yes`/`0x1F`/`1_000`/`1:30`）；<br>2. `_node()` Phase 1 前置验证：多节点混合坏端口/坏密码/坏 cipher/坏 UUID/缺失 `dialer-proxy`/`skip-cert-verify` 关闭 TLS + 私网 IP，**无 DNS 请求**即可一次性返回全部定位错误的 `VPNValidationIssue`；<br>3. `key_path` 闭集测试（未知键不泄漏键名）、`inspect` 未知 `type` 返回 `None`；<br>4. 合法输入与 `v1.7.17` 产物逐字节一致 + `vpn_store.store_saved` / `_check_policy` 回放全绿。 |
+| **G01 >16 节点筛选与边界** | `tests/test_manager.py` & `tests/test_preinstall_ui.js`：<br>1. 30 节点订阅通过 `/api/preinstall/vpn/inspect` 成功汇总（仅返回脱敏摘要），`selected_indices=[2, 18, 25]` 通过重编号 `1..3` 保留顶层警告且正确报错引用未选中 `dialer-proxy`；<br>2. `yaml_path` + `inspect_token` 在原文件被修改后返回 `409 yaml_file_changed`；<br>3. `vm` 模式传 `selected_indices` 与其余非法参数保持**唯一相同单句错误**与 `details=None`；<br>4. `preinstall.js` 既有 `deepEqual`（默认无 `selected_indices`）与忽略 `err.message`、禁用 `innerHTML` 测试全数通过并新增多错展示测试。 |
+| **G06 预检/续传/清理** | `tests/test_debian_artifacts.py` & `tests/test_debian_builder_and_launcher.py`：<br>1. 磁盘预检：正常通过、APFS clone vs non-CoW 阈值阻断（`409 insufficient_disk_space`）、macOS purgeable space 告警不误杀；<br>2. 本地 HTTP 测试桩：`206` 精确 `Content-Range` 分段续传、`200` 退回从头覆盖、`416` 已完成直跳 SHA-256 校验、`416` 错位清除重下、`Content-Range` 错位丢弃；<br>3. 多镜像不混写验证（source 1 失败 `.part` 隔离，优先续传匹配 source，成功后清理兄弟 `.part`）；<br>4. `clear_download_cache`：`build.lock` 持有或活跃任务报 `409`、保留已验签 `.tar.xz`/`golden`/`vms`/`bin`/`tmp/run-*`、仅删除正则匹配 `.part`/`.part.json` 与无锁旧工作目录、忽略 symlink/`nlink>1`、`dry_run` 无路径泄露。 |
+| **G12 脱敏故障摘要** | `tests/test_diagnostics.py` & `tests/test_manager.py`：<br>1. `collect_redacted_summary_only` 验证不触碰 `_check_dns_fake_ip_suspected`、不触发 `_resolve_desktop_dir`（零 Desktop TCC）、不落盘 zip；<br>2. 断言 `copy_text` 不含文件路径、IP、用户名、节点名、`proxy_port`、系统详细小版本号，且动态异常文本经闭集码表过滤；<br>3. `GET /api/diagnostics/summary` 验证未鉴权 `401`/限流缓存命中。 |
+| **G07 无桌面共享目录模式** | `tests/test_debian_policy.py` & `tests/test_debian_builder_and_launcher.py` & `tests/test_debian_engine.py` & `tests/test_debian_ui.js`：<br>1. `DebianPacketPolicy(..., vnc_port=None)` 丢弃含 `5901` 在内的一切入站 TCP 连接，`packet_policy.py` 保持不变；<br>2. macOS `virtiofs` 与 Windows `qemu-iso-davfs` 双端启动器测试：验证 `headless=True` 不生成 `vnc-pass`、不写入 `gv.yaml` `forwards:`、不触发 Windows 禁用剪贴板 root 转发、正确接收带 `secrets_nonce` 的 `GVM_SECRETS_CONSUMED` 与 `GVM_HEADLESS_READY` 后立即安全擦除暂存凭证、无竞争性 120s 删凭证；<br>3. **端到端共享目录协同验收用例（B1 要求 #3）**：通过模拟无桌面启动器 + 共享目录，在宿主机投递任务文件至挂载目录，模拟客机预置脚本读取并写回结果文件后正常收结果与关闭 VM，全程确认零 VNC 监听端口、零桌面进程指令、`headless_effective=True`；<br>4. 状态机与门禁：`open-vnc`/`copy-vnc-password`/`reveal-vnc-password` 在 headless 运行/启动/关机态均前置返回 `409 headless_mode_no_desktop`；旧版缺少 `--headless` 启动器 Fail-Closed 返回 `409 launcher_outdated`；`clipboard_applicable=false` 时 JS 卡片无状态未知误报、状态芯片显示「运行中 · 纯 CLI（无桌面）」。 |
 
 ---
 
-## 4. 安全边界、异常兜底与回滚策略
+## 6. 首轮独立评审意见响应对照表（`REVIEW_PLAN_010` 闭环追踪）
 
-1. **防回显与防 XSS**：所有后端 `issues` 与 `fault_summary` 仅包含受控枚举码/整数/白名单键路径；前端一律经本地字典映射 + `textContent` 渲染。
-2. **断点续传防混包**：必须同时满足 URL 一致 + `Content-Range` 精确匹配 + ETag/Last-Modified 兼容，且最终全量重算哈希等于 `candidate.digest`；任意不一致自动丢弃 `.part` 从零重下。
-3. **无头模式秘密零残留**：即使不启动 VNC，也必须由串口消费回执 + `finally` 双重擦除暂存代理配置。
-4. **回滚策略**：全部改动位于独立特性分支 `feat/p0-ux-headless`；所有新增字段在注册表与 API 中均为向后兼容可选字段（缺省值行为与 `v1.7.17` 完全一致），若需回滚只需切回 `origin/main`，既有已创建的 VM 配置与磁盘镜像无需迁移即可继续启动。
-
----
-
-## 5. 验收测试矩阵
-
-1. **G01（`tests/test_vpn_config.py`, `tests/test_vpn_store.py`, `tests/test_manager.py`, `tests/test_preinstall_ui.js`, `tests/test_debian_ui_regressions.js`）**：
-   - 复现原 12 组场景：第 2/3 项端口错分别返回 `proxies[2].port` / `proxies[3].port`；Sample 08 一次返回 3 条独立错误（端口 + 空密码 + 引用缺失）；重复键返回 `yaml_duplicate_key` 及安全行号；
-   - `>16` 节点（如 17 节点及含不支持协议）返回 `over_limit=True` 与 `inspect` 无敏感列表；勾选 1–16 个节点可成功裁剪入库，漏选 `dialer-proxy` 上游时精确报错；
-   - 严苛反向安全断言：注入密钥/密码/真实 IP/节点 `name` / XSS payload 绝不出现在任何 `issues`、HTTP 响应或 DOM 中；`_reuse_vpn` 仍保持单一错误文本。
-2. **G06（`tests/test_debian_builder_and_launcher.py`, `tests/test_debian_engine.py`）**：
-   - 模拟低磁盘空间在发起网络请求前即精确阻断 `insufficient_disk_space`；
-   - 本地 stub HTTPS 服务器测试 `206 Partial Content` Range 续传、服务器返回 `200` 回退全量、ETag 变化强制归零重下、跨镜像源切换不混拼、最终哈希错拒收并清理、`clear_download_cache(dry_run=True/False)` 不触及 `vms/` 与 `golden/`。
-3. **G12（`tests/test_diagnostics.py`, `tests/test_diagnostics_ui.js`）**：
-   - 覆盖构建失败、代理错配、满盘、正常态摘要生成；验证注入假账号/路径/代理串在 `fault_summary.copy_text` 中零泄露；验证 `GET /api/diagnostics/summary` 不写磁盘且不触发桌面权限弹窗。
-4. **G07（`tests/test_debian_builder_and_launcher.py`, `tests/test_debian_engine.py`, `tests/test_debian_ui_regressions.js`）**：
-   - 校验 `headless=True` 生成的 guest boot script 不含 `Xtigervnc`/`openbox`/`tint2`/`fcitx5`/`claude-desktop`；
-   - 校验无头态收到 `GVM_SECRETS_CONSUMED` 串口回执后即刻覆写擦除 `vpn-config.yaml`，且状态转 `running` 不等 `vnc_ready`；
-   - 校验运行态无头 VM 调用 `open-vnc` 返回 `409 headless_mode_no_desktop`；缺省 `headless=False` 与原有行为逐字节对齐。
-5. **全量基线与商业隔离校验**：跑通全部 Python `unittest`、Node JS 测试、以及闭源隔离扫描（零命中）。
+| 编号 | 级别 | 核心意见摘要 | 本版方案修订落点 |
+|---|---|---|---|
+| **B1** | 阻断 | 无桌面模式无 SSH/交互路径且缺明确选型、UI 说明与 E2E 用例 | §4.1（选用共享目录无端口模式并定名「纯 CLI 无桌面运行（共享目录协同 · 无 SSH / 无图形界面）」）、§5.2（增加共享目录任务投递取回 E2E 用例） |
+| **H1** | 高危 | `inspect` 未约束 `type` 闭集枚举、边界缺响应校验 | §1.2（`KNOWN_SUPPORTED_TYPES`/`KNOWN_UNSUPPORTED_TYPES` 闭集映射，未知置 `None`） |
+| **H2** | 高危 | `_node()` 多项静态校验位于 `_endpoint()` DNS 之后 | §1.4（全量静态协议字段前移至零 DNS Phase 1，DNS 仅留 Phase 2，保持字节等价） |
+| **H3** | 高危 | `>16` 筛选与重编号、顶层警告保留及 `vm` 模式边界模糊 | §1.5（三段式全文件→校验升序 `selected_indices`→重编号 `1..k` 流水线，`vm` 禁用并保持单句错） |
+| **H4** | 高危 | 缓存清理并发加锁顺序缺失、`dry_run` 泄露与误删风险 | §2.3（`Controller.lock` → `build.lock` 严格偏序、`prepare_golden` 补锁、严格白名单、`dry_run` 零路径） |
+| **H5** | 高危 | macOS 缺 `secrets_nonce`、120s 定时删凭证存在竞争条件 | §4.2（双端统一 `secrets_nonce` + `GVM_SECRETS_CONSUMED`、移除 120s 删凭证改为告警、保留桌面与退出清场） |
+| **H6** | 高危 | `debian_policy` 未设计 `vnc_port=None` 及 Windows QEMU 未对称参数化 | §4.2（`DebianPacketPolicy` 支持 `vnc_port=None`、Windows QEMU 全程支持 `headless` 与可选 `GVMSECRETS`） |
+| **M1** | 中危 | Ruby 栈反转/行号/报错吞没及 Windows `safe_yaml` 缺物理行号对齐 | §1.3（Ruby 文档序递归/`start_line+1`/重复键精确行号/退出码 `3` 封闭令牌；`safe_yaml` 物理行跟踪；对照矩阵） |
+| **M2** | 中危 | `key_path` 或泄露未知 YAML 键、数量元数据误放单条 issue | §1.2（`ALLOWED_ISSUE_KEYPATH_OPTIONS` 封闭模板与未知键回退 `proxies[i]`；上限置顶层 `details`） |
+| **M3** | 中危 | `AppError.details` 已有机制未复用、`is_vpn_wire_route` 缺 `inspect`、`VPNStoreError` 无代码 | §1.6（直接复用 `AppError.details`、`is_vpn_wire_route` 纳入 `inspect`、`VPNStoreError` 增 `code` 与 `store_replay_failed`） |
+| **M4** | 中危 | 前端 `preinstall.js` 既有 `err.message` 忽略与 `deepEqual` 兼容 | §1.6（保留忽略 `err.message`、未勾选不传 `selected_indices`、零 `innerHTML`） |
+| **M5** | 中危 | 多镜像共享 `.part` 可能跨源混写字节 | §2.2（`source_key` 独立命名、同源优先排序续传、成功后清理其余 `.part`） |
+| **M6** | 中危 | `pinned_urlopen` 重定向丢 `Range`/`If-Range`、`416` 处理与状态矩阵缺 | §2.2（重定向保头、`HTTPError 416` 前置分支、`206`/`200`/`416` 与保留删除精确表） |
+| **M7** | 中危 | 构建总所需磁盘估算公式与 macOS purgeable 策略不明 | §2.1（APFS `clonefile` vs 非 CoW 复制精确公式；`important_free_bytes` 告警与 `statvfs` 阻断区分） |
+| **M8** | 中危 | 诊断摘要与导出未单源解耦，有 DNS/Desktop TCC 副作用及缺限流 | §3.1–3.2（`_build_summary_obj(..., dns_probe=False)` 零 DNS/零 TCC/零写盘 + `1s` TTL 锁缓存） |
+| **M9** | 中危 | 启动器缺 `headless` 状态上报、缺 `--headless` 降级保护、`open-vnc`/剪贴板/前端渲染未闭环 | §4.2–4.3（双端 `status.json`、`launcher_outdated` Fail-Closed、前置于 lock 内拦截 `open-vnc`、`clipboard_applicable`、卡片/芯片更新） |
+| **L1–L7** | 低危 | 单 fd `fstat` 核对、`stale_dirs` 防递归符号链接、`inspect_token` 防 TOCTOU、`copy_text` 去 `proxy_port`/小版本号与代码闭集过滤、并发过渡态保留 `headless`、`gv.yaml` 省略 `forwards`、阻塞 `reveal-vnc-password` | 已分别并入 §2.2(L1)、§2.3(L2)、§1.5(L3)、§3.2(L4)、§4.3(L5,L7)、§4.2(L6) |
