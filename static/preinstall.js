@@ -118,7 +118,7 @@
     'reality-opts.public-key', 'reality-opts.short-id', 'client-fingerprint',
     'cipher', 'up', 'down', 'obfs', 'obfs-password',
     'idle-session-check-interval', 'idle-session-timeout', 'min-idle-session',
-    'username', 'root', 'proxies', 'proxies[i]', 'submission', 'yaml_text',
+    'username', 'root', 'proxies', 'proxies[i]', 'submission',
   ]);
   function formatVpnIssueText(iss) {
     const code = typeof iss?.code === 'string' ? iss.code : '';
