@@ -1,6 +1,6 @@
 # PLAN_011: 剪贴板保护（G05）、升级失败保护（G04）与底座运行前自检（G02）方案（v2 终审修订版）
 
-> 版本：`v2`（完整闭环 [REVIEW_PLAN_011](file:///Users/mima0000/project2026/cc/gvm-wt-p0-guard/docs/reviews/REVIEW_PLAN_011_p0_clipboard_upgrade_preflight.md) 全部 **3 条阻断 B1–B3、6 条高危 H1–H6、8 条中危 M1–M8、7 条低危 L1–L7**）
+> 版本：`v2.1`（已获 `REVIEW_PLAN_011 v2` APPROVED 并补齐 N1–N12 编码细则，完整闭环 [REVIEW_PLAN_011](../reviews/REVIEW_PLAN_011_p0_clipboard_upgrade_preflight.md) 与 [REVIEW_PLAN_011_v2](../reviews/REVIEW_PLAN_011_v2_p0_clipboard_upgrade_preflight.md)）
 > 仓库：`gold-vm-manager`（开源底座，严格零闭源内容与外部 issue/产品词）
 > 分支：`feat/p0-gvm-guard`（基于 `origin/main` `31513a3`）
 > 范围：**G05**（单向剪贴板模式端到端链路 + 宿主机富格式剪贴板探针与防覆盖回归）、**G04**（跨平台构建号 `33`、母镜像代际安全清理与回退、升级预检、只读清单级故障导出）、**G02 底座侧**（VM/Debian 只读分项自检）。
@@ -10,7 +10,7 @@
 
 ## 0. 背景与有意契约变更批准声明（B2 显式闭环）
 
-本版除解决全部审查阻断外，明确以下 **1 处有意的发版契约更新**（供负责人批准并同步至测试，其余现有测试断言**一律零削弱保留**）：
+本版除解决全部审查阻断外，明确以下 **1 处有意契约变更 + 1 处保真承诺**（并已纳入发版号同步）：
 1. **构建号递增（B2 Option A）**：`bootstrap.BUILD_NUMBER` 设为 `33`（大于现行 `'32'` 且单调递增），`install_app.py` 保留字面量 `'CFBundleVersion':'33'`；同步更新 `tests/test_clipboard_defaults.py:492` 与 `tests/test_host_tools.py:423` 中对 `'32'` 的发版号断言为 `'33'`（沿用历史发版号同步惯例），并新增四端一致校验。
 2. **TigerVNC 解析函数保真（B2 Option B）**：保持 `debian_engine._parse_tigervnc_clipboard_mode(args)` 原函数与 `tests/test_vnc_single_window.py:65,74`（对 `-AcceptClipboard=0 -SendClipboard=1` 返回 `'unknown'`）**100% 零改动**；新增三态解析函数 `_parse_tigervnc_clipboard_mode3(args) -> Literal['enabled', 'host_to_guest', 'disabled', 'unknown']` 供 `_find_tigervnc_viewers` 使用。
 
@@ -99,15 +99,15 @@
    - **Fail-Safe 全体跳过条件**：① `registry` 或任一 `vms/*/config.json` 读取/解析失败；② 存在 `disk_format == 'qcow2'` 但缺 `backing_generation` 字段的 VM；③ `vms/` 下存在 `.creating-*` 正在创建临时目录。
    - **安全清理约束**：只处理匹配 `GEN_ID_RE`、通过 `not is_reparse_or_symlink` 的 `golden/releases/<gen>` 目录，**永不触碰旧版布局 `golden/disk.raw`/`golden/efi-vars.bin`**；Windows 上 `rmtree` 使用 `onerror` 先解除只读属性（`0o400` qcow2 底座）再删除。
    - **`create_debian_vm` 第 3 阶段复核**：持 `state_lock` 写入注册表前复核 `releases/<backing_gen>/disk.qcow2` 仍然存在，缺失则回滚暂存目录并抛出 HTTP 409。
-3. **升级预检 `GET /api/debian/upgrade/preflight`（M5）**：
-   - 复用 `check_disk_space` 与 `estimate_golden_build_required_bytes`（将多保留 1 代估算计入余量阈值），检测 `current` / `previous_generation` / `template_schema` & `min_launcher_compat`、`build.lock` 忙闲、运行中 VM 提示（仅作提示，不强阻）、`GoldDebianVM` / `qemu-img` 就绪状态。
-4. **回退上一可用母镜像 `POST /api/debian/golden/rollback`（H6）**：
-   - **严格锁序**：`DebianController.lock`（短持检查 `__golden__` 并占位，**绝不持有 `self.lock` 获取 `build.lock`**）→ 释放 `DebianController.lock` → 非阻塞 `_acquire_build_lock(state_dir)`（忙返回 `409 build_in_progress`）→ `registry.state_lock`。
-   - **完整性硬校验**（任一项失败即返回 `409 rollback_target_invalid`，绝不修改 `current.json`）：
+3. **升级预检 `GET /api/debian/upgrade/preflight`（M5, N7, N11）**：
+   - 复用 `check_disk_space` 与 `estimate_golden_build_required_bytes`（将多保留 1 代估算计入余量阈值），检测 `current` / `previous_generation`（缺失 `previous_generation` 指针时静默报 `can_rollback=False`，N11）/ `template_schema` & `min_launcher_compat`、`build.lock` 忙闲、若 `vms/` 存在崩溃遗留 `.creating-*` 暂存目录则报固定警告码 `prune_skipped_stale_staging`（提示但不自动删除，N7）、运行中 VM 提示（仅作提示，不强阻）、`GoldDebianVM` / `qemu-img` 就绪状态。
+4. **回退上一可用母镜像 `POST /api/debian/golden/rollback`（H6, N1, N6）**：
+   - **严格锁序与占位清理（N6）**：`DebianController.lock`（短持检查 `__golden__` 并占位，**绝不持有 `self.lock` 获取 `build.lock`**，`finally` 中必清 `__golden__` 占位）→ 释放 `DebianController.lock` → 非阻塞 `_acquire_build_lock(state_dir)`（忙返回 `409 build_in_progress`）→ `registry.state_lock`。
+   - **完整性硬校验（兼容 v2 前旧代际，N1）**：
      - `previous_generation` 存在且匹配 `GEN_ID_RE`、非 `quarantined`、非 symlink；
-     - `releases/<prev>/template.json` 合法：`generation == prev`、`os == active_guest_os()`、`disk_format == active_disk_format()`、`template_schema <= CURRENT_TEMPLATE_SCHEMA`；
+     - `releases/<prev>/template.json` 合法：`generation == prev`、`os == active_guest_os()`、`disk_format == active_disk_format()`、缺 `template_schema` 视为 `0` 且 `<= CURRENT_TEMPLATE_SCHEMA`；
      - `efi-vars.bin` 存在非 symlink 且 SHA-256 == `template.json['efi_sha256']`；
-     - `disk` 非 symlink：`qcow2` 执行 `verify_qcow2_standalone`；`raw` 校验 `st_size == template.json['disk_size']` 且 `>= 512 MiB`。
+     - `disk` 非 symlink：`qcow2` 执行 `verify_qcow2_standalone`；`raw` 若含 `disk_size` 则校验 `st_size == disk_size` 且 `>= 512 MiB`，若为旧版缺 `disk_size` 则校验常规文件 + 非 symlink + `>= 512 MiB` + `round(st_size / 1024**3, 1) == template.json['logical_gib']` 并返回 `legacy_target: true`（`upgrade/preflight` `can_rollback` 同口径）；任一项失败即返回 `409 rollback_target_invalid`，绝不修改 `current.json`。
    - **防前滚环保护（H6）**：回退写入 `current.json` 时，`generation = prev_gen`，`previous_generation = prev_template.get('previous_generation')`（不再指回坏代际），`rolled_back_from = bad_gen`，并将 `bad_gen` 加入 `quarantined_generations` 防止误回滚到坏包；记录 `golden_rollback` 固定码诊断事件。运行中 VM 不强阻（raw 为独立 clone、qcow2 锁定各自 `backing_generation`），仅在响应附带提示信息。
 
 ### 2.3 只读清单级故障导出 `POST /api/debian/vms/<name>/export-user-data`（H5, L3, L4）
@@ -118,7 +118,8 @@
     1. 脱敏 VM 元数据 JSON（`vm_name`、`os`、`network_mode`、`clipboard_mode`、`created_build_number`、`last_started_build_number`、`created_at` —— VM 创建与启动时由 `debian_registry`/`debian_launcher` 写入，**绝不含任何 VPN 节点/密钥/VNC 密码**）；
     2. 共享目录统计清单（仅遍历 `shares.json` 登记项的命名与状态：`name`、`mode`、`exists`、非对称安全 `os.scandir(follow_symlinks=False)` 统计直属可读规则文件数与总字节数上限 `MAX_STAT_ENTRIES=10000`，**不读文件字节、不随 symlink**）；
     3. 复用 `diagnostics._read_safe_tail` + `redact_text` 提取最近 `64 KiB` 脱敏 `serial.log` 尾部。
-  - **安全输出位置（H5, L4）**：默认写到系统安全临时/用户下载导出父目录（如 `~/Downloads/GoldVM-Exports/` 或复用诊断包的保存/reveal 交互，绝不放入 `state_dir` 且在 `diagnostics` 打包中排除 `exports/`）；单文件 `< 1 MiB`，`0o700`/`0o600` 独占创建。
+  - **统一输出位置（N8, L4）**：沿用现有诊断导出的保存/reveal 流程（**绝不放入 `state_dir`**，单导出目录下最多保留最近 `20` 份 manifest，超限按 mtime 轮换删除最旧文件）；单文件 `< 1 MiB`，`0o700`/`0o600` 独占创建。
+  - **API 文档降级说明（N11）**：在 `API_CONTRACT.md` 写明若切回旧版 App，旧版只认 `clipboard_enabled`，`host_to_guest` 会被旧版按双向对待。
 
 ---
 
@@ -157,4 +158,4 @@
    - **子任务 A（G05 核心与前端，open-source）**：`clipboard_guard.py`、`debian_registry.py`、`debian_launcher.py`、`debian_engine.py`、`preinstall_runtime.py`、`tests/test_clipboard_protection.py`、`tests/test_clipboard_defaults.py`、`tests/test_vnc_single_window.py`（仅新增三态测试，原断言不改）。
    - **子任务 B（G04 升级保护与构建号）**：`bootstrap.py`、`debian_artifacts.py`、`debian_builder.py`、`install_app.py`、`windows/build_windows_bundle.py`、`windows/installer.iss`、`windows/GoldVMManager/GoldVMManager.csproj`、`.github/workflows/build-windows.yml`、`tests/test_upgrade_protection.py`、`tests/test_host_tools.py`、`tests/test_windows_merge_security.py`。
    - **子任务 C（G02 自检 + API 路由 + 诊断摘要 + UI）**：`manager.py`、`diagnostics.py`、`API_CONTRACT.md`、`static/index.html`、`static/debian.js`、`static/app.js`、`static/style.css`、`tests/test_preflight.py`、`tests/test_manager.py`、`tests/test_debian_ui_regressions.js`（协调 `debian_engine.py` 只调公开 helper，或按串行/接口契约整合）。
-2. **整仓验证门槛**：全量 `python3 -m unittest`、`node --test tests/*.js`、`python3 -B windows/build_windows_bundle.py --verify-only`、`verify_version_and_policy_invariants()`、`swiftc -parse`、`packet_policy.py` SHA-256 与 diff 为空、以及商业隔离脚本 `check_opensource_redline.sh` 零命中。
+2. **整仓验证门槛**：全量 `python3 -m unittest`、`node --test tests/*.js`、`python3 -B windows/build_windows_bundle.py --verify-only`、`verify_version_and_policy_invariants()`、`swiftc -parse`、`packet_policy.py` SHA-256 与 diff 为空；商业隔离脚本 `check_opensource_redline.sh` 位于仓库外宿主机私有工具链中，由宿主机发布方在合并前对当前开源分支执行并返回 `0 hits`（N10）。
