@@ -207,6 +207,7 @@ class Controller:
         self.diagnostics_lock = threading.Lock()
         self._diagnostics_last_export_at = None
         self._diagnostics_last_reveal_at = None
+        self._diagnostics_summary_cache = None
         self._diagnostics_exports = {}
         diag.configure_sink(STATE_DIR)
         self.github_star = github_star.StarService(
@@ -231,6 +232,51 @@ class Controller:
             if not (self.build_status() or {}).get('recovery_required'):
                 raise
 
+    def _debian_diagnostics_readiness(self):
+        readiness = {}
+        vm_counts = {'total': 0, 'running': 0}
+        try:
+            dstate = self.debian.state()
+            if isinstance(dstate, dict):
+                eng = dstate.get('engine') if isinstance(dstate.get('engine'), dict) else {}
+                readiness = {
+                    # macOS: GoldDebianVM helper ready; Windows: full QEMU/OVMF/WHPX/gvproxy helper chain ready.
+                    'engine_ready': bool(eng.get('helper_ready')),
+                    'golden_ready': bool(eng.get('golden_ready')),
+                    'mihomo_ready': bool(eng.get('mihomo_ready')),
+                    'gvproxy_ready': bool(eng.get('gvproxy_ready')),
+                }
+                if pcompat.IS_WINDOWS:
+                    readiness.update({
+                        'qemu_ready': bool(eng.get('qemu_ready')),
+                        'ovmf_ready': bool(eng.get('ovmf_ready')),
+                        'whpx_available': bool(eng.get('whpx_available')),
+                    })
+                dvms = dstate.get('vms')
+                if isinstance(dvms, list):
+                    vm_counts['total'] += len(dvms)
+                    vm_counts['running'] += sum(1 for item in dvms if isinstance(item, dict) and item.get('state') == 'running')
+        except Exception:  # noqa: BLE001
+            readiness = {}
+        return readiness, vm_counts
+
+    def diagnostics_summary(self):
+        with self.diagnostics_lock:
+            now_mono = time.monotonic()
+            cached = self._diagnostics_summary_cache
+            if cached is not None and (now_mono - cached[0]) < 1.0:
+                return dict(cached[1])
+            readiness, vm_counts = self._debian_diagnostics_readiness()
+            summary = diag.collect_redacted_summary_only(
+                STATE_DIR,
+                app_version=VERSION,
+                debian_readiness=readiness,
+                home_dir=HOME,
+                vm_counts=vm_counts,
+            )
+            self._diagnostics_summary_cache = (time.monotonic(), summary)
+            return dict(summary)
+
     def export_diagnostics(self, payload):
         allowed = {'destination', 'reveal', 'include_runtime_logs'}
         if not isinstance(payload, dict) or set(payload) - allowed:
@@ -253,26 +299,7 @@ class Controller:
             if self._diagnostics_last_export_at is not None and (now_mono - self._diagnostics_last_export_at) < 2.0:
                 raise AppError('导出过于频繁，请 2 秒后重试', 'rate_limited', 429)
             attempted = True
-            readiness = {}
-            try:
-                dstate = self.debian.state()
-                if isinstance(dstate, dict):
-                    eng = dstate.get('engine') if isinstance(dstate.get('engine'), dict) else {}
-                    readiness = {
-                        # macOS: GoldDebianVM helper ready; Windows: full QEMU/OVMF/WHPX/gvproxy helper chain ready.
-                        'engine_ready': bool(eng.get('helper_ready')),
-                        'golden_ready': bool(eng.get('golden_ready')),
-                        'mihomo_ready': bool(eng.get('mihomo_ready')),
-                        'gvproxy_ready': bool(eng.get('gvproxy_ready')),
-                    }
-                    if pcompat.IS_WINDOWS:
-                        readiness.update({
-                            'qemu_ready': bool(eng.get('qemu_ready')),
-                            'ovmf_ready': bool(eng.get('ovmf_ready')),
-                            'whpx_available': bool(eng.get('whpx_available')),
-                        })
-            except Exception:  # noqa: BLE001
-                readiness = {}
+            readiness, _vm_counts = self._debian_diagnostics_readiness()
             try:
                 public_info, record = diag.export_diagnostics_bundle(
                     STATE_DIR,
@@ -1729,6 +1756,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(200, self.server.controller.preinstall_examples())
             elif path == '/api/debian/state':
                 self._json(200, self.server.controller.debian_state())
+            elif path == '/api/diagnostics/summary':
+                self._json(200, self.server.controller.diagnostics_summary())
             elif path in ('/', '/index.html', '/app.js', '/style.css', '/preinstall.js', '/preinstall.css', '/github-star.js', '/diagnostics.js', '/debian.js', '/debian.css', '/addon-bridge.js', '/addon-bridge.css'):
                 name = 'index.html' if path in ('/', '/index.html') else path[1:]
                 asset = STATIC / name

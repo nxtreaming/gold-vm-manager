@@ -199,3 +199,69 @@ test('T-005-6 (M-6): #diag-include-runtime-logs exists unchecked, honoured by ex
   await elements['diagnostics-private-btn'].listeners.click();
   assert.deepEqual(exportPayloads[1], { destination: 'private', reveal: true, include_runtime_logs: false });
 });
+
+test('G12: GoldDiagnostics fetches redacted summary and copies to clipboard without innerHTML', async () => {
+  const elements = {};
+  function makeEl(id) {
+    return {
+      id,
+      hidden: false,
+      disabled: false,
+      open: false,
+      textContent: '',
+      listeners: {},
+      addEventListener(evt, fn) { this.listeners[evt] = fn; },
+      showModal() { this.open = true; },
+      close() { this.open = false; },
+      setAttribute() {},
+      removeAttribute() {},
+    };
+  }
+  for (const id of [
+    'export-diagnostics-btn', 'diagnostics-dialog', 'diagnostics-status', 'diagnostics-result',
+    'diagnostics-error', 'diagnostics-reveal-btn', 'diagnostics-path', 'diagnostics-meta',
+    'diagnostics-fallback-note', 'diagnostics-export-desktop-btn', 'diagnostics-private-btn',
+    'diagnostics-close-btn', 'diagnostics-close-icon', 'addon-export-diag-btn',
+    'diagnostics-summary-text', 'diagnostics-summary-note', 'diagnostics-summary-refresh-btn',
+    'diagnostics-copy-summary-btn',
+  ]) {
+    elements[id] = makeEl(id);
+  }
+  const copied = [];
+  const fetchUrls = [];
+  const sandbox = {
+    window: null,
+    navigator: {
+      clipboard: {
+        writeText: async (txt) => { copied.push(txt); },
+      },
+    },
+    document: {
+      readyState: 'complete',
+      getElementById: (id) => elements[id] || null,
+      addEventListener: () => {},
+    },
+    sessionStorage: { getItem: () => 'tok-test-123' },
+    fetch: async (url) => {
+      fetchUrls.push(url);
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ ok: true, copy_text: 'GoldVM v1.7.17 (macOS arm64)\nRecentErrors: none' }),
+      };
+    },
+  };
+  sandbox.window = sandbox;
+  sandbox.addEventListener = () => {};
+
+  const code = fs.readFileSync(path.join(ROOT, 'static', 'diagnostics.js'), 'utf8');
+  vm.runInNewContext(code, sandbox);
+
+  await elements['diagnostics-summary-refresh-btn'].listeners.click();
+  assert.deepEqual(fetchUrls, ['/api/diagnostics/summary']);
+  assert.equal(elements['diagnostics-summary-text'].textContent, 'GoldVM v1.7.17 (macOS arm64)\nRecentErrors: none');
+
+  await elements['diagnostics-copy-summary-btn'].listeners.click();
+  assert.deepEqual(copied, ['GoldVM v1.7.17 (macOS arm64)\nRecentErrors: none']);
+  assert.equal(elements['diagnostics-summary-note'].hidden, false);
+});

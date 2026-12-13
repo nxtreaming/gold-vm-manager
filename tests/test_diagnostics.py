@@ -422,7 +422,28 @@ class TestDiagnosticsRedactionAndSecurity(unittest.TestCase):
                         self.assertIn('GoldDiagnostics', body)
                         self.assertNotIn('innerHTML', body)
 
-                    # 2. POST /api/diagnostics/export without auth -> 401
+                    # 2. POST /api/diagnostics/export & GET /api/diagnostics/summary without auth -> 401
+                    req_sum_noauth = urllib.request.Request(
+                        f'{origin}/api/diagnostics/summary',
+                        headers={'Origin': origin},
+                        method='GET',
+                    )
+                    with self.assertRaises(urllib.error.HTTPError) as sum401:
+                        urllib.request.urlopen(req_sum_noauth, timeout=5)
+                    self.assertEqual(sum401.exception.code, 401)
+
+                    req_sum_auth = urllib.request.Request(
+                        f'{origin}/api/diagnostics/summary',
+                        headers={'Authorization': f'Bearer {token}', 'Origin': origin},
+                        method='GET',
+                    )
+                    with urllib.request.urlopen(req_sum_auth, timeout=5) as sresp:
+                        self.assertEqual(sresp.status, 200)
+                        sdata = json.loads(sresp.read().decode('utf-8'))
+                        self.assertTrue(sdata['ok'])
+                        self.assertIsNone(sdata['dns_fake_ip_suspected'])
+                        self.assertIn('copy_text', sdata)
+
                     req_noauth = urllib.request.Request(
                         f'{origin}/api/diagnostics/export',
                         data=b'{}',
@@ -585,6 +606,88 @@ class TestDiagnosticsRedactionAndSecurity(unittest.TestCase):
                     self.assertEqual(win_r['whpx_available'], False)
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_collect_redacted_summary_only_has_zero_side_effects_and_redacts_copy_text(self):
+        """G12: collect_redacted_summary_only skips DNS probe, Desktop TCC, and ZIP disk writes, and omits minor OS/proxy_port/paths."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            state_dir = root / 'state'
+            fake_home = root / 'home-user-secret'
+            logs_dir = state_dir / 'logs'
+            logs_dir.mkdir(parents=True)
+            fake_home.mkdir()
+            diag.record_download_event(
+                component='debian_image',
+                stage='error',
+                state_dir=state_dir,
+                mirror_key='official',
+                url='https://deb.debian.org/secret-path',
+                proxy_configured=True,
+                proxy_port=7897,
+                http_status=503,
+                error_code='http_503',
+            )
+            with mock.patch.object(diag, '_check_dns_fake_ip_suspected', side_effect=AssertionError('must not probe DNS')), \
+                 mock.patch.object(diag, '_resolve_desktop_dir', side_effect=AssertionError('must not touch Desktop')), \
+                 mock.patch.object(diag, '_ensure_private_diagnostics_dir', side_effect=AssertionError('must not create diag dir')), \
+                 mock.patch.object(diag, '_write_exclusive_zip', side_effect=AssertionError('must not write zip')), \
+                 mock.patch.object(diag.platform, 'mac_ver', return_value=('15.9.9-secret-build', ('', '', ''), 'arm64')), \
+                 mock.patch.object(diag, '_check_system_proxy_configured', return_value=True):
+                res = diag.collect_redacted_summary_only(
+                    state_dir,
+                    app_version='1.7.17',
+                    debian_readiness={'engine_ready': True, 'golden_ready': False, 'mihomo_ready': True, 'gvproxy_ready': True},
+                    home_dir=fake_home,
+                    vm_counts={'total': 3, 'running': 1},
+                )
+            self.assertTrue(res['ok'])
+            self.assertIsNone(res['dns_fake_ip_suspected'])
+            self.assertEqual(res['recent_error_codes'], ['http_503'])
+            copy_text = res['copy_text']
+            self.assertIn('GoldVM v1.7.17', copy_text)
+            self.assertIn('http_503', copy_text)
+            self.assertIn('running=1/3', copy_text)
+            self.assertNotIn('7897', copy_text)
+            self.assertNotIn('15.9.9-secret-build', copy_text)
+            self.assertNotIn('home-user-secret', copy_text)
+            self.assertNotIn(str(state_dir), copy_text)
+
+    def test_controller_diagnostics_summary_caches_1s_ttl_and_get_route_auth(self):
+        """G12: Controller.diagnostics_summary uses 1s TTL cache and avoids DNS/Desktop work."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            state_dir = tmp / 'state-sum'
+            home_dir = tmp / 'home-sum'
+            state_dir.mkdir(mode=0o700, exist_ok=True)
+            home_dir.mkdir(mode=0o700, exist_ok=True)
+            calls = []
+
+            def fake_summary(*args, **kwargs):
+                calls.append(kwargs.get('vm_counts'))
+                return {
+                    'ok': True,
+                    'schema_version': diag.SCHEMA_VERSION,
+                    'app_version': '1.7.17',
+                    'copy_text': 'GoldVM v1.7.17',
+                    'recent_error_codes': [],
+                }
+
+            mono_values = iter([100.0, 100.0, 100.5, 101.6, 101.6])
+            with mock.patch.object(manager, 'STATE_DIR', state_dir), \
+                 mock.patch.object(manager, 'HOME', home_dir), \
+                 mock.patch.object(manager, 'CONFIG_PATH', state_dir / 'config.json'), \
+                 mock.patch.object(manager.diag, 'collect_redacted_summary_only', side_effect=fake_summary), \
+                 mock.patch.object(manager.time, 'monotonic', side_effect=lambda: next(mono_values)):
+                ctrl = manager.Controller()
+                with mock.patch.object(ctrl.debian, 'state', return_value={'ok': True, 'engine': {'golden_ready': True}, 'vms': [{'state': 'running'}]}):
+                    s1 = ctrl.diagnostics_summary()
+                    s2 = ctrl.diagnostics_summary()
+                    self.assertEqual(s1['copy_text'], 'GoldVM v1.7.17')
+                    self.assertEqual(s2['copy_text'], 'GoldVM v1.7.17')
+                    self.assertEqual(len(calls), 1)
+                    self.assertEqual(calls[0], {'total': 1, 'running': 1})
+                    ctrl.diagnostics_summary()
+                    self.assertEqual(len(calls), 2)
 
 
 if __name__ == '__main__':

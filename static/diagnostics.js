@@ -6,6 +6,7 @@
   let exporting = false;
   let lastExport = null;
   let hostPlatform = '';
+  let lastSummaryText = '';
 
   function readStoredToken() {
     try {
@@ -44,6 +45,73 @@
 
   function revealLabel(plat) {
     return isWindowsPlatform(plat) ? '在资源管理器中显示' : '在访达中显示';
+  }
+
+  async function apiGet(path) {
+    const t = currentToken();
+    if (!t) {
+      const err = new Error('尚未连接到本机服务，请先完成连接。');
+      err.code = 'unauthorized';
+      throw err;
+    }
+    const resp = await window.fetch(path, {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${t}` },
+    });
+    let data = null;
+    try {
+      data = await resp.json();
+    } catch {
+      data = null;
+    }
+    if (!resp.ok || !data || data.ok === false) {
+      const err = new Error((data && typeof data.error === 'string' && data.error) || `请求失败（HTTP ${resp.status}）`);
+      err.status = resp.status;
+      err.code = (data && data.code) || 'request_failed';
+      throw err;
+    }
+    return data;
+  }
+
+  async function refreshSummary() {
+    const textEl = $('diagnostics-summary-text');
+    const noteEl = $('diagnostics-summary-note');
+    if (!textEl) return null;
+    if (noteEl) { noteEl.textContent = ''; noteEl.hidden = true; }
+    textEl.textContent = '正在生成脱敏摘要…';
+    try {
+      const data = await apiGet('/api/diagnostics/summary');
+      lastSummaryText = typeof data.copy_text === 'string' ? data.copy_text : '';
+      textEl.textContent = lastSummaryText || '暂无可展示摘要';
+      return data;
+    } catch (err) {
+      lastSummaryText = '';
+      textEl.textContent = err?.message || '摘要读取失败';
+      return null;
+    }
+  }
+
+  async function copySummary() {
+    const noteEl = $('diagnostics-summary-note');
+    const text = lastSummaryText || ($('diagnostics-summary-text')?.textContent || '');
+    if (!text) return false;
+    try {
+      if (navigator?.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        await navigator.clipboard.writeText(text);
+        if (noteEl) {
+          noteEl.textContent = '已复制脱敏故障摘要到剪贴板';
+          noteEl.hidden = false;
+        }
+        return true;
+      }
+    } catch {
+      // Fallback note below when clipboard permission is unavailable.
+    }
+    if (noteEl) {
+      noteEl.textContent = '浏览器禁止直接写入剪贴板，请手动选中上方摘要文本复制。';
+      noteEl.hidden = false;
+    }
+    return false;
   }
 
   async function apiPost(path, body) {
@@ -166,6 +234,9 @@
       if (typeof dlg.showModal === 'function') dlg.showModal();
       else dlg.setAttribute('open', '');
     }
+    if ($('diagnostics-summary-text') && currentToken()) {
+      refreshSummary();
+    }
   }
 
   function closeDialog() {
@@ -257,6 +328,14 @@
     const closeBtn = $('diagnostics-close-btn');
     if (closeBtn) {
       closeBtn.addEventListener('click', closeDialog);
+    }
+    const sumRefreshBtn = $('diagnostics-summary-refresh-btn');
+    if (sumRefreshBtn) {
+      sumRefreshBtn.addEventListener('click', () => refreshSummary());
+    }
+    const copySumBtn = $('diagnostics-copy-summary-btn');
+    if (copySumBtn) {
+      copySumBtn.addEventListener('click', () => copySummary());
     }
     const closeIcon = $('diagnostics-close-icon');
     if (closeIcon) {

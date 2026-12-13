@@ -1141,6 +1141,199 @@ def _zip_writestr_fixed(zf: zipfile.ZipFile, arcname: str, data: str | bytes) ->
     zf.writestr(zi, raw)
 
 
+_SUMMARY_ERROR_LABELS: dict[str, str] = {
+    'connect_failed': '网络连接失败',
+    'timeout': '连接超时',
+    'http_403': 'HTTP 403 拒绝访问',
+    'http_404': 'HTTP 404 资源不存在',
+    'http_416': 'HTTP 416 续传区间不匹配',
+    'http_429': 'HTTP 429 请求限流',
+    'http_500': 'HTTP 500 服务端错误',
+    'http_502': 'HTTP 502 网关错误',
+    'http_503': 'HTTP 503 服务不可用',
+    'ssl_verify_failed': 'TLS 证书校验失败',
+    'insufficient_disk_space': '磁盘可用空间不足',
+    'golden_build_cancelled': '用户取消构建',
+    'golden_build_timeout': '构建超时',
+    'sha256_mismatch': '文件哈希校验失败',
+    'digest_mismatch': '文件摘要校验失败',
+}
+
+
+def _collect_summary_readiness(debian_readiness: dict | None) -> dict[str, bool]:
+    clean: dict[str, bool] = {}
+    if isinstance(debian_readiness, dict):
+        for k in ('engine_ready', 'golden_ready', 'mihomo_ready', 'gvproxy_ready', 'qemu_ready', 'ovmf_ready', 'whpx_available'):
+            if k in debian_readiness and type(debian_readiness[k]) is bool:
+                clean[k] = debian_readiness[k]
+    return clean
+
+
+def _build_summary_obj(
+    state_dir: Path,
+    *,
+    app_version: str,
+    debian_readiness: dict | None,
+    recent_dl_errors: list[dict],
+    entries_truncated: dict[str, bool] | None,
+    budget_exhausted: bool | None,
+    golden_summary: dict | None,
+    include_runtime_logs: bool,
+    home_dir: Path | None = None,
+    dns_probe: bool = False,
+    deadline: float | None = None,
+) -> dict:
+    """Build sanitized diagnostics summary dictionary from static state and optional DNS probe."""
+    h_dir = Path.home() if home_dir is None else Path(home_dir)
+    try:
+        du = shutil.disk_usage(str(state_dir if state_dir.exists() else h_dir))
+        disk_free_gib: float | None = round(du.free / (1024 ** 3), 1)
+    except OSError:
+        disk_free_gib = None
+
+    os_version = platform.mac_ver()[0] if sys.platform == 'darwin' else platform.version()
+    clean_readiness = _collect_summary_readiness(debian_readiness)
+    host_platform = 'windows' if pcompat.IS_WINDOWS else 'macos'
+    should_probe = bool(dns_probe and (deadline is None or time.monotonic() < deadline))
+    return {
+        'schema_version': SCHEMA_VERSION,
+        'app_version': str(app_version),
+        'exported_at_utc': _now_utc_iso(),
+        'platform': host_platform,
+        'os_version': str(os_version or ''),
+        'arch': pcompat.host_arch(),
+        'python_version': platform.python_version(),
+        'disk_free_gib': disk_free_gib,
+        'cpu_count': os.cpu_count(),
+        'memory_gib': pcompat.host_memory_gib(),
+        'system_proxy_configured': _check_system_proxy_configured(),
+        'dns_fake_ip_suspected': _check_dns_fake_ip_suspected() if should_probe else None,
+        'debian_readiness': clean_readiness,
+        'golden_build': golden_summary,
+        'include_runtime_logs': bool(include_runtime_logs),
+        'recent_download_errors': recent_dl_errors,
+        'entries_truncated': entries_truncated,
+        'budget_exhausted': budget_exhausted,
+    }
+
+
+def _extract_redacted_error_codes(recent_dl_errors: list[dict], golden_summary: dict | None) -> list[str]:
+    codes: list[str] = []
+    seen: set[str] = set()
+    for err in recent_dl_errors:
+        if not isinstance(err, dict):
+            continue
+        c = _clean_code(err.get('error_code'))
+        if c and c not in seen:
+            seen.add(c)
+            codes.append(c)
+    if isinstance(golden_summary, dict):
+        gc = _clean_code(golden_summary.get('error'))
+        if gc and gc not in seen:
+            seen.add(gc)
+            codes.append(gc)
+    return codes[:8]
+
+
+def _format_summary_copy_text(
+    summary_obj: dict,
+    *,
+    error_codes: list[str],
+    vm_counts: dict[str, int] | None = None,
+) -> str:
+    """Format compact redacted multi-line fault summary without OS minor build, proxy port, or paths."""
+    plat_name = 'macOS' if summary_obj.get('platform') == 'macos' else 'Windows'
+    arch = _clean_code(str(summary_obj.get('arch') or '')) or 'unknown'
+    app_ver = re.sub(r'[^0-9A-Za-z._-]', '', str(summary_obj.get('app_version') or ''))[:24] or 'unknown'
+    disk_val = summary_obj.get('disk_free_gib')
+    disk_str = f'{disk_val} GiB' if isinstance(disk_val, (int, float)) else 'unknown'
+    readiness = summary_obj.get('debian_readiness') or {}
+    ready_flags = [
+        f"{k}={'Y' if readiness.get(k) else 'N'}"
+        for k in ('engine_ready', 'golden_ready', 'mihomo_ready', 'gvproxy_ready')
+        if k in readiness
+    ]
+    lines = [
+        f'GoldVM v{app_ver} ({plat_name} {arch}) | disk_free={disk_str} | sys_proxy={bool(summary_obj.get("system_proxy_configured"))}',
+    ]
+    if ready_flags:
+        lines.append('Debian: ' + ' '.join(ready_flags))
+    if isinstance(vm_counts, dict):
+        total = _clean_int(vm_counts.get('total'), min_val=0, max_val=999)
+        running = _clean_int(vm_counts.get('running'), min_val=0, max_val=999)
+        if total is not None and running is not None:
+            lines.append(f'VMs: running={running}/{total}')
+    golden = summary_obj.get('golden_build')
+    if isinstance(golden, dict):
+        g_phase = _clean_code(golden.get('phase')) or 'none'
+        g_mir = _clean_code(golden.get('apt_mirror')) or 'default'
+        lines.append(f'GoldenBuild: phase={g_phase} mirror={g_mir}')
+    if error_codes:
+        formatted_codes = [
+            f'{c}({_SUMMARY_ERROR_LABELS[c]})' if c in _SUMMARY_ERROR_LABELS else c
+            for c in error_codes
+        ]
+        lines.append('RecentErrors: ' + ', '.join(formatted_codes))
+    else:
+        lines.append('RecentErrors: none')
+    return '\n'.join(lines)
+
+
+def collect_redacted_summary_only(
+    state_dir: Path,
+    *,
+    app_version: str,
+    debian_readiness: dict | None = None,
+    home_dir: Path | None = None,
+    vm_counts: dict[str, int] | None = None,
+) -> dict:
+    """Collect lightweight redacted fault summary without DNS probing, Desktop checks, or disk writes."""
+    state_dir = Path(state_dir)
+    h_dir = Path.home() if home_dir is None else Path(home_dir)
+    try:
+        uname = getpass.getuser()
+    except Exception:  # noqa: BLE001
+        uname = ''
+
+    _dl_text, recent_dl_errors, _dl_trunc = _collect_download_diagnostics(
+        state_dir, max_bytes=128 * 1024, home_dir=h_dir, username=uname,
+    )
+    golden_summary, _ = _read_golden_build_summary(state_dir)
+    summary_obj = _build_summary_obj(
+        state_dir,
+        app_version=app_version,
+        debian_readiness=debian_readiness,
+        recent_dl_errors=recent_dl_errors,
+        entries_truncated=None,
+        budget_exhausted=None,
+        golden_summary=golden_summary,
+        include_runtime_logs=False,
+        home_dir=h_dir,
+        dns_probe=False,
+        deadline=None,
+    )
+    error_codes = _extract_redacted_error_codes(recent_dl_errors, golden_summary)
+    copy_text = _format_summary_copy_text(summary_obj, error_codes=error_codes, vm_counts=vm_counts)
+    return {
+        'ok': True,
+        'schema_version': SCHEMA_VERSION,
+        'app_version': summary_obj['app_version'],
+        'platform': summary_obj['platform'],
+        'arch': summary_obj['arch'],
+        'disk_free_gib': summary_obj['disk_free_gib'],
+        'system_proxy_configured': summary_obj['system_proxy_configured'],
+        'dns_fake_ip_suspected': None,
+        'debian_readiness': summary_obj['debian_readiness'],
+        'golden_build': {
+            k: v for k, v in golden_summary.items()
+            if k in ('phase', 'progress', 'apt_mirror', 'apt_mirror_effective', 'error')
+        } if isinstance(golden_summary, dict) else None,
+        'vm_counts': dict(vm_counts) if isinstance(vm_counts, dict) else None,
+        'recent_error_codes': error_codes,
+        'copy_text': copy_text,
+    }
+
+
 def export_diagnostics_bundle(
     state_dir: Path,
     *,
@@ -1235,41 +1428,21 @@ def export_diagnostics_bundle(
     else:
         budget_exhausted = True
 
-    # 6. Build sanitized summary.json (strictly NO hostname / platform.node / socket.gethostname)
-    try:
-        du = shutil.disk_usage(str(state_dir if state_dir.exists() else h_dir))
-        disk_free_gib: float | None = round(du.free / (1024 ** 3), 1)
-    except OSError:
-        disk_free_gib = None
-
-    os_version = platform.mac_ver()[0] if sys.platform == 'darwin' else platform.version()
-    clean_readiness: dict[str, bool] = {}
-    if isinstance(debian_readiness, dict):
-        for k in ('engine_ready', 'golden_ready', 'mihomo_ready', 'gvproxy_ready', 'qemu_ready', 'ovmf_ready', 'whpx_available'):
-            if k in debian_readiness and type(debian_readiness[k]) is bool:
-                clean_readiness[k] = debian_readiness[k]
-
-    host_platform = 'windows' if pcompat.IS_WINDOWS else 'macos'
-    summary_obj = {
-        'schema_version': SCHEMA_VERSION,
-        'app_version': str(app_version),
-        'exported_at_utc': _now_utc_iso(),
-        'platform': host_platform,
-        'os_version': str(os_version or ''),
-        'arch': pcompat.host_arch(),
-        'python_version': platform.python_version(),
-        'disk_free_gib': disk_free_gib,
-        'cpu_count': os.cpu_count(),
-        'memory_gib': pcompat.host_memory_gib(),
-        'system_proxy_configured': _check_system_proxy_configured(),
-        'dns_fake_ip_suspected': _check_dns_fake_ip_suspected() if (dns_probe and time.monotonic() < deadline) else None,
-        'debian_readiness': clean_readiness,
-        'golden_build': golden_summary,
-        'include_runtime_logs': bool(include_runtime_logs),
-        'recent_download_errors': recent_dl_errors,
-        'entries_truncated': entries_truncated,
-        'budget_exhausted': budget_exhausted,
-    }
+    # 6. Build sanitized summary.json via single shared builder (strictly NO hostname / platform.node)
+    summary_obj = _build_summary_obj(
+        state_dir,
+        app_version=app_version,
+        debian_readiness=debian_readiness,
+        recent_dl_errors=recent_dl_errors,
+        entries_truncated=entries_truncated,
+        budget_exhausted=budget_exhausted,
+        golden_summary=golden_summary,
+        include_runtime_logs=include_runtime_logs,
+        home_dir=h_dir,
+        dns_probe=dns_probe,
+        deadline=deadline,
+    )
+    host_platform = summary_obj['platform']
 
     # 7. Resolve target destination (Desktop -> isolated private dir fallback on ANY check/write failure)
     saved_location = 'private'
