@@ -22,6 +22,7 @@ import time
 import uuid
 
 import debian_artifacts as artifacts
+import debian_builder
 import debian_registry as dreg
 import managed_registry as registry
 import platform_compat as pcompat
@@ -1186,8 +1187,10 @@ class DebianController:
                     raise DebianControllerError('已有 Debian 13 母镜像正在构建中，请等待当前任务完成', 'busy', 409)
                 self.operations['__golden__'] = {'action': 'prepare-import', 'started_at': _now_iso()}
 
+            build_lock_fd: int | None = None
             try:
                 try:
+                    build_lock_fd = debian_builder.acquire_build_lock(self.state_dir)
                     meta = artifacts.import_golden_template(
                         self.state_dir,
                         src_disk,
@@ -1199,8 +1202,10 @@ class DebianController:
                         artifacts.ensure_helper_binary(self.source_dir, artifacts.debian_root(self.state_dir) / 'bin')
                 except (artifacts.DebianArtifactError, ValueError, OSError) as exc:
                     code = getattr(exc, 'code', 'golden_import_failed')
-                    raise DebianControllerError(str(exc), code, 400) from None
+                    status = 409 if code == 'build_in_progress' else 400
+                    raise DebianControllerError(str(exc), code, status) from None
             finally:
+                debian_builder.release_build_lock(build_lock_fd)
                 with self.lock:
                     self.operations.pop('__golden__', None)
 
@@ -1225,8 +1230,10 @@ class DebianController:
                     raise DebianControllerError('已有 Debian 13 母镜像正在构建中，请等待当前任务完成', 'busy', 409)
                 self.operations['__golden__'] = {'action': 'prepare-ensure-tools', 'started_at': _now_iso()}
 
+            build_lock_fd: int | None = None
             try:
                 try:
+                    build_lock_fd = debian_builder.acquire_build_lock(self.state_dir)
                     if pcompat.IS_WINDOWS:
                         if not pcompat.windows_tcg_dev_enabled() and not pcompat.check_whpx_available():
                             raise artifacts.DebianArtifactError(
@@ -1261,6 +1268,7 @@ class DebianController:
                     code = getattr(exc, 'code', 'tools_prepare_failed')
                     raise DebianControllerError(str(exc), code, 409) from None
             finally:
+                debian_builder.release_build_lock(build_lock_fd)
                 with self.lock:
                     self.operations.pop('__golden__', None)
 
@@ -1273,6 +1281,51 @@ class DebianController:
             return {'ok': True, 'engine': artifacts.golden_status(self.state_dir, source_dir=self.source_dir)}
 
         raise DebianControllerError('不支持的母镜像准备模式（仅支持 import 或 ensure-tools）')
+
+    def get_download_cache(self) -> dict:
+        with self.lock:
+            busy = bool(self.operations or (self.golden_build_status() or {}).get('active'))
+        res = artifacts.inspect_or_clear_download_cache(self.state_dir, dry_run=True)
+        res['busy'] = busy
+        return res
+
+    def clear_download_cache(self, payload: dict) -> dict:
+        if type(payload) is not dict or set(payload) - {'dry_run'}:
+            raise DebianControllerError('清理下载缓存请求格式无效')
+        dry_run = payload.get('dry_run', False)
+        if type(dry_run) is not bool:
+            raise DebianControllerError('dry_run 参数必须是布尔值')
+        if dry_run:
+            return self.get_download_cache()
+
+        with self.lock:
+            if '__golden__' in self.operations or self.operations:
+                raise DebianControllerError('已有母镜像准备或虚拟机操作正在进行中，无法清理下载缓存', 'busy', 409)
+            current = self.golden_build_status()
+            if current and current.get('active'):
+                raise DebianControllerError('已有 Debian 13 母镜像正在构建中，无法清理下载缓存', 'build_in_progress', 409)
+            self.operations['__golden__'] = {'action': 'clear-cache', 'started_at': _now_iso()}
+
+        build_lock_fd: int | None = None
+        try:
+            try:
+                build_lock_fd = debian_builder.acquire_build_lock(self.state_dir)
+                res = artifacts.inspect_or_clear_download_cache(self.state_dir, dry_run=False)
+            except (artifacts.DebianArtifactError, ValueError, OSError) as exc:
+                code = getattr(exc, 'code', 'cache_clear_failed')
+                status = 409 if code == 'build_in_progress' else 500
+                raise DebianControllerError(str(exc), code, status) from None
+        finally:
+            debian_builder.release_build_lock(build_lock_fd)
+            with self.lock:
+                self.operations.pop('__golden__', None)
+
+        self._emit(
+            'debian-golden',
+            'cache-clear',
+            f'已清理未完成下载分片 {res["part_files_count"]} 项及失效构建目录 {res["stale_dirs_count"]} 项',
+        )
+        return res
 
     def create_vm(self, payload: dict, *, existing_other_names: set[str] | None = None) -> dict:
         allowed = {'name', 'cpus', 'memory_gib', 'vpn_configuration_id', 'acknowledge_normalization',

@@ -1128,6 +1128,14 @@ class FakeController:
         self.calls.append(('reveal', value))
         return {'ok': True}
 
+    def debian_cache(self):
+        self.calls.append(('debian-cache',))
+        return {'ok': True, 'dry_run': True, 'part_files_count': 1, 'stale_dirs_count': 0, 'total_reclaimable_bytes': 4096, 'cleared_bytes': 0, 'busy': False}
+
+    def debian_clear_cache(self, value):
+        self.calls.append(('debian-clear-cache', value))
+        return {'ok': True, 'dry_run': False, 'part_files_count': 1, 'stale_dirs_count': 0, 'total_reclaimable_bytes': 4096, 'cleared_bytes': 4096}
+
 
 class HTTPSecurityTests(unittest.TestCase):
     @classmethod
@@ -1405,6 +1413,17 @@ class HTTPSecurityTests(unittest.TestCase):
         self.assertEqual((status, result['code']), (403, 'cors_denied'))
         self.assertNotIn('Access-Control-Allow-Origin', headers)
         self.assertEqual(self.fake.calls, [])
+
+    def test_debian_cache_routes_require_auth_and_same_origin(self):
+        self.assertEqual(self.request('/api/debian/cache')[0], 401)
+        st_get, res_get, _ = self.request('/api/debian/cache', headers=self.auth())
+        self.assertEqual((st_get, res_get['total_reclaimable_bytes']), (200, 4096))
+
+        self.assertEqual(self.request('/api/debian/cache/clear', 'POST', {'dry_run': False}, {**self.auth(), 'Content-Type': 'application/json'})[0], 403)
+        self.assertEqual(self.request('/api/debian/cache/clear', 'POST', {'dry_run': False}, {'Content-Type': 'application/json', 'Origin': self.origin})[0], 401)
+        st_post, res_post, _ = self.request('/api/debian/cache/clear', 'POST', {'dry_run': False}, self.mutation_headers())
+        self.assertEqual((st_post, res_post['cleared_bytes']), (200, 4096))
+        self.assertEqual(self.fake.calls, [('debian-cache',), ('debian-clear-cache', {'dry_run': False})])
 
 
 class BootstrapTests(PrivateFixture):

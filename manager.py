@@ -1188,6 +1188,12 @@ class Controller:
     def debian_cancel_golden(self, payload):
         return self._debian_call(self.debian.cancel_golden_build, payload)
 
+    def debian_cache(self):
+        return self._debian_call(self.debian.get_download_cache)
+
+    def debian_clear_cache(self, payload):
+        return self._debian_call(self.debian.clear_download_cache, payload)
+
     def debian_create(self, payload):
         other_names = set() if pcompat.IS_WINDOWS else set(self.bases())
         return self._debian_call(self.debian.create_vm, payload, existing_other_names=other_names)
@@ -1756,6 +1762,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(200, self.server.controller.preinstall_examples())
             elif path == '/api/debian/state':
                 self._json(200, self.server.controller.debian_state())
+            elif path == '/api/debian/cache':
+                self._json(200, self.server.controller.debian_cache())
             elif path == '/api/diagnostics/summary':
                 self._json(200, self.server.controller.diagnostics_summary())
             elif path in ('/', '/index.html', '/app.js', '/style.css', '/preinstall.js', '/preinstall.css', '/github-star.js', '/diagnostics.js', '/debian.js', '/debian.css', '/addon-bridge.js', '/addon-bridge.css'):
@@ -1842,6 +1850,8 @@ class Handler(BaseHTTPRequestHandler):
                 value = self.server.controller.debian_build_golden(payload)
             elif path == '/api/debian/golden/cancel':
                 value = self.server.controller.debian_cancel_golden(payload)
+            elif path == '/api/debian/cache/clear':
+                value = self.server.controller.debian_clear_cache(payload)
             elif path == '/api/debian/vms/create':
                 value = self.server.controller.debian_create(payload)
             elif path == '/api/debian/pick-directory':

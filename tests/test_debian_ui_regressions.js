@@ -561,3 +561,33 @@ test('G07: Headless background VM UI displays honest copy, hides desktop/passwor
   assert.equal(allBtns.some((b) => b.textContent === '打开桌面'), false);
   assert.equal(allBtns.some((b) => b.textContent === '显示密码'), false);
 });
+
+test('G06: Advanced menu exposes clear download cache action and calls cache preview + clear endpoints', async () => {
+  const h = createFakeDomHarness({
+    hostPlatform: 'macos',
+    enginePlatform: 'macos',
+    goldenReady: true,
+    vms: [],
+  });
+  const origFetch = h.requests;
+  await flushMicrotasks(10);
+
+  const advBtn = h.body.querySelectorAll('.debian-menu-item').find((b) => b.textContent.includes('清理下载缓存'));
+  assert.ok(advBtn, 'Advanced menu must expose 清理下载缓存 action');
+  advBtn.click();
+  await flushMicrotasks(8);
+
+  const previewReq = origFetch.find((r) => r.url.endsWith('/api/debian/cache') && r.method === 'GET');
+  assert.ok(previewReq, 'Must GET /api/debian/cache before confirming clear');
+
+  const modal = h.body.querySelector('.debian-modal');
+  assert.ok(modal, 'Clear cache modal must open');
+  assert.match(modal.textContent, /清理下载缓存/);
+  const form = modal.children[0];
+  await form.listeners.submit[0]({ preventDefault() {} });
+  await flushMicrotasks(8);
+
+  const clearReq = origFetch.find((r) => r.url.endsWith('/api/debian/cache/clear') && r.method === 'POST');
+  assert.ok(clearReq, 'Confirming modal must POST /api/debian/cache/clear');
+  assert.deepEqual(clearReq.body, { dry_run: false });
+});

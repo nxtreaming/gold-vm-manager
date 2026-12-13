@@ -1083,6 +1083,64 @@ class PLAN010HeadlessEngineTests(unittest.TestCase):
                 ctrl.action('hl-vm', {'action': 'start', 'network_mode': 'offline', 'headless': True})
         self.assertEqual((ctx_old.exception.code, ctx_old.exception.status), ('launcher_outdated', 409))
 
+    def test_download_cache_inspect_clear_and_build_lock_mutual_exclusion(self):
+        ctrl = debian_engine.DebianController(self.state_dir, ROOT)
+        cdir = artifacts.cache_dir(self.state_dir)
+        tdir = artifacts.tmp_root(self.state_dir)
+        artifacts.registry.private_dir(artifacts.debian_root(self.state_dir))
+        artifacts.registry.private_dir(cdir)
+        artifacts.registry.private_dir(tdir)
+        part = cdir / '.debian13-arm64-ustc.tar.xz.part'
+        part.write_bytes(b'P' * 4096)
+        stale = tdir / 'gold-deb-builder-old'
+        stale.mkdir(mode=0o700)
+        (stale / 'x').write_bytes(b'S' * 1024)
+
+        preview = ctrl.get_download_cache()
+        self.assertTrue(preview['dry_run'])
+        self.assertEqual(preview['part_files_count'], 1)
+        self.assertEqual(preview['stale_dirs_count'], 1)
+        self.assertFalse(preview['busy'])
+
+        dry_via_clear = ctrl.clear_download_cache({'dry_run': True})
+        self.assertEqual(dry_via_clear['cleared_bytes'], 0)
+        self.assertTrue(part.exists())
+
+        with self.assertRaises(debian_engine.DebianControllerError):
+            ctrl.clear_download_cache({'dry_run': 'no'})
+
+        # Active operation blocks cache clear with 409 busy.
+        with ctrl.lock:
+            ctrl.operations['__golden__'] = {'action': 'build', 'started_at': 'now'}
+        try:
+            with self.assertRaises(debian_engine.DebianControllerError) as ctx_busy:
+                ctrl.clear_download_cache({'dry_run': False})
+            self.assertEqual((ctx_busy.exception.code, ctx_busy.exception.status), ('busy', 409))
+        finally:
+            with ctrl.lock:
+                ctrl.operations.pop('__golden__', None)
+
+        # Held file build.lock also blocks clear_download_cache AND prepare_golden('ensure-tools') with 409.
+        import debian_builder
+        lfd = debian_builder.acquire_build_lock(self.state_dir)
+        try:
+            with self.assertRaises(debian_engine.DebianControllerError) as ctx_lock:
+                ctrl.clear_download_cache({'dry_run': False})
+            self.assertEqual((ctx_lock.exception.code, ctx_lock.exception.status), ('build_in_progress', 409))
+
+            with self.assertRaises(debian_engine.DebianControllerError) as ctx_prep:
+                ctrl.prepare_golden({'mode': 'ensure-tools'})
+            self.assertEqual((ctx_prep.exception.code, ctx_prep.exception.status), ('build_in_progress', 409))
+        finally:
+            debian_builder.release_build_lock(lfd)
+
+        cleared = ctrl.clear_download_cache({})
+        self.assertFalse(cleared['dry_run'])
+        self.assertEqual(cleared['part_files_count'], 1)
+        self.assertEqual(cleared['stale_dirs_count'], 1)
+        self.assertFalse(part.exists())
+        self.assertFalse(stale.exists())
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -43,9 +43,26 @@ func parseShare(_ raw: String) -> ShareSpec? {
     return ShareSpec(tag: tag, path: path, readOnly: mode == "ro")
 }
 
+func queryImportantVolumeBytes(_ path: String) -> UInt64? {
+    let url = URL(fileURLWithPath: path)
+    if let vals = try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]),
+       let cap = vals.volumeAvailableCapacityForImportantUsage,
+       cap >= 0 {
+        return UInt64(cap)
+    }
+    return nil
+}
+
 func parseArgs() -> Options {
     var opts = Options()
     let args = CommandLine.arguments
+    if args.count == 3 && args[1] == "--volume-important-bytes" {
+        if let bytes = queryImportantVolumeBytes(args[2]) {
+            print(bytes)
+            exit(0)
+        }
+        exit(3)
+    }
     var i = 1
     while i < args.count {
         let a = args[i]

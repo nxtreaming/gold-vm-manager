@@ -1769,6 +1769,90 @@ class PLAN010HeadlessBootAndSecretsTests(unittest.TestCase):
         )
         self.assertFalse(any('dev-secrets' in arg or 'cd-secrets' in arg for arg in cmd_hl))
 
+    def test_build_golden_template_preflights_disk_space_once_and_emits_warning(self):
+        with tempfile.TemporaryDirectory() as td:
+            sdir = Path(td).resolve() / 'g06-preflight'
+            sdir.mkdir(mode=0o700)
+            with patch.object(
+                artifacts,
+                'check_disk_space',
+                side_effect=artifacts.DebianArtifactError('insufficient_disk_space', '磁盘可用空间不足'),
+            ), patch.object(debian_builder, '_preflight_build_network') as mock_net:
+                with self.assertRaises(artifacts.DebianArtifactError) as ctx:
+                    debian_builder.build_golden_template(sdir, ROOT, disk_gib=16)
+            self.assertEqual(ctx.exception.code, 'insufficient_disk_space')
+            mock_net.assert_not_called()
+
+            # When warning=True (macOS purgeable headroom used), build progress emits warning message before network preflight.
+            reports = []
+            with patch.object(
+                artifacts,
+                'check_disk_space',
+                return_value={
+                    'ok': True, 'warning': True, 'purpose': 'golden_build',
+                    'available_bytes': 20 * 1024**3, 'strict_available_bytes': 1 * 1024**3, 'required_bytes': 10 * 1024**3,
+                },
+            ), patch.object(
+                debian_builder,
+                '_report_progress',
+                side_effect=lambda *a, **kw: reports.append((kw.get('phase'), kw.get('progress'), kw.get('message', ''))),
+            ), patch.object(debian_builder, '_preflight_build_network', side_effect=RuntimeError('stop-after-disk-check')):
+                with self.assertRaisesRegex(RuntimeError, 'stop-after-disk-check'):
+                    debian_builder.build_golden_template(sdir, ROOT, disk_gib=16)
+            self.assertTrue(any('磁盘严格可用空间紧张' in str(msg) for _, _, msg in reports))
+
+    def test_ensure_debian_base_tar_prioritizes_valid_part_and_resumes_via_206(self):
+        body = (b'A' * 70000) + (b'B' * 50000)
+        tiny_official = artifacts.PinnedArtifact(
+            key=artifacts.DEBIAN_13_IMAGE.key,
+            version=artifacts.DEBIAN_13_IMAGE.version,
+            url=artifacts.DEBIAN_13_IMAGE.url,
+            size_bytes=len(body),
+            sha256=hashlib.sha256(body).hexdigest(),
+            filename=artifacts.DEBIAN_13_IMAGE.filename,
+            allowed_hosts=artifacts.DEBIAN_13_IMAGE.allowed_hosts,
+        )
+
+        class _ResumeResp:
+            def __init__(self, chunk: bytes, *, status: int, headers: dict, url: str):
+                self._buf = io.BytesIO(chunk)
+                self.status = status
+                self.headers = headers
+                self._url = url
+            def geturl(self): return self._url
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def read1(self, n): return self._buf.read(n)
+
+        with tempfile.TemporaryDirectory() as td:
+            sdir = Path(td).resolve() / 'g06-resume-tar'
+            sdir.mkdir(mode=0o700)
+            cdir = artifacts.cache_dir(sdir)
+            artifacts.registry.private_dir(artifacts.debian_root(sdir))
+            artifacts.registry.private_dir(cdir)
+            off_part, off_meta = artifacts.part_paths_for_debian_image(cdir, arch='arm64', source_key='official')
+            off_part.write_bytes(body[:70000])
+            artifacts._write_part_meta_atomic(
+                off_meta, artifact=tiny_official, source_key='official', etag='"e1"', last_modified=None, downloaded_bytes=70000,
+            )
+
+            calls = []
+            with patch.object(artifacts, 'DEBIAN_13_IMAGE', tiny_official):
+                def fake_open(art, **kw):
+                    calls.append((art.url, kw.get('extra_headers')))
+                    return _ResumeResp(
+                        body[70000:], status=206,
+                        headers={'Content-Range': f'bytes 70000-{len(body)-1}/{len(body)}', 'ETag': '"e1"'},
+                        url=art.url,
+                    )
+                with patch.object(artifacts, 'pinned_urlopen', side_effect=fake_open):
+                    out_p, src = debian_builder.ensure_debian_base_tar(sdir, mirror='ustc', return_source=True, skip_disk_check=True)
+            self.assertEqual(src, 'official')
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0][1], {'Range': 'bytes=70000-', 'If-Range': '"e1"'})
+            self.assertEqual(out_p.read_bytes(), body)
+            self.assertFalse(off_part.exists())
+
 
 if __name__ == '__main__':
     unittest.main()

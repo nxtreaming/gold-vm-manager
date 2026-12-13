@@ -417,6 +417,25 @@ def _acquire_build_lock(state_dir: Path) -> int:
     return fd
 
 
+def acquire_build_lock(state_dir: Path) -> int:
+    """Acquire non-blocking exclusive build lock under debian/build.lock."""
+    return _acquire_build_lock(state_dir)
+
+
+def release_build_lock(fd: int | None) -> None:
+    """Safely release a build lock file descriptor obtained from acquire_build_lock."""
+    if fd is None:
+        return
+    try:
+        pcompat.unlock_fd(fd)
+    except OSError:
+        pass
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+
+
 def _cleanup_stale_builder_dirs(work_base: Path, *, exclude: Path | None = None) -> int:
     """Remove unlocked leftover gold-deb-builder-* workdirs under debian/tmp."""
     removed = 0
@@ -643,6 +662,7 @@ def ensure_debian_base_image(
     progress_cb=None,
     cancel_check=None,
     return_source: bool = False,
+    skip_disk_check: bool = False,
 ) -> Path | tuple[Path, str]:
     target_arch = arch or artifacts.active_guest_arch()
     artifact = artifacts.select_debian_image(target_arch)
@@ -673,11 +693,24 @@ def ensure_debian_base_image(
                 progress_cb('downloading_debian', 37, f'已命中本地缓存且 {algo_label} 校验通过的 Debian 13 ({target_arch.upper()}) 官方镜像')
             return (target, 'cache') if return_source else target
 
-    candidates = artifacts.debian_cloud_image_candidates(mirror_key, arch=target_arch)
+    raw_candidates = artifacts.debian_cloud_image_candidates(mirror_key, arch=target_arch)
+    candidates = artifacts.prioritize_resumable_candidates(cdir, raw_candidates, arch=target_arch)
+    if not skip_disk_check:
+        best_part = 0
+        for source_key, cand in candidates:
+            pp, mp = artifacts.part_paths_for_debian_image(cdir, arch=target_arch, source_key=source_key)
+            best_part = max(best_part, artifacts.valid_partial_bytes(pp, mp, artifact=cand, source_key=source_key))
+        artifacts.check_disk_space(
+            cdir,
+            max(0, artifact.size_bytes - best_part) + artifacts.DOWNLOAD_HEADROOM_BYTES,
+            state_dir=state_dir,
+            purpose='debian_image',
+            allow_macos_important_usage=False,
+        )
+
     failures: list[str] = []
     arch_label = target_arch.upper()
     algo_label = artifact.hash_algo.upper()
-    suffix = '.qcow2.part' if target_arch == 'amd64' else '.tar.xz.part'
     for idx, (source_key, candidate) in enumerate(candidates):
         has_fallback = idx + 1 < len(candidates)
         if callable(cancel_check) and cancel_check():
@@ -689,106 +722,61 @@ def ensure_debian_base_image(
             raise artifacts.DebianArtifactError('golden_build_cancelled', 'Debian 13 母镜像构建已取消')
         source_label = '官方源' if source_key == 'official' else artifacts.DEBIAN_MIRRORS[source_key].label
         req_timeout = _OFFICIAL_CONNECT_TIMEOUT_SECONDS if source_key == 'official' else _MIRROR_CONNECT_TIMEOUT_SECONDS
-        fd, tmp_name = tempfile.mkstemp(prefix='.debian13-', suffix=suffix, dir=str(cdir))
-        os.close(fd)
-        tmp_path = Path(tmp_name)
+        part_path, meta_path = artifacts.part_paths_for_debian_image(cdir, arch=target_arch, source_key=source_key)
+        initial_part = artifacts.valid_partial_bytes(part_path, meta_path, artifact=candidate, source_key=source_key)
         t_cand = time.monotonic()
-        total = 0
-        resp_status = None
-        redir_count = 0
+        progress_state = {
+            'bytes': initial_part,
+            'last_report': t_cand,
+            'last_total': initial_part,
+        }
         diag.record_download_event(
             component='debian_image', stage='mirror_try', state_dir=state_dir,
             mirror_key=source_key, artifact_key=candidate.key, url=candidate.url, url_route='debian_cloud_image',
             proxy_configured=proxy_port is not None, proxy_port=proxy_port, expected_bytes=candidate.size_bytes,
         )
+
+        def _dl_progress(cur_total: int, expected_total: int, now: float,
+                         _src_key=source_key, _src_label=source_label, _st=progress_state) -> None:
+            _st['bytes'] = cur_total
+            if not callable(progress_cb):
+                return
+            if now - _st['last_report'] >= 1.5 or cur_total == expected_total:
+                fraction = min(1.0, cur_total / expected_total)
+                pct = 26 + int(11 * fraction)
+                speed = max(0, cur_total - _st['last_total']) / max(now - _st['last_report'], 0.001) / 1048576
+                mib = cur_total / (1024 * 1024)
+                prefix = f'正在下载官方 Debian 13 {arch_label} 镜像' if _src_key == 'official' else f'正在经 {_src_label} 下载 Debian 13 {arch_label} 官方镜像（完成后校验 {algo_label}）'
+                progress_cb('downloading_debian', pct, f'{prefix}（{fraction:.1%}，{mib:.1f} / {expected_total / 1048576:.1f} MiB，{speed:.2f} MiB/s）')
+                _st['last_report'] = now
+                _st['last_total'] = cur_total
+
         try:
-            with artifacts.pinned_urlopen(candidate, timeout=req_timeout, proxy_port=proxy_port, cancel_check=cancel_check) as resp, tmp_path.open('wb') as out:
-                if callable(cancel_check) and cancel_check():
-                    raise artifacts.DebianArtifactError('golden_build_cancelled', 'Debian 13 母镜像构建已取消')
-                status = getattr(resp, 'status', 200)
-                resp_status = status if isinstance(status, int) else None
-                redir_count = getattr(resp, '_gvm_redirect_count', 0)
-                if status is not None and status != 200:
-                    raise artifacts.DebianArtifactError('debian_bad_response', f'镜像返回状态码 {status}')
-                final_url = resp.geturl() if callable(getattr(resp, 'geturl', None)) else None
-                if isinstance(final_url, str) and final_url:
-                    parsed_final = urllib.parse.urlparse(final_url)
-                    if parsed_final.scheme != 'https' or not artifacts._host_allowed(parsed_final.hostname or '', candidate.allowed_hosts):
-                        raise artifacts.DebianArtifactError('disallowed_redirect', '下载重定向到未授权地址，已拒绝')
-                headers = getattr(resp, 'headers', None)
-                cl_raw = headers.get('Content-Length') if headers is not None and callable(getattr(headers, 'get', None)) else None
-                if cl_raw is not None:
-                    try:
-                        cl_val = int(str(cl_raw).strip())
-                    except ValueError:
-                        raise artifacts.DebianArtifactError('debian_bad_response', '镜像返回的 Content-Length 无效') from None
-                    if cl_val != candidate.size_bytes:
-                        raise artifacts.DebianArtifactError('debian_bad_response', '镜像返回的体积与预期不一致')
-                h = hashlib.new(candidate.hash_algo)
-                now_init = time.monotonic()
-                last_report = now_init
-                last_total = 0
-                slow_since: float | None = None
-                slow_bytes = 0
-                read_fn = getattr(resp, 'read1', None)
-                if not callable(read_fn):
-                    read_fn = resp.read
-                while True:
-                    if callable(cancel_check) and cancel_check():
-                        raise artifacts.DebianArtifactError('golden_build_cancelled', 'Debian 13 母镜像构建已取消')
-                    chunk = read_fn(64 * 1024)
-                    if not chunk:
-                        break
-                    total += len(chunk)
-                    if total > candidate.size_bytes:
-                        raise artifacts.DebianArtifactError('debian_size_exceeded', 'Debian 镜像下载体积超出预期')
-                    h.update(chunk)
-                    try:
-                        out.write(chunk)
-                    except OSError as exc:
-                        raise artifacts.DebianArtifactError('debian_disk_write_failed', f'写入本地缓存盘失败（{exc.errno or type(exc).__name__}）') from None
-                    now = time.monotonic()
-                    if has_fallback:
-                        if slow_since is None:
-                            slow_since = now_init
-                        slow_bytes += len(chunk)
-                        elapsed_slow = now - slow_since
-                        if elapsed_slow >= _MIRROR_SLOW_WINDOW_SECONDS:
-                            if slow_bytes / elapsed_slow < _MIRROR_MIN_RATE_BYTES:
-                                raise artifacts.DebianArtifactError('debian_mirror_slow', f'{source_label}下载速率过低，切换回退源')
-                            slow_since = now
-                            slow_bytes = 0
-                    if callable(progress_cb) and (now - last_report >= 1.5 or total == candidate.size_bytes):
-                        fraction = min(1.0, total / candidate.size_bytes)
-                        pct = 26 + int(11 * fraction)
-                        speed = (total - last_total) / max(now - last_report, 0.001) / 1048576
-                        mib = total / (1024 * 1024)
-                        prefix = f'正在下载官方 Debian 13 {arch_label} 镜像' if source_key == 'official' else f'正在经 {source_label} 下载 Debian 13 {arch_label} 官方镜像（完成后校验 {algo_label}）'
-                        progress_cb('downloading_debian', pct, f'{prefix}（{fraction:.1%}，{mib:.1f} / {candidate.size_bytes / 1048576:.1f} MiB，{speed:.2f} MiB/s）')
-                        last_report = now
-                        last_total = total
-                try:
-                    out.flush()
-                    os.fsync(out.fileno())
-                except OSError as exc:
-                    raise artifacts.DebianArtifactError('debian_disk_write_failed', f'刷盘保存本地缓存失败（{exc.errno or type(exc).__name__}）') from None
-            if total < candidate.size_bytes:
-                raise artifacts.DebianArtifactError('debian_short_read', 'Debian 13 镜像下载不完整（连接提前中断）')
-            if total != candidate.size_bytes or h.hexdigest() != candidate.digest:
-                raise artifacts.DebianArtifactError('debian_digest_mismatch', 'Debian 13 官方镜像校验和不匹配')
-            try:
-                pcompat.harden_private_path(tmp_path, is_dir=False)
-                os.replace(str(tmp_path), str(target))
-                if pcompat.IS_WINDOWS:
-                    pcompat.harden_private_path(target, is_dir=False)
-            except OSError as exc:
-                raise artifacts.DebianArtifactError('debian_disk_write_failed', f'保存 Debian 13 镜像缓存失败（{exc.errno or type(exc).__name__}）') from None
+            _, resp_status, redir_count = artifacts.download_artifact_resumable(
+                candidate,
+                state_dir=state_dir,
+                cdir=cdir,
+                part_path=part_path,
+                meta_path=meta_path,
+                target_path=target,
+                source_key=source_key,
+                timeout=req_timeout,
+                proxy_port=proxy_port,
+                cancel_check=cancel_check,
+                slow_window_seconds=_MIRROR_SLOW_WINDOW_SECONDS if has_fallback else None,
+                min_rate_bytes=_MIRROR_MIN_RATE_BYTES if has_fallback else None,
+                progress_cb=_dl_progress,
+                diag_component='debian_image',
+                diag_url_route='debian_cloud_image',
+                skip_disk_check=True,
+            )
+            artifacts.cleanup_sibling_debian_parts(cdir, arch=target_arch)
             diag.record_download_event(
                 component='debian_image', stage='success', state_dir=state_dir,
                 mirror_key=source_key, artifact_key=candidate.key, url=candidate.url, url_route='debian_cloud_image',
                 proxy_configured=proxy_port is not None, proxy_port=proxy_port,
                 http_status=resp_status or 200, redirect_count=redir_count,
-                bytes_downloaded=total, expected_bytes=candidate.size_bytes,
+                bytes_downloaded=candidate.size_bytes, expected_bytes=candidate.size_bytes,
                 duration_ms=int((time.monotonic() - t_cand) * 1000), sha256_matched=True,
             )
             return (target, source_key) if return_source else target
@@ -800,8 +788,7 @@ def ensure_debian_base_image(
                 component='debian_image', stage=st_kind, state_dir=state_dir,
                 mirror_key=source_key, artifact_key=candidate.key, url=candidate.url, url_route='debian_cloud_image',
                 proxy_configured=proxy_port is not None, proxy_port=proxy_port,
-                http_status=resp_status, redirect_count=redir_count,
-                error_code=exc.code, exc=exc, bytes_downloaded=total, expected_bytes=candidate.size_bytes,
+                error_code=exc.code, exc=exc, bytes_downloaded=progress_state['bytes'], expected_bytes=candidate.size_bytes,
                 duration_ms=int((time.monotonic() - t_cand) * 1000),
                 sha256_matched=False if exc.code == 'debian_digest_mismatch' else None,
             )
@@ -818,10 +805,9 @@ def ensure_debian_base_image(
                 component='debian_image', stage='mirror_fallback' if has_fallback else 'error', state_dir=state_dir,
                 mirror_key=source_key, artifact_key=candidate.key, url=candidate.url, url_route='debian_cloud_image',
                 proxy_configured=proxy_port is not None, proxy_port=proxy_port,
-                http_status=getattr(exc, 'code', None) if isinstance(getattr(exc, 'code', None), int) else resp_status,
-                redirect_count=redir_count,
+                http_status=getattr(exc, 'code', None) if isinstance(getattr(exc, 'code', None), int) else None,
                 error_code=_short_download_error(exc).lower(), exc=exc,
-                bytes_downloaded=total, expected_bytes=candidate.size_bytes,
+                bytes_downloaded=progress_state['bytes'], expected_bytes=candidate.size_bytes,
                 duration_ms=int((time.monotonic() - t_cand) * 1000),
             )
             reason = _short_download_error(exc)
@@ -832,12 +818,6 @@ def ensure_debian_base_image(
                 raise artifacts.DebianArtifactError('debian_download_failed', f'Debian 13 镜像下载失败（{", ".join(failures)}）') from None
             if callable(progress_cb):
                 progress_cb('downloading_debian', 26, f'{source_label}下载失败（{reason}），改用官方源下载…')
-        finally:
-            if tmp_path.exists():
-                try:
-                    tmp_path.unlink()
-                except OSError:
-                    pass
     raise artifacts.DebianArtifactError('debian_download_failed', f'Debian 13 镜像下载失败（{", ".join(failures)}）')
 
 
@@ -850,6 +830,7 @@ def ensure_debian_base_tar(
     progress_cb=None,
     cancel_check=None,
     return_source: bool = False,
+    skip_disk_check: bool = False,
 ) -> Path | tuple[Path, str]:
     return ensure_debian_base_image(
         state_dir,
@@ -860,6 +841,7 @@ def ensure_debian_base_tar(
         progress_cb=progress_cb,
         cancel_check=cancel_check,
         return_source=return_source,
+        skip_disk_check=skip_disk_check,
     )
 
 
@@ -1455,6 +1437,7 @@ def _build_golden_windows_qemu(
     set_policy_cb,
     report,
     set_mirror_effective_cb=None,
+    skip_disk_check: bool = False,
 ) -> dict:
     def _check_cancel() -> None:
         if callable(cancel_check) and cancel_check():
@@ -1478,13 +1461,15 @@ def _build_golden_windows_qemu(
 
     report('preparing_tools', 12, '正在校验并准备官方 Windows gvproxy 网络后端')
     gvproxy_bin = artifacts.ensure_debian_gvproxy(
-        state_dir, allow_download=True, source_dir=source_dir, proxy_port=proxy_port, cancel_check=cancel_check
+        state_dir, allow_download=True, source_dir=source_dir, proxy_port=proxy_port, cancel_check=cancel_check,
+        skip_disk_check=skip_disk_check,
     )
     _check_cancel()
 
     report('preparing_tools', 20, '正在下载并校验官方 Linux AMD64 Mihomo 核心')
     artifacts.ensure_mihomo_linux(
-        state_dir, allow_download=True, proxy_port=proxy_port, cancel_check=cancel_check, arch='amd64'
+        state_dir, allow_download=True, proxy_port=proxy_port, cancel_check=cancel_check, arch='amd64',
+        skip_disk_check=skip_disk_check,
     )
     _check_cancel()
 
@@ -1499,6 +1484,7 @@ def _build_golden_windows_qemu(
         progress_cb=report,
         cancel_check=cancel_check,
         return_source=True,
+        skip_disk_check=skip_disk_check,
     )
     base_qcow2, cloud_source = img_res if isinstance(img_res, tuple) else (img_res, 'official')
     _check_cancel()
@@ -1886,6 +1872,23 @@ def build_golden_template(
         _cleanup_stale_builder_dirs(work_base)
         _check_cancelled()
 
+        report('preparing_tools', 3, '正在检查宿主磁盘剩余空间')
+        disk_check = artifacts.check_disk_space(
+            artifacts.debian_root(state_dir),
+            artifacts.estimate_golden_build_required_bytes(
+                state_dir,
+                arch=artifacts.active_guest_arch(),
+                mirror=mirror_key,
+                staged_file=staged_tar,
+            ),
+            state_dir=state_dir,
+            purpose='golden_build',
+            allow_macos_important_usage=True,
+        )
+        if disk_check.get('warning'):
+            report('preparing_tools', 4, '磁盘严格可用空间紧张，将依赖系统可清理空间继续准备，请确保保留充足余量')
+        _check_cancelled()
+
         report('preparing_tools', 5, '正在检查网络环境并准备虚拟化构建组件')
         mirror_direct = _preflight_build_network(proxy_port=proxy_port, mirror=mirror_key)
         _check_cancelled()
@@ -1905,6 +1908,7 @@ def build_golden_template(
                 set_policy_cb=_set_policy,
                 report=report,
                 set_mirror_effective_cb=_set_mirror_effective,
+                skip_disk_check=True,
             )
         helper_bin = artifacts.ensure_helper_binary(source_dir, artifacts.debian_root(state_dir) / 'bin')
         disk_cache_override = artifacts.resolve_disk_cache_override(state_dir)
@@ -1916,6 +1920,7 @@ def build_golden_template(
             allow_download=True,
             proxy_port=proxy_port,
             cancel_check=is_cancelled,
+            skip_disk_check=True,
         )
         _check_cancelled()
 
@@ -1925,6 +1930,7 @@ def build_golden_template(
             allow_download=True,
             proxy_port=proxy_port,
             cancel_check=is_cancelled,
+            skip_disk_check=True,
         )
         _check_cancelled()
 
@@ -1938,6 +1944,7 @@ def build_golden_template(
             progress_cb=report,
             cancel_check=is_cancelled,
             return_source=True,
+            skip_disk_check=True,
         )
         if not isinstance(tar_result, tuple):
             raise RuntimeError('expected (path, source) tuple from ensure_debian_base_tar')

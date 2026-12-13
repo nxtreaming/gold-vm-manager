@@ -604,6 +604,35 @@
     });
   }
 
+  async function handleClearDownloadCache() {
+    let preview = null;
+    try {
+      preview = await req('/api/debian/cache', 'GET', undefined, { timeoutMs: 15000 });
+    } catch (err) {
+      showNotice(errMsg(err, '无法读取下载缓存状态'), true);
+      return;
+    }
+    const parts = Number(preview?.part_files_count || 0);
+    const dirs = Number(preview?.stale_dirs_count || 0);
+    const totalBytes = Number(preview?.total_reclaimable_bytes || 0);
+    const totalMib = (totalBytes / (1024 * 1024)).toFixed(1);
+    const summaryText = (parts === 0 && dirs === 0)
+      ? '当前没有可清理的未完成下载分片或失效临时构建目录。已完成的母镜像与虚拟机数据不会被触碰。'
+      : `将清理 ${parts} 个未完成下载分片和 ${dirs} 个失效临时构建目录，预计释放约 ${totalMib} MiB 磁盘空间。已完成的母镜像缓存与虚拟机数据不会被删除。`;
+    openModal({
+      title: '清理下载缓存',
+      description: summaryText,
+      submitLabel: '确认清理',
+      danger: parts > 0 || dirs > 0,
+      onSubmit: async () => {
+        const res = await req('/api/debian/cache/clear', 'POST', { dry_run: false }, { timeoutMs: 30000 });
+        const clearedMib = (Number(res?.cleared_bytes || 0) / (1024 * 1024)).toFixed(1);
+        showNotice(`已清理下载缓存，释放约 ${clearedMib} MiB`);
+        await refresh(true);
+      },
+    });
+  }
+
   function handleImportGolden() {
     openModal({
       title: '导入已有的系统模板',
@@ -1975,7 +2004,12 @@
     const dis = busy || Boolean(f?.goldenBusy);
     const items = [];
     if (f?.goldenReady) items.push(['重新准备运行环境', handleBuildGolden]);
-    items.push(['导入已有的系统模板', handleImportGolden], ['检查运行环境', handlePrepareTools], ['导出诊断日志', () => window.GoldDiagnostics?.openDialog?.()]);
+    items.push(
+      ['导入已有的系统模板', handleImportGolden],
+      ['检查运行环境', handlePrepareTools],
+      ['清理下载缓存…', handleClearDownloadCache],
+      ['导出诊断日志', () => window.GoldDiagnostics?.openDialog?.()],
+    );
     for (const [label, fn] of items) {
       panel.append(btn(label, 'debian-menu-item', () => runFromMenu(menu, toggleKey, fn), { disabled: dis, key: `${key}:${label}` }));
     }
