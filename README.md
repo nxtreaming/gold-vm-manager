@@ -64,21 +64,31 @@ Debian 桌面使用 TigerVNC。首次使用请将 TigerVNC.app 安装到“应�
 
 免费的开源底座 **Gold VM Manager** 永久完整可用。如果你希望让宿主机上的 AI 总控（Antigravity、Codex CLI、DeepSeekHarness、Claude Code、Orca、Cursor 等）通过单向只读/读写信箱目录安全调度隔离虚拟机内的 Claude Code，可按需选择官方可选扩展 [**GoldVMManager-Mailbox**](https://goldvmmanager.com)（$29 USD 一次买断，含 12 个月更新与永久离线使用，提供以下 3 种安装与升级方式，共用同一套双公钥 Ed25519 验签与抗回滚校验）：
 
-1. **方式 1 · 开源底座内一键升级（已有底座推荐，零命令行）：**
-   打开 **Gold VM Manager v1.7.9+** → 点击左侧栏 **「✨ 升级信箱版」**（不需要时可点右侧 `×` 一键隐藏，随时可恢复）→ 完成付款后自动检测状态并执行 Ed25519 验签安装 → 在界面内勾选写入 AI 总控 Skill，并一键为已有 Debian / macOS 虚拟机挂载只读 `agent-in` 与读写 `agent-out`（也支持导入本地 `.gvmlic` 或凭订单号 + 邮箱一键找回）。
-2. **方式 2 · 图形化一键安装器 `.dmg`（新手小白免敲命令）：**
-   在 [goldvmmanager.com](https://goldvmmanager.com) 获取许可证后，下载原生 Swift 图形安装器 [`GoldVMManager-Mailbox-Installer-v1.0.8-arm64.dmg`](https://goldvmmanager.com/downloads/installer/GoldVMManager-Mailbox-Installer-v1.0.8-arm64.dmg)（Preview 未公证版，首次打开右键选「打开」；校验和见 [`SHA256SUMS.txt`](https://goldvmmanager.com/SHA256SUMS.txt)）。向导会自动检测/引导安装 Xcode Command Line Tools、按固定 SHA-256 自动补装开源底座 `v1.7.18`（若本机未安装）、导入 `.gvmlic` 或凭订单号找回并完成安装，并内置「导出诊断日志」排错入口。
+1. **方式 1 · 开源底座内一键升级（已有底座推荐，零命令行，macOS & Windows 双端）：**
+   打开 **Gold VM Manager（macOS `v1.7.9+` / Windows `v1.7.19+`）** → 点击左侧栏 **「✨ 升级信箱版」**（不需要时可点右侧 `×` 一键隐藏，随时可恢复）→ 完成付款后自动检测状态并执行 Ed25519 验签安装 → 在界面内勾选写入 AI 总控 Skill，并一键为已有 Debian / macOS 虚拟机挂载只读 `agent-in` 与读写 `agent-out`（也支持导入本地 `.gvmlic` 或凭订单号 + 邮箱一键找回）。
+2. **方式 2 · 图形化一键安装器 `.dmg` / `.exe`（新手小白免敲命令）：**
+   在 [goldvmmanager.com](https://goldvmmanager.com) 获取许可证后，按系统下载图形安装向导（校验和见 [`SHA256SUMS.txt`](https://goldvmmanager.com/SHA256SUMS.txt)）：
+   - **macOS (Apple Silicon)**：原生 Swift 向导 [`GoldVMManager-Mailbox-Installer-v1.0.9-arm64.dmg`](https://goldvmmanager.com/downloads/installer/GoldVMManager-Mailbox-Installer-v1.0.9-arm64.dmg)（Preview 未公证版，首次打开右键选「打开」；自动检测 Xcode CLT 并按固定 SHA-256 补装开源底座 `v1.7.19`）；
+   - **Windows 10/11 x64**：原生 Win32 向导 [`GoldVMManager-Mailbox-Installer-v1.0.9-win64.exe`](https://goldvmmanager.com/downloads/installer/GoldVMManager-Mailbox-Installer-v1.0.9-win64.exe)（Preview 未 EV 签名版，SmartScreen 拦截点「更多信息 → 仍要运行」；自动按固定 SHA-256 补装开源底座 `v1.7.19`）。
+   双端向导均支持导入 `.gvmlic` 或凭订单号找回并完成安装，且内置「导出诊断日志」脱敏排错入口。
 3. **方式 3 · 一条命令全包安装（开发者 / 支持两步离线验签审计）：**
-   未安装开源底座时会自动从官网 CDN / GitHub 双镜像下载并强校验 SHA-256 补装 `Gold VM 管理器 v1.7.18`，并完成信箱版验签安装（`v1.0.8` 同步内置支持 P0 运行前自检与剪贴板/升级保护的 `v1.7.18` 底座校验，以及客机启动早期连崩自动回切护栏，支持按任务/问答显式指定 `--model`，默认沿用客机自身配置，并在解绑/删机时自动释放客机槽位）：
+   未安装开源底座时会自动从官方镜像下载并强校验 SHA-256 补装 `Gold VM 管理器 v1.7.19`（macOS `.dmg` / Windows `win64-setup.exe`），并完成 `v1.0.9` 信箱版双公钥 Ed25519 验签安装（支持双端运行前自检、客机启动早期连崩自动回切、按任务/问答显式指定 `--model`，以及解绑/删机自动释放客机槽位）：
 
    ```bash
+   # macOS (Apple Silicon)
    curl -fsSL https://goldvmmanager.com/install-mailbox.sh | bash -s -- --license ~/Downloads
+   ```
+
+   ```powershell
+   # Windows 10/11 x64 (PowerShell 5.1+)
+   Invoke-WebRequest -UseBasicParsing https://goldvmmanager.com/install-mailbox.ps1 -OutFile install-mailbox.ps1; powershell -NoProfile -ExecutionPolicy Bypass -File .\install-mailbox.ps1 -License "$HOME\Downloads"
    ```
 
    <details>
    <summary>展开：两步离线验签审计命令与官方双 Ed25519 发布公钥</summary>
 
    ```bash
+   # macOS 离线验签（namespace: goldvmmanager-mailbox-installer-sh-v1）
    curl -fsSLO https://goldvmmanager.com/install-mailbox.sh
    curl -fsSLO https://goldvmmanager.com/install-mailbox.sh.sig
    printf '%s\n' \
@@ -89,6 +99,8 @@ Debian 桌面使用 TigerVNC。首次使用请将 TigerVNC.app 安装到“应�
      -n goldvmmanager-mailbox-installer-sh-v1 -s install-mailbox.sh.sig < install-mailbox.sh \
      && bash install-mailbox.sh --license ~/Downloads
    ```
+
+   Windows 可下载 [`install-mailbox.ps1`](https://goldvmmanager.com/install-mailbox.ps1) 与 [`install-mailbox.ps1.sig`](https://goldvmmanager.com/install-mailbox.ps1.sig)，使用同一组双公钥配合 namespace `goldvmmanager-mailbox-installer-ps1-v1` 完成 `ssh-keygen -Y verify` 离线验签。
 
    </details>
 

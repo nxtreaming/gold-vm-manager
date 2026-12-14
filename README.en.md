@@ -64,21 +64,31 @@ Debian desktops require TigerVNC. Install TigerVNC.app in Applications or your p
 
 The open-source **Gold VM Manager** base remains 100% free and local-first. If you want host AI orchestrators (Antigravity, Codex CLI, DeepSeekHarness, Claude Code, Orca, Cursor, etc.) to safely dispatch tasks to Claude Code inside your isolated VMs over a one-way mailbox (`agent-in` read-only / `agent-out` read-write), the optional paid extension [**GoldVMManager-Mailbox**](https://goldvmmanager.com) ($29 USD one-time with 12 months of updates and perpetual offline fallback) supports **3 installation / upgrade paths** sharing the same dual-key Ed25519 verification and anti-rollback core:
 
-1. **Path 1 · One-click upgrade inside Gold VM Manager v1.7.9+ (recommended if you already use the base app):**
-   Open **Gold VM Manager v1.7.9+** → click **“✨ 升级信箱版”** in the sidebar (can be hidden anytime with `×` and restored later) → checkout completes and is detected automatically with offline Ed25519 verification → select host AI Skills via checkboxes and bind `agent-in` (RO) + `agent-out` (RW) to any existing Debian or macOS VM (also supports local `.gvmlic` import or order ID + email recovery).
-2. **Path 2 · Graphical one-click installer `.dmg` (zero-terminal for beginners):**
-   After checkout on [goldvmmanager.com](https://goldvmmanager.com), download the native Swift wizard [`GoldVMManager-Mailbox-Installer-v1.0.8-arm64.dmg`](https://goldvmmanager.com/downloads/installer/GoldVMManager-Mailbox-Installer-v1.0.8-arm64.dmg) (ad-hoc signed Preview; right-click → Open on first launch; checksums in [`SHA256SUMS.txt`](https://goldvmmanager.com/SHA256SUMS.txt)). It checks/installs Xcode Command Line Tools, automatically downloads and SHA-256 verifies **Gold VM Manager v1.7.18** if not yet installed, completes verified installation from `.gvmlic` or order recovery, and includes one-click redacted diagnostics export.
+1. **Path 1 · One-click upgrade inside Gold VM Manager (macOS `v1.7.9+` & Windows `v1.7.19+`, zero-terminal):**
+   Open **Gold VM Manager** → click **“✨ 升级信箱版”** in the sidebar (can be hidden anytime with `×` and restored later) → checkout completes and is detected automatically with offline Ed25519 verification → select host AI Skills via checkboxes and bind `agent-in` (RO) + `agent-out` (RW) to any existing Debian or macOS VM (also supports local `.gvmlic` import or order ID + email recovery).
+2. **Path 2 · Graphical one-click installer `.dmg` / `.exe` (zero-terminal for beginners):**
+   After checkout on [goldvmmanager.com](https://goldvmmanager.com), download the native graphical wizard for your OS (checksums in [`SHA256SUMS.txt`](https://goldvmmanager.com/SHA256SUMS.txt)):
+   - **macOS (Apple Silicon)**: native Swift wizard [`GoldVMManager-Mailbox-Installer-v1.0.9-arm64.dmg`](https://goldvmmanager.com/downloads/installer/GoldVMManager-Mailbox-Installer-v1.0.9-arm64.dmg) (ad-hoc signed Preview; right-click → Open on first launch; checks/installs Xcode CLT and SHA-256 verifies **Gold VM Manager v1.7.19** if missing);
+   - **Windows 10/11 x64**: native Win32 wizard [`GoldVMManager-Mailbox-Installer-v1.0.9-win64.exe`](https://goldvmmanager.com/downloads/installer/GoldVMManager-Mailbox-Installer-v1.0.9-win64.exe) (Preview, not yet EV-signed; click More info → Run anyway on SmartScreen; automatically SHA-256 verifies **Gold VM Manager v1.7.19** if missing).
+   Both wizards support `.gvmlic` import or order recovery and include one-click redacted diagnostics export.
 3. **Path 3 · All-in-one auditable CLI (for developers & 2-step offline audit):**
-   Automatically installs **Gold VM Manager v1.7.18** from dual CDN/GitHub mirrors (pinned SHA-256) if missing, then verifies and installs the Mailbox extension (`v1.0.8` pins the P0-protected `v1.7.18` base and ships guest early-crash automatic rollback protection, supports per-task/Q&A `--model` overrides using the guest default model when omitted, and automatically releases guest slots on unbind/delete):
+   Automatically installs **Gold VM Manager v1.7.19** (macOS `.dmg` / Windows `win64-setup.exe`, pinned SHA-256) if missing, then verifies and installs **Mailbox v1.0.9** with dual-key Ed25519 verification (cross-OS preflight checks, guest early-crash automatic rollback protection, per-task/Q&A `--model` overrides, and automatic guest slot release on unbind/delete):
 
    ```bash
+   # macOS (Apple Silicon)
    curl -fsSL https://goldvmmanager.com/install-mailbox.sh | bash -s -- --license ~/Downloads
+   ```
+
+   ```powershell
+   # Windows 10/11 x64 (PowerShell 5.1+)
+   Invoke-WebRequest -UseBasicParsing https://goldvmmanager.com/install-mailbox.ps1 -OutFile install-mailbox.ps1; powershell -NoProfile -ExecutionPolicy Bypass -File .\install-mailbox.ps1 -License "$HOME\Downloads"
    ```
 
    <details>
    <summary>Expand: 2-step offline signature verification &amp; official dual Ed25519 release public keys</summary>
 
    ```bash
+   # macOS offline verification (namespace: goldvmmanager-mailbox-installer-sh-v1)
    curl -fsSLO https://goldvmmanager.com/install-mailbox.sh
    curl -fsSLO https://goldvmmanager.com/install-mailbox.sh.sig
    printf '%s\n' \
@@ -89,6 +99,8 @@ The open-source **Gold VM Manager** base remains 100% free and local-first. If y
      -n goldvmmanager-mailbox-installer-sh-v1 -s install-mailbox.sh.sig < install-mailbox.sh \
      && bash install-mailbox.sh --license ~/Downloads
    ```
+
+   On Windows, download [`install-mailbox.ps1`](https://goldvmmanager.com/install-mailbox.ps1) and [`install-mailbox.ps1.sig`](https://goldvmmanager.com/install-mailbox.ps1.sig) and verify with the same dual public keys under namespace `goldvmmanager-mailbox-installer-ps1-v1` using `ssh-keygen -Y verify`.
 
    </details>
 
