@@ -18,6 +18,7 @@ import secrets
 import shutil
 import stat
 import subprocess
+import sys
 import tarfile
 import tempfile
 import threading
@@ -28,6 +29,7 @@ from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 import diagnostics as diag
+import platform_compat as pcompat
 
 API_BASE = 'https://goldvmmanager.com'
 RELEASE_PRINCIPAL = 'goldvmmanager-release'
@@ -36,9 +38,32 @@ RELEASE_PUBKEY_ACTIVE = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMsIfC/savhvBazVYLd
 RELEASE_PUBKEY_STANDBY = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDAGupp45lHKyU/MembbtXbzJ+0hbA8GHvN4eQuJX6bj'
 REVOKED_RELEASE_PUBKEYS = ()
 MIN_RELEASE_VERSION = '1.0.1'
+MIN_RELEASE_VERSION_WINDOWS = '1.0.9'
 
 INSTALL_ROOT_REL = Path('Library/Application Support/GoldVMManager-Mailbox')
 INSTALLED_ENTRY_REL = INSTALL_ROOT_REL / 'current/installer/entry.py'
+WIN_POINTER_FILENAME = 'current-release.txt'
+WIN_RELEASE_DIR_RE = re.compile(r'v[0-9]+\.[0-9]+\.[0-9]+(?:\.[A-Za-z0-9_]{6,16})?', re.ASCII)
+WIN_CAPABILITY_POINTER = 'win_pointer_v1'
+MAX_WIN_POINTER_BYTES = 64
+MAX_WIN_FULL_PATH_LEN = 240
+
+# Fixed non-sensitive Ed25519 Known-Answer self-test vector for validating ssh-keygen -Y verify.
+_KAT_PRINCIPAL = 'selftest'
+_KAT_NAMESPACE = 'gvm-selftest-v1'
+_KAT_PUBKEY = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAvVelCSo78hmPoqOpHFL22JyoSfV7+Y1AY1ZZ99rFw+'
+_KAT_PAYLOAD_VALID = b'gold-vm-manager-ssh-keygen-selftest-v1\n'
+_KAT_PAYLOAD_TAMPERED = b'gold-vm-manager-ssh-keygen-selftest-v2\n'
+_KAT_SIG = (
+    '-----BEGIN SSH SIGNATURE-----\n'
+    'U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgC9V6UJKjvyGY+io6kcUvbYnKhJ\n'
+    '9Xv5jUBjVln32sXD4AAAAPZ3ZtLXNlbGZ0ZXN0LXYxAAAAAAAAAAZzaGE1MTIAAABTAAAA\n'
+    'C3NzaC1lZDI1NTE5AAAAQK6Dm2Lxqxx4pxXkaGlLB7mgrw5TLGKm3BYlJ/ZrCG+JysfsT6\n'
+    'ldiaG5sselbWY/e2u/CUvrUiyAax730TDGKAg=\n'
+    '-----END SSH SIGNATURE-----\n'
+)
+_KAT_CACHE_LOCK = threading.Lock()
+_KAT_VERIFIED_BINS = {}
 
 MAX_TAR_BYTES = 20 * 1024 * 1024
 MAX_MEMBERS = 2000
@@ -177,7 +202,47 @@ def validate_download_url(raw_url, api_base=API_BASE):
     return raw_url
 
 
+def _rmtree_safe(path):
+    """Cross-platform rmtree clearing Windows read-only bits, compatible with Python 3.9 and 3.12+."""
+    def _clear_ro(func, p, _exc):
+        try:
+            os.chmod(p, 0o700)
+            func(p)
+        except OSError:
+            pass
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(path, onexc=_clear_ro)
+    else:
+        shutil.rmtree(path, onerror=_clear_ro)
+
+
 def minimal_env(home=None, tmpdir=None):
+    if pcompat.IS_WINDOWS:
+        sysroot = os.environ.get('SYSTEMROOT') or os.environ.get('WINDIR') or r'C:\Windows'
+        home_str = str(home or Path.home())
+        tmp_str = str(tmpdir or tempfile.gettempdir())
+        env = {
+            'SYSTEMROOT': sysroot,
+            'WINDIR': sysroot,
+            'COMSPEC': os.environ.get('COMSPEC') or os.path.join(sysroot, 'System32', 'cmd.exe'),
+            'PATH': os.pathsep.join([
+                os.path.join(sysroot, 'System32'),
+                sysroot,
+                os.path.join(sysroot, 'System32', 'OpenSSH'),
+            ]),
+            'USERPROFILE': home_str,
+            'HOME': home_str,
+            'TEMP': tmp_str,
+            'TMP': tmp_str,
+            'PYTHONUTF8': '1',
+            'PYTHONIOENCODING': 'utf-8',
+            'NoDefaultCurrentDirectoryInExePath': '1',
+        }
+        for key in ('LOCALAPPDATA', 'APPDATA', 'HOMEDRIVE', 'HOMEPATH', 'PROGRAMDATA'):
+            val = os.environ.get(key)
+            if val:
+                env[key] = val
+        return env
     return {
         'PATH': '/usr/bin:/bin:/usr/sbin:/sbin',
         'HOME': str(home or Path.home()),
@@ -185,6 +250,78 @@ def minimal_env(home=None, tmpdir=None):
         'LANG': 'C',
         'LC_ALL': 'C',
     }
+
+
+def _verify_ssh_keygen_kat(exe_path):
+    """Run positive + negative Known-Answer self-test on ssh-keygen -Y verify (defeats 7.7p1 & always-0 stubs)."""
+    key = os.path.normcase(str(exe_path)) if pcompat.IS_WINDOWS else str(exe_path)
+    with _KAT_CACHE_LOCK:
+        cached = _KAT_VERIFIED_BINS.get(key)
+    if cached is not None:
+        return cached
+    tmp = tempfile.mkdtemp(prefix='gvm-addon-kat-')
+    ok = False
+    try:
+        pcompat.harden_private_path(Path(tmp), is_dir=True)
+        signers = os.path.join(tmp, 'allowed_signers')
+        sig_file = os.path.join(tmp, 'kat.sig')
+        with open(signers, 'w', encoding='ascii', newline='\n') as sf:
+            sf.write('%s namespaces="%s" %s\n' % (_KAT_PRINCIPAL, _KAT_NAMESPACE, _KAT_PUBKEY))
+        with open(sig_file, 'w', encoding='ascii', newline='\n') as sgf:
+            sgf.write(_KAT_SIG)
+        cmd = [
+            str(exe_path), '-Y', 'verify', '-f', signers,
+            '-I', _KAT_PRINCIPAL, '-n', _KAT_NAMESPACE, '-s', sig_file,
+        ]
+        env = minimal_env(home=tmp, tmpdir=tmp)
+        kw = pcompat.popen_hidden_kwargs() if pcompat.IS_WINDOWS else {}
+        r_ok = subprocess.run(
+            cmd, input=_KAT_PAYLOAD_VALID,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            env=env, timeout=15, **kw,
+        )
+        r_bad = subprocess.run(
+            cmd, input=_KAT_PAYLOAD_TAMPERED,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            env=env, timeout=15, **kw,
+        )
+        ok = (r_ok.returncode == 0 and r_bad.returncode != 0)
+    except (OSError, subprocess.TimeoutExpired):
+        ok = False
+    finally:
+        _rmtree_safe(tmp)
+    # L-7: Only cache positive KAT results so transient AV scan timeouts don't permanently brick the process.
+    if ok:
+        with _KAT_CACHE_LOCK:
+            _KAT_VERIFIED_BINS[key] = True
+    return ok
+
+
+def _find_trusted_ssh_keygen():
+    """Locate a trusted ssh-keygen supporting -Y verify (never trusts user PATH on Windows)."""
+    if not pcompat.IS_WINDOWS:
+        return '/usr/bin/ssh-keygen'
+    candidates = []
+    try:
+        candidates.append(pcompat.known_folder_path('System') / 'OpenSSH' / 'ssh-keygen.exe')
+    except OSError:
+        pass
+    try:
+        candidates.append(pcompat.known_folder_path('ProgramFiles') / 'Git' / 'usr' / 'bin' / 'ssh-keygen.exe')
+    except OSError:
+        pass
+    for cand in candidates:
+        if not cand.is_file() or pcompat.is_reparse_or_symlink(cand):
+            continue
+        if not pcompat.check_system_binary_acl(cand):
+            continue
+        if _verify_ssh_keygen_kat(cand):
+            return str(cand)
+    raise AddonError(
+        'ssh_keygen_untrusted',
+        '未找到受信任且支持 Ed25519 验签（OpenSSH >= 8.1）的 ssh-keygen.exe；请启用 Windows OpenSSH 客户端更新或安装系统级 Git for Windows',
+        502,
+    )
 
 
 def validate_license_object(doc):
@@ -206,24 +343,45 @@ def validate_license_object(doc):
 
 
 def read_regular_license_file(path_str):
-    """Read a user-selected .gvmlic file safely with O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC + fstat."""
+    """Read a user-selected .gvmlic file safely with component-wise nofollow + O_BINARY + fstat.
+
+    Note: user-picked `.gvmlic` files typically reside in `~/Downloads` (whose default NTFS ACL
+    inherits Administrators alongside the current user), so Windows validates local drive + zero
+    intermediate reparse points + safe component names + nlink==1 rather than SE_DACL_PROTECTED;
+    authenticity is enforced cryptographically via Ed25519 SSHSIG verification.
+    """
     if type(path_str) is not str or not path_str.strip():
         raise AddonError('invalid_license_file', '无法读取有效的 .gvmlic 许可证文件', 400)
+    if not pcompat.is_local_drive_path(path_str):
+        raise AddonError('invalid_license_file', '拒绝网络或非本地磁盘许可证路径', 400)
     p = Path(path_str)
     if not p.is_absolute() or p.suffix.lower() != '.gvmlic':
         raise AddonError('invalid_license_file', '无法读取有效的 .gvmlic 许可证文件', 400)
-    flags = (os.O_RDONLY
-             | getattr(os, 'O_NOFOLLOW', 0)
-             | getattr(os, 'O_NONBLOCK', 0)
-             | getattr(os, 'O_CLOEXEC', 0))
+    # L-6: Check every path component from drive/root downward BEFORE touching the leaf to prevent
+    # intermediate directory symlinks from triggering SMB/NTLM auth or reaching reserved device names.
+    if pcompat.IS_WINDOWS:
+        parts = p.parts
+        if len(parts) < 2:
+            raise AddonError('invalid_license_file', '无法读取有效的 .gvmlic 许可证文件', 400)
+        cur = Path(parts[0])
+        for seg in parts[1:]:
+            if not pcompat.is_safe_windows_component(seg):
+                raise AddonError('invalid_license_file', '许可证路径包含不安全的 Windows 文件名', 400)
+            cur = cur / seg
+            if pcompat.is_reparse_or_symlink(cur):
+                raise AddonError('invalid_license_file', '拒绝包含符号链接或重解析点的许可证路径', 400)
+    elif pcompat.is_reparse_or_symlink(p):
+        raise AddonError('invalid_license_file', '无法读取有效的 .gvmlic 许可证文件', 400)
+    flags = os.O_RDONLY | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_CLOEXEC', 0)
     try:
-        fd = os.open(str(p), flags)
-    except OSError:
+        fd = pcompat.open_nofollow(p, flags)
+    except (OSError, ValueError):
         raise AddonError('invalid_license_file', '无法读取有效的 .gvmlic 许可证文件', 400) from None
     try:
         st = os.fstat(fd)
+        bad_owner = (not pcompat.IS_WINDOWS and st.st_uid != os.getuid())
         if (not stat.S_ISREG(st.st_mode)
-                or st.st_uid != os.getuid()
+                or bad_owner
                 or st.st_nlink != 1
                 or st.st_size <= 0
                 or st.st_size > MAX_LICENSE_BYTES):
@@ -252,32 +410,37 @@ def verify_release_signature(
     sig_path,
     pubkeys=None,
     revoked_keys=REVOKED_RELEASE_PUBKEYS,
-    ssh_keygen='/usr/bin/ssh-keygen',
+    ssh_keygen=None,
 ):
     """Verify tarball with dual official Ed25519 release public keys via ssh-keygen -Y verify."""
     keys = (RELEASE_PUBKEY_ACTIVE, RELEASE_PUBKEY_STANDBY) if pubkeys is None else tuple(pubkeys)
     if not keys:
         raise AddonError('signature_verify_failed', '缺少有效的发布验签公钥', 502)
+    kg_bin = _find_trusted_ssh_keygen() if ssh_keygen is None else str(ssh_keygen)
     tmp = tempfile.mkdtemp(prefix='gvm-addon-sig-')
     try:
-        os.chmod(tmp, 0o700)
+        pcompat.harden_private_path(Path(tmp), is_dir=True)
         signers = os.path.join(tmp, 'allowed_signers')
-        with open(signers, 'w', encoding='utf-8') as f:
+        with open(signers, 'w', encoding='ascii', newline='\n') as f:
             for key in keys:
                 f.write('%s namespaces="%s" %s\n' % (RELEASE_PRINCIPAL, RELEASE_NAMESPACE, key))
-        os.chmod(signers, 0o400)
+        if not pcompat.IS_WINDOWS:
+            os.chmod(signers, 0o400)
         cmd = [
-            ssh_keygen, '-Y', 'verify', '-f', signers,
+            kg_bin, '-Y', 'verify', '-f', signers,
             '-I', RELEASE_PRINCIPAL, '-n', RELEASE_NAMESPACE, '-s', str(sig_path),
         ]
         if revoked_keys:
             rev_path = os.path.join(tmp, 'revoked_keys')
-            with open(rev_path, 'w', encoding='utf-8') as rf:
+            with open(rev_path, 'w', encoding='ascii', newline='\n') as rf:
                 for rk in revoked_keys:
                     rf.write(str(rk).strip() + '\n')
-            os.chmod(rev_path, 0o400)
+            if not pcompat.IS_WINDOWS:
+                os.chmod(rev_path, 0o400)
             cmd.extend(['-r', rev_path])
-        with open(tarball_path, 'rb') as tf:
+        kw = pcompat.popen_hidden_kwargs() if pcompat.IS_WINDOWS else {}
+        tfd = pcompat.open_nofollow(Path(tarball_path), os.O_RDONLY | getattr(os, 'O_CLOEXEC', 0))
+        with os.fdopen(tfd, 'rb') as tf:
             proc = subprocess.run(
                 cmd,
                 stdin=tf,
@@ -285,6 +448,7 @@ def verify_release_signature(
                 stderr=subprocess.PIPE,
                 env=minimal_env(home=tmp, tmpdir=tmp),
                 timeout=30,
+                **kw,
             )
         if proc.returncode != 0:
             raise AddonError('signature_verify_failed', '发布包 Ed25519 签名校验失败，已中止安装', 502)
@@ -293,7 +457,7 @@ def verify_release_signature(
     except (OSError, subprocess.TimeoutExpired):
         raise AddonError('signature_verify_failed', '签名校验工具不可用或超时，已中止安装', 502) from None
     finally:
-        shutil.rmtree(tmp, ignore_errors=True)
+        _rmtree_safe(tmp)
 
 
 def safe_extract_and_check(
@@ -303,13 +467,10 @@ def safe_extract_and_check(
     strict_greater=False,
 ):
     """Single-parser streaming safe tar.gz extraction & pre-exec anti-rollback gate."""
-    flags = (os.O_RDONLY
-             | getattr(os, 'O_NOFOLLOW', 0)
-             | getattr(os, 'O_NONBLOCK', 0)
-             | getattr(os, 'O_CLOEXEC', 0))
+    flags = os.O_RDONLY | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_CLOEXEC', 0)
     try:
-        tar_fd = os.open(str(tarball_path), flags)
-    except OSError:
+        tar_fd = pcompat.open_nofollow(Path(tarball_path), flags)
+    except (OSError, ValueError):
         raise AddonError('invalid_archive', '无法安全读取发布包', 502) from None
     try:
         st = os.fstat(tar_fd)
@@ -328,8 +489,11 @@ def safe_extract_and_check(
         tar_fileobj.close()
         raise AddonError('invalid_archive', '解压目标目录非空', 502)
     os.makedirs(dest_real, mode=0o700, exist_ok=True)
-    os.chmod(dest_real, 0o700)
-    min_sv = parse_semver(min_version)
+    pcompat.harden_private_path(Path(dest_real), is_dir=True)
+    eff_min_ver = min_version
+    if pcompat.IS_WINDOWS and parse_semver(eff_min_ver) < parse_semver(MIN_RELEASE_VERSION_WINDOWS):
+        eff_min_ver = MIN_RELEASE_VERSION_WINDOWS
+    min_sv = parse_semver(eff_min_ver)
 
     top = None
     top_ver = None
@@ -352,8 +516,9 @@ def safe_extract_and_check(
                             or '\\' in m.name or any(ord(c) < 32 or ord(c) == 127 for c in m.name)):
                         raise AddonError('unsafe_archive', '归档包含非法路径字符', 502)
                     parts = [p for p in m.name.split('/') if p != '']
-                    if not parts or len(parts) > MAX_PATH_DEPTH or any(p in ('.', '..') for p in parts):
-                        raise AddonError('unsafe_archive', '归档包含路径穿越或过深路径', 502)
+                    if (not parts or len(parts) > MAX_PATH_DEPTH
+                            or any(not pcompat.is_safe_windows_component(p) for p in parts)):
+                        raise AddonError('unsafe_archive', '归档包含路径穿越、非法保留名或过深路径', 502)
                     norm_key = unicodedata.normalize('NFC', '/'.join(parts)).casefold()
                     if norm_key in seen:
                         raise AddonError('unsafe_archive', '归档包含重复成员路径', 502)
@@ -367,17 +532,22 @@ def safe_extract_and_check(
                         top_ver = tm.group(1)
                         top_sv = parse_semver(top_ver)
                         if (strict_greater and top_sv <= min_sv) or (not strict_greater and top_sv < min_sv):
+                            if pcompat.IS_WINDOWS and top_sv < parse_semver(MIN_RELEASE_VERSION_WINDOWS):
+                                raise AddonError('windows_min_version_required', f'Windows 端需要 v{MIN_RELEASE_VERSION_WINDOWS} 及以上版本的扩展包', 409)
                             raise AddonError('rollback_rejected', '拒绝安装低于最低允许版本的历史包', 409)
                     elif parts[0] != top:
                         raise AddonError('unsafe_archive', '归档顶层目录结构不合法', 502)
 
                     out = os.path.join(dest_real, *parts)
+                    if pcompat.IS_WINDOWS and len(out) >= MAX_WIN_FULL_PATH_LEN:
+                        raise AddonError('unsafe_archive', '归档解压路径超出 Windows 长度安全上限', 502)
                     if not (out == dest_real or out.startswith(dest_real + os.sep)):
                         raise AddonError('unsafe_archive', '解压路径越界', 502)
 
                     if m.isdir():
                         os.makedirs(out, mode=0o755, exist_ok=True)
-                        os.chmod(out, 0o755)
+                        if not pcompat.IS_WINDOWS:
+                            os.chmod(out, 0o755)
                     else:
                         if m.size < 0 or m.size > MAX_MEMBER_BYTES:
                             raise AddonError('unsafe_archive', '归档单个成员超出大小上限', 502)
@@ -389,11 +559,9 @@ def safe_extract_and_check(
                         if src is None:
                             raise AddonError('unsafe_archive', '无法读取归档成员数据', 502)
                         mode = 0o755 if (m.mode & 0o100) else 0o644
-                        fd = os.open(
-                            out,
-                            os.O_WRONLY | os.O_CREAT | os.O_EXCL
-                            | getattr(os, 'O_NOFOLLOW', 0)
-                            | getattr(os, 'O_CLOEXEC', 0),
+                        fd = pcompat.open_nofollow(
+                            Path(out),
+                            os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_CLOEXEC', 0),
                             mode,
                         )
                         written = 0
@@ -409,10 +577,11 @@ def safe_extract_and_check(
                         finally:
                             os.close(fd)
                             src.close()
-                        os.chmod(out, mode)
+                        if not pcompat.IS_WINDOWS:
+                            os.chmod(out, mode)
     except AddonError:
         raise
-    except (tarfile.TarError, OSError, EOFError):
+    except (tarfile.TarError, OSError, EOFError, ValueError):
         raise AddonError('invalid_archive', '归档文件损坏或无法安全解压', 502) from None
 
     if not top or member_count == 0:
@@ -420,7 +589,7 @@ def safe_extract_and_check(
 
     root_dir = os.path.join(dest_real, top)
     rel_json = os.path.join(root_dir, 'release.json')
-    if not os.path.isfile(rel_json) or os.path.islink(rel_json):
+    if not os.path.isfile(rel_json) or pcompat.is_reparse_or_symlink(Path(rel_json)):
         raise AddonError('invalid_archive', '归档缺少 release.json', 502)
     try:
         with open(rel_json, 'r', encoding='utf-8') as f:
@@ -434,8 +603,14 @@ def safe_extract_and_check(
     if rel_ver != top_ver or (strict_greater and rel_sv <= min_sv) or (not strict_greater and rel_sv < min_sv):
         raise AddonError('rollback_rejected', '归档版本校验不通过或为降级包', 409)
     entry_py = os.path.join(root_dir, 'installer', 'entry.py')
-    if not os.path.isfile(entry_py) or os.path.islink(entry_py):
+    if not os.path.isfile(entry_py) or pcompat.is_reparse_or_symlink(Path(entry_py)):
         raise AddonError('unsupported_archive', '发布包缺少协议 v1 统一安装入口', 502)
+    # H-1: Harden extracted root_dir, installer/, and entry.py with protected DACL on Windows
+    # so _run_entry(entry_path=entry_py, stop_at=root_dir) passes SE_DACL_PROTECTED cleanly.
+    if pcompat.IS_WINDOWS:
+        pcompat.harden_private_path(Path(root_dir), is_dir=True)
+        pcompat.harden_private_path(Path(root_dir) / 'installer', is_dir=True)
+        pcompat.harden_private_path(Path(entry_py), is_dir=False)
     return root_dir, rel_ver
 
 
@@ -698,11 +873,36 @@ def _http_download_file(
 
 
 def _check_owned_non_writable(path_obj, stop_at=None):
-    """Verify target file and parent dirs up to stop_at are owned by current uid and not group/world writable."""
-    uid = os.getuid()
+    """Verify target file and parent dirs up to stop_at are owned by current user and non-writable by others."""
     cur = Path(path_obj)
     stop_real = Path(os.path.realpath(stop_at)) if stop_at else None
     seen = set()
+    if pcompat.IS_WINDOWS:
+        stop_norm = os.path.normcase(str(stop_real)) if stop_real else None
+        while True:
+            key = os.path.normcase(str(cur))
+            if key in seen:
+                break
+            seen.add(key)
+            if pcompat.is_reparse_or_symlink(cur):
+                return False
+            try:
+                st = os.lstat(cur)
+            except OSError:
+                return False
+            is_dir = stat.S_ISDIR(st.st_mode)
+            cur_real_norm = os.path.normcase(os.path.realpath(cur))
+            is_root = bool(stop_norm and cur_real_norm == stop_norm)
+            if not pcompat.verify_windows_owner(cur, is_dir=is_dir, require_protected=is_root):
+                return False
+            if is_root:
+                break
+            parent = cur.parent
+            if parent == cur:
+                break
+            cur = parent
+        return True
+    uid = os.getuid()
     while True:
         key = str(cur)
         if key in seen:
@@ -724,6 +924,52 @@ def _check_owned_non_writable(path_obj, stop_at=None):
             break
         cur = parent
     return True
+
+
+def _read_windows_release_pointer(install_root):
+    """Read and validate <install_root>\\current-release.txt per Protocol 1 Windows Appendix."""
+    root = Path(install_root)
+    ptr = root / WIN_POINTER_FILENAME
+    if not ptr.exists() or pcompat.is_reparse_or_symlink(root) or pcompat.is_reparse_or_symlink(ptr):
+        return None
+    if pcompat.IS_WINDOWS:
+        if not pcompat.verify_windows_owner(root, is_dir=True, require_protected=True):
+            return None
+        if not pcompat.verify_windows_owner(ptr, is_dir=False, require_protected=False):
+            return None
+    try:
+        fd = pcompat.open_nofollow(ptr, os.O_RDONLY | getattr(os, 'O_CLOEXEC', 0))
+    except (OSError, ValueError):
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size <= 0 or st.st_size > MAX_WIN_POINTER_BYTES:
+            return None
+        with os.fdopen(fd, 'rb') as f:
+            fd = -1
+            raw = f.read(MAX_WIN_POINTER_BYTES + 1)
+    except OSError:
+        return None
+    finally:
+        if fd != -1:
+            os.close(fd)
+    if len(raw) > MAX_WIN_POINTER_BYTES or raw.startswith(b'\xef\xbb\xbf'):
+        return None
+    try:
+        text = raw.decode('ascii')
+    except UnicodeDecodeError:
+        return None
+    if text.endswith('\r\n'):
+        text = text[:-2]
+    elif text.endswith('\n'):
+        text = text[:-1]
+    if not WIN_RELEASE_DIR_RE.fullmatch(text):
+        return None
+    rel_dir = root / 'releases' / text
+    ep = rel_dir / 'installer' / 'entry.py'
+    if any(pcompat.is_reparse_or_symlink(seg) for seg in (root / 'releases', rel_dir, rel_dir / 'installer', ep)):
+        return None
+    return ep
 
 
 def _sanitize_status_payload(doc):
@@ -836,6 +1082,7 @@ class AddonUpgradeService:
         self._read_json = read_json_fn
         self._write_json = write_json_fn
         self._delete_file = delete_file_fn
+        self._custom_home = home_dir is not None
         self.home_dir = Path(home_dir) if home_dir else Path.home()
         self.api_base = api_base.rstrip('/')
         self._http_json = http_json
@@ -861,11 +1108,28 @@ class AddonUpgradeService:
         self._conflict_tokens = {}
         self._last_update_check = None
 
-    def _entry_path(self):
-        return self.home_dir / INSTALLED_ENTRY_REL
-
     def _install_root(self):
+        if pcompat.IS_WINDOWS:
+            if self._custom_home:
+                return self.home_dir / 'AppData' / 'Local' / 'GoldVMManager-Mailbox'
+            kf_base = pcompat.known_folder_path('LocalAppData')
+            env_base = os.environ.get('LOCALAPPDATA')
+            if env_base:
+                try:
+                    if os.path.normcase(os.path.realpath(env_base)) != os.path.normcase(os.path.realpath(kf_base)):
+                        raise AddonError('unsafe_install_root', 'LOCALAPPDATA 与系统已知目录不一致，已拒绝执行', 500)
+                except OSError:
+                    raise AddonError('unsafe_install_root', '无法校验 LOCALAPPDATA 目录一致性', 500) from None
+            return kf_base / 'GoldVMManager-Mailbox'
         return self.home_dir / INSTALL_ROOT_REL
+
+    def _entry_path(self):
+        if pcompat.IS_WINDOWS:
+            resolved = _read_windows_release_pointer(self._install_root())
+            if resolved is not None:
+                return resolved
+            return self._install_root() / 'releases' / '__missing__' / 'installer' / 'entry.py'
+        return self.home_dir / INSTALLED_ENTRY_REL
 
     def _invalidate_status_cache(self):
         with self.lock:
@@ -929,28 +1193,63 @@ class AddonUpgradeService:
     def _run_entry(self, args, entry_path=None, timeout=45):
         custom = entry_path is not None
         ep = Path(entry_path) if custom else self._entry_path()
-        if ep.is_symlink():
+        if pcompat.is_reparse_or_symlink(ep):
             raise AddonError('unsafe_entry_permissions', '扩展入口文件权限或属主不安全，已拒绝执行', 500)
         if not ep.is_file():
             raise AddonError('addon_not_installed', '尚未安装信箱扩展', 404)
         stop_dir = ep.parent.parent if custom else self._install_root()
         if not _check_owned_non_writable(ep, stop_at=stop_dir):
             raise AddonError('unsafe_entry_permissions', '扩展入口文件权限或属主不安全，已拒绝执行', 500)
-        try:
-            proc = subprocess.run(
-                ['/usr/bin/python3', '-I', str(ep)] + list(args),
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                env=minimal_env(home=self.home_dir),
-                timeout=timeout,
-            )
-        except subprocess.TimeoutExpired:
-            raise AddonError('entry_timeout', '扩展命令执行超时', 504) from None
-        except OSError:
-            raise AddonError('entry_exec_failed', '无法启动扩展入口程序', 500) from None
+        env = minimal_env(home=self.home_dir)
+        if pcompat.IS_WINDOWS:
+            cmd = [sys.executable, '-I', '-X', 'utf8', '-B', str(ep)] + list(args)
+            job = None
+            try:
+                job = pcompat.WindowsJobObject()
+                proc_obj = pcompat.popen_in_job(
+                    cmd,
+                    job,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    env=env,
+                    **pcompat.popen_hidden_kwargs(),
+                )
+                try:
+                    raw_out, _ = proc_obj.communicate(timeout=timeout)
+                except subprocess.TimeoutExpired:
+                    job.terminate_all()
+                    try:
+                        proc_obj.communicate(timeout=3)
+                    except Exception:
+                        pass
+                    raise AddonError('entry_timeout', '扩展命令执行超时', 504) from None
+                rc = proc_obj.returncode
+            except AddonError:
+                raise
+            except OSError:
+                raise AddonError('entry_exec_failed', '无法启动扩展入口程序', 500) from None
+            finally:
+                if job is not None:
+                    job.close()
+        else:
+            try:
+                proc = subprocess.run(
+                    ['/usr/bin/python3', '-I', str(ep)] + list(args),
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    env=env,
+                    timeout=timeout,
+                )
+            except subprocess.TimeoutExpired:
+                raise AddonError('entry_timeout', '扩展命令执行超时', 504) from None
+            except OSError:
+                raise AddonError('entry_exec_failed', '无法启动扩展入口程序', 500) from None
+            raw_out = proc.stdout or b''
+            rc = proc.returncode
 
-        raw_out = proc.stdout or b''
+        raw_out = raw_out or b''
         if len(raw_out) > MAX_ENTRY_STDOUT_BYTES:
             raise AddonError('entry_output_too_large', '扩展返回内容超出安全上限', 502)
         text_out = raw_out.decode('utf-8', errors='replace').strip()
@@ -960,7 +1259,7 @@ class AddonUpgradeService:
             parsed = {}
         if not isinstance(parsed, dict):
             parsed = {}
-        return proc.returncode, parsed
+        return rc, parsed
 
     def _public_flow(self):
         if not self._flow:
@@ -987,6 +1286,8 @@ class AddonUpgradeService:
         if rc != 0 or not isinstance(doc, dict) or doc.get('ok') is not True:
             raise AddonError('addon_status_unavailable', '扩展状态探针返回异常，已拒绝操作', 502)
         entry_info = _sanitize_status_payload(doc)
+        if pcompat.IS_WINDOWS and WIN_CAPABILITY_POINTER not in entry_info.get('capabilities', []):
+            raise AddonError('windows_protocol_unsupported', '已安装扩展不支持 Windows Protocol 1 指针协议，请升级扩展', 502)
         with self.lock:
             self._status_cache = (True, entry_info)
             self._status_cache_at = self._clock()
@@ -1005,12 +1306,16 @@ class AddonUpgradeService:
             installed = False
             entry_info = {}
             ep = self._entry_path()
-            if ep.is_file() and not ep.is_symlink():
+            if ep.is_file() and not pcompat.is_reparse_or_symlink(ep):
                 try:
                     rc, doc = self._run_entry(['status', '--protocol', '1', '--json'], timeout=5)
                     if rc == 0 and doc.get('ok'):
-                        installed = True
-                        entry_info = _sanitize_status_payload(doc)
+                        cand_info = _sanitize_status_payload(doc)
+                        if pcompat.IS_WINDOWS and WIN_CAPABILITY_POINTER not in cand_info.get('capabilities', []):
+                            entry_info = {'error_code': 'windows_protocol_unsupported'}
+                        else:
+                            installed = True
+                            entry_info = cand_info
                 except Exception:
                     installed = False
             result = (installed, entry_info)
@@ -1040,8 +1345,10 @@ class AddonUpgradeService:
                 self._flow['checkout_url'] = None
                 self._poll_stop.set()
             flow_pub = self._public_flow()
-        return {
+        out = {
             'ok': True,
+            'supported': True,
+            'platform': 'windows' if pcompat.IS_WINDOWS else 'macos',
             'installed': installed,
             'version': entry_info.get('version', ''),
             'build_date': entry_info.get('build_date', ''),
@@ -1057,6 +1364,9 @@ class AddonUpgradeService:
             'privacy_url': self.api_base + '/privacy.html',
             'site_url': self.api_base,
         }
+        if entry_info.get('error_code'):
+            out['error_code'] = entry_info['error_code']
+        return out
 
     def set_hidden(self, hidden):
         with self.lock:
@@ -1411,24 +1721,23 @@ class AddonUpgradeService:
             return
         tmp = tempfile.mkdtemp(prefix='gvm-addon-inst-')
         try:
-            os.chmod(tmp, 0o700)
+            pcompat.harden_private_path(Path(tmp), is_dir=True)
             lic_tmp = None
             if not use_existing_license:
                 lic_tmp = os.path.join(tmp, 'staged.gvmlic')
-                fd = os.open(
-                    lic_tmp,
-                    os.O_WRONLY | os.O_CREAT | os.O_EXCL
-                    | getattr(os, 'O_NOFOLLOW', 0)
-                    | getattr(os, 'O_CLOEXEC', 0),
+                fd = pcompat.open_nofollow(
+                    Path(lic_tmp),
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_CLOEXEC', 0),
                     0o600,
                 )
                 try:
                     os.write(fd, json.dumps(license_obj, ensure_ascii=False, indent=2).encode('utf-8'))
                 finally:
                     os.close(fd)
+                pcompat.harden_private_path(Path(lic_tmp), is_dir=False)
 
-            # Dynamic anti-rollback lower bound = max(installed_version, MIN_RELEASE_VERSION)
-            min_ver = MIN_RELEASE_VERSION
+            # Dynamic anti-rollback lower bound = max(installed_version, platform min_version)
+            min_ver = MIN_RELEASE_VERSION_WINDOWS if pcompat.IS_WINDOWS else MIN_RELEASE_VERSION
             installed_ver = self._installed_version()
             if installed_ver and parse_semver(installed_ver) > parse_semver(min_ver):
                 min_ver = installed_ver
@@ -1441,13 +1750,17 @@ class AddonUpgradeService:
             if prepared_download is not None:
                 dl = prepared_download
             else:
+                dl_body = {'license': license_obj}
+                if pcompat.IS_WINDOWS:
+                    dl_body['platform'] = 'windows'
                 code, dl = self._http_json(
                     'POST',
                     self.api_base + '/api/download',
-                    body_obj={'license': license_obj},
+                    body_obj=dl_body,
                 )
                 if code != 200:
-                    self._finish_flow(flow_id, 'failed', error_code='download_auth_failed_%d' % code)
+                    err_c = _sanitize_error_code(dl.get('error_code') if isinstance(dl, dict) else None, 'download_auth_failed_%d' % code)
+                    self._finish_flow(flow_id, 'failed', error_code=err_c)
                     return
 
             tar_url = validate_download_url(dl.get('download_url', ''), self.api_base)
@@ -1497,6 +1810,15 @@ class AddonUpgradeService:
                     error_code=_sanitize_error_code(res.get('error_code'), 'entry_install_failed'),
                 )
                 return
+            if pcompat.IS_WINDOWS:
+                res_caps = res.get('capabilities') if isinstance(res.get('capabilities'), list) else []
+                if WIN_CAPABILITY_POINTER not in res_caps:
+                    self._finish_flow(flow_id, 'failed', error_code='windows_protocol_unsupported')
+                    return
+                re_ep = self._entry_path()
+                if not re_ep.is_file() or not _check_owned_non_writable(re_ep, stop_at=self._install_root()):
+                    self._finish_flow(flow_id, 'failed', error_code='entry_pointer_invalid')
+                    return
 
             self._invalidate_status_cache()
             with self.lock:
@@ -1520,7 +1842,7 @@ class AddonUpgradeService:
         except Exception:
             self._finish_flow(flow_id, 'failed', error_code='internal_install_error')
         finally:
-            shutil.rmtree(tmp, ignore_errors=True)
+            _rmtree_safe(tmp)
             self._install_lock.release()
 
     def configure_hosts(self, hosts):
@@ -1850,7 +2172,7 @@ class AddonUpgradeService:
 
         if vm_key in aliases:
             cand = aliases[vm_key]
-        elif SAFE_ALIAS_RE.fullmatch(vm_name):
+        elif SAFE_ALIAS_RE.fullmatch(vm_name) and (not pcompat.IS_WINDOWS or pcompat.is_safe_windows_component(vm_name)):
             cand = vm_name
         else:
             digest = hashlib.sha256(vm_key.encode('utf-8')).hexdigest()[:10]
@@ -1889,6 +2211,8 @@ class AddonUpgradeService:
         out_p = Path(out_dir)
         if not in_p.is_absolute() or not out_p.is_absolute():
             raise AddonError('invalid_bind_response', '扩展返回的信箱目录不是绝对路径', 502)
+        if pcompat.is_reparse_or_symlink(in_p) or pcompat.is_reparse_or_symlink(out_p):
+            raise AddonError('invalid_bind_response', '信箱目录不能为符号链接或重解析点', 502)
         home_real, home_parts = _norm_path_parts(self.home_dir)
         _, in_parts = _norm_path_parts(in_dir)
         _, out_parts = _norm_path_parts(out_dir)

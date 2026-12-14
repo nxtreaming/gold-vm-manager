@@ -915,7 +915,7 @@ class WindowsQemuCommandBuilderAndClosureTests(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform == 'win32', 'Live bootstrap->manager test runs on Windows')
     def test_windows_bootstrap_starts_manager_live(self):
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             local_app = Path(td).resolve() / 'localapp'
             local_app.mkdir()
             env = pcompat.clean_subprocess_env()

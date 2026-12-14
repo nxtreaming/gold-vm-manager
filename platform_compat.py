@@ -29,6 +29,32 @@ IS_WINDOWS = sys.platform == 'win32'
 IS_MACOS = sys.platform == 'darwin'
 
 _SHORT_NAME_RE = re.compile(r'~[0-9]+(?:\.|$)')
+_WINDOWS_RESERVED_NAMES = frozenset({
+    'CON', 'PRN', 'AUX', 'NUL', 'CONIN$', 'CONOUT$', 'CLOCK$',
+    *(f'COM{i}' for i in range(1, 10)),
+    *(f'LPT{i}' for i in range(1, 10)),
+    'COM¹', 'COM²', 'COM³', 'LPT¹', 'LPT²', 'LPT³',
+})
+_FORBIDDEN_WIN_COMPONENT_CHARS = frozenset(':*?"<>|/\\\x00')
+
+
+def is_safe_windows_component(part: str, *, reject_gvm_put: bool = False) -> bool:
+    """Validate a single path segment against Windows device/reserved/8.3/ADS hazards."""
+    if not part or part in ('.', '..'):
+        return False
+    if reject_gvm_put and part.startswith('.gvm-put-'):
+        return False
+    if part[-1] in (' ', '.'):
+        return False
+    if any(ord(c) < 32 or ord(c) == 127 or c in _FORBIDDEN_WIN_COMPONENT_CHARS for c in part):
+        return False
+    stem = part.split('.', 1)[0].rstrip(' .').upper()
+    if stem in _WINDOWS_RESERVED_NAMES:
+        return False
+    if _SHORT_NAME_RE.search(part):
+        return False
+    return True
+
 
 if IS_WINDOWS:
     from ctypes import wintypes
@@ -37,6 +63,27 @@ if IS_WINDOWS:
     _advapi32 = ctypes.WinDLL('advapi32', use_last_error=True)
     _user32 = ctypes.WinDLL('user32', use_last_error=True)
     _iphlpapi = ctypes.WinDLL('iphlpapi', use_last_error=True)
+    _shell32 = ctypes.WinDLL('shell32', use_last_error=True)
+    _ole32 = ctypes.WinDLL('ole32', use_last_error=True)
+
+    class _GUID(ctypes.Structure):
+        _fields_ = [
+            ('Data1', wintypes.DWORD),
+            ('Data2', wintypes.WORD),
+            ('Data3', wintypes.WORD),
+            ('Data4', ctypes.c_ubyte * 8),
+        ]
+
+    _shell32.SHGetKnownFolderPath.argtypes = [
+        ctypes.POINTER(_GUID), wintypes.DWORD, wintypes.HANDLE, ctypes.POINTER(wintypes.LPWSTR),
+    ]
+    _shell32.SHGetKnownFolderPath.restype = ctypes.c_long
+
+    _ole32.CoTaskMemFree.argtypes = [ctypes.c_void_p]
+    _ole32.CoTaskMemFree.restype = None
+
+    _kernel32.GetDriveTypeW.argtypes = [wintypes.LPCWSTR]
+    _kernel32.GetDriveTypeW.restype = wintypes.UINT
 
     # --- kernel32 ---
     _kernel32.GetCurrentProcess.argtypes = []
@@ -379,8 +426,14 @@ def _open_windows_handle_nofollow(path: Path, desired_access: int, *, is_dir: bo
     return handle, info
 
 
-def verify_windows_owner(path: Path, *, is_dir: bool = False) -> bool:
-    """Verify Owner SID == current user and DACL is protected & grants only current user/SYSTEM."""
+def verify_windows_owner(path: Path, *, is_dir: bool = False, require_protected: bool = True) -> bool:
+    """Verify Owner SID == current user and DACL grants only current user/SYSTEM.
+
+    When `require_protected=True` (default), also requires SE_DACL_PROTECTED on the object.
+    For legitimate NTFS-inherited children under an already-protected parent, callers may pass
+    `require_protected=False` while still enforcing Owner == current user, ACEs strictly in
+    {current user, SYSTEM}, nlink == 1 for files, and zero reparse points.
+    """
     if not IS_WINDOWS:
         return True
     READ_CONTROL = 0x00020000
@@ -423,7 +476,7 @@ def verify_windows_owner(path: Path, *, is_dir: bool = False) -> bool:
             rev = wintypes.DWORD(0)
             if not _advapi32.GetSecurityDescriptorControl(sd, ctypes.byref(ctrl), ctypes.byref(rev)):
                 return False
-            if not (ctrl.value & SE_DACL_PROTECTED):
+            if require_protected and not (ctrl.value & SE_DACL_PROTECTED):
                 return False
 
             my_sid_str = current_user_sid_windows()
@@ -541,6 +594,157 @@ def harden_private_path(path: Path, *, is_dir: bool = False) -> None:
             _kernel32.CloseHandle(handle)
     finally:
         _kernel32.LocalFree(sd)
+
+
+def known_folder_path(folder_name: str) -> Path:
+    """Resolve a Windows Known Folder via SHGetKnownFolderPath (independent of env vars)."""
+    if not IS_WINDOWS:
+        raise RuntimeError('known_folder_path is only valid on Windows')
+    import uuid
+    folder_guids = {
+        'LocalAppData': 'F1B32785-6FBA-4FCF-9D55-7B8E7F157091',
+        'System': '1AC14E77-02E7-4E5D-B744-2EB1AE5198B7',
+        'ProgramFiles': '905E63B6-C1BF-494E-B29C-65B732D3D21A',
+    }
+    raw_guid = folder_guids.get(folder_name)
+    if not raw_guid:
+        raise ValueError(f'Unknown Windows known folder: {folder_name!r}')
+    u = uuid.UUID(raw_guid)
+    d1, d2, d3 = u.fields[0], u.fields[1], u.fields[2]
+    tail = u.bytes[8:]
+    guid = _GUID(d1, d2, d3, (ctypes.c_ubyte * 8)(*tail))
+    out_ptr = wintypes.LPWSTR()
+    hr = _shell32.SHGetKnownFolderPath(ctypes.byref(guid), 0, None, ctypes.byref(out_ptr))
+    try:
+        if hr != 0 or not out_ptr.value:
+            raise OSError(f'SHGetKnownFolderPath({folder_name}) failed: 0x{hr & 0xFFFFFFFF:08x}')
+        return Path(str(out_ptr.value))
+    finally:
+        if out_ptr.value:
+            _ole32.CoTaskMemFree(out_ptr)
+
+
+def check_system_binary_acl(path: Path) -> bool:
+    """Verify a Windows system binary is owned by TrustedInstaller/SYSTEM/Administrators
+    and its DACL grants no write/modify permissions to non-privileged principals.
+    """
+    if not IS_WINDOWS:
+        return True
+    READ_CONTROL = 0x00020000
+    SE_FILE_OBJECT = 1
+    OWNER_SECURITY_INFORMATION = 0x00000001
+    DACL_SECURITY_INFORMATION = 0x00000004
+    AclSizeInformation = 2
+    ACCESS_ALLOWED_ACE_TYPE = 0
+    # Any write/append/modify/take-ownership/write-DAC/generic-write/generic-all bit
+    WRITE_BITS = (
+        0x00000002  # FILE_WRITE_DATA
+        | 0x00000004  # FILE_APPEND_DATA
+        | 0x00000010  # FILE_WRITE_EA
+        | 0x00000100  # FILE_WRITE_ATTRIBUTES
+        | 0x00010000  # DELETE
+        | 0x00040000  # WRITE_DAC
+        | 0x00080000  # WRITE_OWNER
+        | 0x10000000  # GENERIC_ALL
+        | 0x40000000  # GENERIC_WRITE
+    )
+    TRUSTED_SIDS = (
+        'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464',  # NT SERVICE\TrustedInstaller
+        'S-1-5-18',     # SYSTEM
+        'S-1-5-32-544',  # BUILTIN\Administrators
+    )
+    try:
+        handle, info = _open_windows_handle_nofollow(Path(path), READ_CONTROL, is_dir=False)
+    except (OSError, ValueError):
+        return False
+    try:
+        FILE_ATTRIBUTE_DIRECTORY = 0x10
+        if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY:
+            return False
+        # Do NOT require nNumberOfLinks == 1 for Windows system binaries:
+        # Windows WinSxS hard-links System32 binaries (cmd.exe, OpenSSH\ssh-keygen.exe, etc.)
+        # so nNumberOfLinks is legitimately >= 2. Creating a hard link on NTFS requires
+        # FILE_WRITE_ATTRIBUTES on the target, which non-privileged principals lack once
+        # Owner + DACL below are verified.
+        owner_sid = ctypes.c_void_p()
+        dacl = ctypes.c_void_p()
+        sd = ctypes.c_void_p()
+        rc = _advapi32.GetSecurityInfo(
+            handle,
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            ctypes.byref(owner_sid),
+            None,
+            ctypes.byref(dacl),
+            None,
+            ctypes.byref(sd),
+        )
+        if rc != 0 or not sd.value or not owner_sid.value or not dacl.value:
+            return False
+        try:
+            trusted_ptrs = []
+            for sid_txt in TRUSTED_SIDS:
+                ptr = ctypes.c_void_p()
+                if not _advapi32.ConvertStringSidToSidW(sid_txt, ctypes.byref(ptr)):
+                    return False
+                trusted_ptrs.append(ptr)
+            try:
+                if not any(_advapi32.EqualSid(owner_sid, tp) for tp in trusted_ptrs):
+                    return False
+                acl_size = _ACL_SIZE_INFORMATION()
+                if not _advapi32.GetAclInformation(
+                    dacl, ctypes.byref(acl_size), ctypes.sizeof(acl_size), AclSizeInformation,
+                ):
+                    return False
+                if acl_size.AceCount == 0:
+                    return False
+                sid_offset = _ACCESS_ALLOWED_ACE.SidStart.offset
+                # Only explicit DENY / AUDIT / ALARM / MANDATORY_LABEL ACE types are non-granting.
+                NON_GRANT_ACE_TYPES = frozenset({1, 2, 3, 6, 7, 8, 10, 12, 14, 16, 17, 18, 19, 20})
+                for idx in range(acl_size.AceCount):
+                    ace_ptr = ctypes.c_void_p()
+                    if not _advapi32.GetAce(dacl, idx, ctypes.byref(ace_ptr)):
+                        return False
+                    hdr = _ACE_HEADER.from_address(ace_ptr.value)
+                    if hdr.AceType in NON_GRANT_ACE_TYPES:
+                        continue
+                    # Fail-closed on any non-standard granting ACE (e.g. OBJECT=5, CALLBACK=9, CALLBACK_OBJECT=11).
+                    if hdr.AceType != ACCESS_ALLOWED_ACE_TYPE:
+                        return False
+                    ace = _ACCESS_ALLOWED_ACE.from_address(ace_ptr.value)
+                    if not (ace.Mask & WRITE_BITS):
+                        continue
+                    ace_sid = ctypes.c_void_p(ace_ptr.value + sid_offset)
+                    if not any(_advapi32.EqualSid(ace_sid, tp) for tp in trusted_ptrs):
+                        return False
+                return True
+            finally:
+                for ptr in trusted_ptrs:
+                    _kernel32.LocalFree(ptr)
+        finally:
+            _kernel32.LocalFree(sd)
+    except OSError:
+        return False
+    finally:
+        _kernel32.CloseHandle(handle)
+
+
+def is_local_drive_path(path_str: str) -> bool:
+    """Reject UNC (\\\\server\\share), device (\\\\?\\ / \\\\.\\), and network drives before touching filesystem."""
+    if not isinstance(path_str, str) or not path_str.strip():
+        return False
+    s = path_str.strip()
+    if s.startswith('\\\\') or s.startswith('//'):
+        return False
+    if IS_WINDOWS:
+        if len(s) < 3 or not s[0].isalpha() or s[1] != ':' or s[2] not in ('\\', '/'):
+            return False
+        drive_root = f'{s[0].upper()}:\\'
+        DRIVE_REMOVABLE = 2
+        DRIVE_FIXED = 3
+        dtype = int(_kernel32.GetDriveTypeW(drive_root))
+        return dtype in (DRIVE_FIXED, DRIVE_REMOVABLE)
+    return s.startswith('/')
 
 
 def is_owned_private_stat(info: os.stat_result, *, is_dir: bool = False, path: Path | None = None) -> bool:

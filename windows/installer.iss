@@ -4,11 +4,11 @@
 
 #define MyAppName "Gold VM Manager"
 #ifndef MyAppVersion
-#define MyAppVersion "1.7.18"
+#define MyAppVersion "1.7.19"
 #endif
 ; Release build number (independent of the three-part MyAppVersion); must equal bootstrap.BUILD_NUMBER.
 #ifndef MyAppBuildNumber
-#define MyAppBuildNumber "34"
+#define MyAppBuildNumber "35"
 #endif
 #ifndef MyAppSourceDir
 #define MyAppSourceDir "..\dist\GoldVMManager"

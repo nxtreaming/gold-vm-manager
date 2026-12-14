@@ -5,6 +5,7 @@ on:
     branches:
       - main
       - 'feat/windows-debian*'
+      - 'feat/plan-007-*'
   pull_request:
     branches:
       - main
@@ -42,8 +43,8 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
+          python -B scripts/check_commercial_isolation.py
           python -B windows/build_windows_bundle.py --verify-only
-          python -B -c "import sys; from pathlib import Path; sys.path.insert(0, 'windows'); import build_windows_bundle as b; print(b.verify_version_and_policy_invariants(Path('.')))"
 
       - name: Run Windows & cross-platform unit tests
         shell: pwsh
@@ -51,9 +52,10 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
           python -B -m unittest discover -s tests -p "test_windows_*.py" -v
+          python -B -m unittest tests/test_addon_bridge.py -v
           python -B -m unittest tests.test_vpn_config.FieldContractTests -v
           python -B -m unittest tests.test_update_download_stats -v
-          python -E -s -B -c "import sys, manager, bootstrap; assert all(m not in sys.modules for m in ('lifecycle','oneclick','vm_deletion','vm_disk_growth','host_tools','host_artifacts','quarantine_policy')); print('WINDOWS IMPORT ISOLATION OK')"
+          python -E -s -B -c "import sys, manager, bootstrap, addon_bridge; assert 'addon_bridge' in sys.modules and all(m not in sys.modules for m in ('lifecycle','oneclick','vm_deletion','vm_disk_growth','host_tools','host_artifacts','quarantine_policy')); print('WINDOWS IMPORT ISOLATION OK')"
 
       - name: Restore & build native WebView2 desktop shell
         shell: pwsh
@@ -94,7 +96,13 @@ jobs:
           if (-not (Test-Path dist/GoldVMManager/python/python.exe)) {
             throw "Bundled python/python.exe missing from dist/GoldVMManager"
           }
-          & dist/GoldVMManager/python/python.exe -E -s -B -c "import manager, bootstrap; print('BUNDLED PYTHON OK:', manager.VERSION)"
+          & dist/GoldVMManager/python/python.exe -E -s -B -c "import manager, bootstrap, addon_bridge; print('BUNDLED PYTHON OK:', manager.VERSION)"
+          $smokeEntry = Join-Path ([System.IO.Path]::GetTempPath()) "gvm_smoke_entry.py"
+          Set-Content -Encoding utf8NoBOM -Path $smokeEntry -Value "import json, sys; print(json.dumps({'ok': True, 'utf8': sys.flags.utf8_mode, 'isolated': sys.flags.isolated}))"
+          $smokeOut = & dist/GoldVMManager/python/python.exe -I -X utf8 -B $smokeEntry
+          Remove-Item -Force -ErrorAction SilentlyContinue $smokeEntry
+          Write-Host "BUNDLED ISOLATED ENTRY OK: $smokeOut"
+          if ($smokeOut -notmatch '"ok": true') { throw "Bundled isolated entry.py smoke check failed: $smokeOut" }
           New-Item -ItemType Directory -Force -Path dist/release | Out-Null
           $zipPath = "dist/release/Gold-VM-Manager-$ver-win64-portable.zip"
           Compress-Archive -Path dist/GoldVMManager/* -DestinationPath $zipPath -Force

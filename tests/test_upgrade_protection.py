@@ -168,15 +168,15 @@ class _SourceGoldenMixin:
 class BuildNumberAlignmentTests(unittest.TestCase):
     def test_build_number_constant_and_no_channel(self):
         self.assertIs(type(bootstrap.BUILD_NUMBER), int)
-        self.assertEqual(bootstrap.BUILD_NUMBER, 33)
+        self.assertGreaterEqual(bootstrap.BUILD_NUMBER, 35)
         self.assertFalse(hasattr(bootstrap, 'BUILD_CHANNEL'))
 
     def test_four_sources_agree(self):
         info = build_windows_bundle.verify_build_number_invariants(ROOT, version=bootstrap.CONTROLLER_VERSION)
         self.assertEqual(info['build_number'], bootstrap.BUILD_NUMBER)
-        self.assertEqual(set(info['build_numbers'].values()), {'33'})
+        self.assertEqual(set(info['build_numbers'].values()), {str(bootstrap.BUILD_NUMBER)})
         full = build_windows_bundle.verify_version_and_policy_invariants(ROOT)
-        self.assertEqual(full['build_number'], 33)
+        self.assertEqual(full['build_number'], bootstrap.BUILD_NUMBER)
         self.assertEqual(set(full['versions'].values()), {bootstrap.CONTROLLER_VERSION})
 
     def test_verify_only_cli_reports_build_number(self):
@@ -186,7 +186,7 @@ class BuildNumberAlignmentTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         out = json.loads(buf.getvalue())
         self.assertTrue(out['ok'])
-        self.assertEqual(out['build_number'], 33)
+        self.assertEqual(out['build_number'], bootstrap.BUILD_NUMBER)
 
     def test_clipboard_guard_packaged(self):
         # Wave 2 packages clipboard_guard.py into both macOS and Windows bundles.
@@ -228,7 +228,7 @@ class ControllerHandoverTests(_StateDirCase):
             (self._health(build_number=32), None),          # same version, older hotfix build
             (self._health(build_number='33'), None),        # wrong type
             (self._health(build_number=True), None),        # bool is not an int build
-            (self._health(build_number=33), 'ok'),
+            (self._health(build_number=bootstrap.BUILD_NUMBER), 'ok'),
         )
         for payload, expected in cases:
             with self.subTest(payload=payload.get('build_number', '<missing>')):
@@ -294,7 +294,7 @@ class GenerationMetadataTests(_SourceGoldenMixin, _StateDirCase):
         gen = meta['generation']
         tmpl = mreg.read_private(self.releases / gen / 'template.json')
         self.assertEqual(tmpl, meta)
-        self.assertEqual(tmpl['build_number'], 33)
+        self.assertEqual(tmpl['build_number'], bootstrap.BUILD_NUMBER)
         self.assertEqual(tmpl['app_version'], bootstrap.CONTROLLER_VERSION)
         self.assertEqual(tmpl['template_schema'], artifacts.CURRENT_TEMPLATE_SCHEMA)
         self.assertEqual(tmpl['min_launcher_compat'], artifacts.CURRENT_LAUNCHER_COMPAT)
@@ -305,7 +305,7 @@ class GenerationMetadataTests(_SourceGoldenMixin, _StateDirCase):
         self.assertEqual(cur['version'], 1)
         self.assertEqual(cur['generation'], gen)
         self.assertIsNone(cur['previous_generation'])
-        self.assertEqual(cur['build_number'], 33)
+        self.assertEqual(cur['build_number'], bootstrap.BUILD_NUMBER)
         self.assertEqual(cur['app_version'], bootstrap.CONTROLLER_VERSION)
         self.assertEqual(cur['quarantined_generations'], [])
         self.assertIsNone(cur['rolled_back_from'])
@@ -761,7 +761,7 @@ class UpgradePreflightTests(_StateDirCase):
     def test_empty_state_never_raises(self):
         res = artifacts.debian_upgrade_preflight(self.state)
         self.assertTrue(res['ok'])
-        self.assertEqual(res['build_number'], 33)
+        self.assertEqual(res['build_number'], bootstrap.BUILD_NUMBER)
         self.assertFalse(res['can_rollback'])
         self.assertEqual(res['rollback_blocker'], 'no_previous_generation')
         self.assertIn('golden_not_ready', res['warnings'])

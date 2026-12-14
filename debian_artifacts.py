@@ -30,7 +30,7 @@ import urllib.request
 import uuid
 
 _HEX_RE = re.compile(r'^[0-9a-f]+$')
-USER_AGENT = 'GoldVMManager/1.7.18'
+USER_AGENT = 'GoldVMManager/1.7.19'
 
 DEFAULT_WORK_DISK_PEAK_BYTES = 5 * 1024 ** 3
 IMPORT_COPY_NON_COW_BYTES = 5 * 1024 ** 3

@@ -1,7 +1,11 @@
 using System.Diagnostics;
+using System.Net.Http;
+using System.Net.Http.Headers;
 using System.Runtime.InteropServices;
 using System.Security.Principal;
 using System.Text;
+using System.Text.Json;
+using System.Text.RegularExpressions;
 using Microsoft.Web.WebView2.Core;
 using Microsoft.Web.WebView2.WinForms;
 
@@ -86,16 +90,16 @@ internal static class Program
 #endif
     }
 
-    internal static async Task<(Uri? url, string errorMessage)> StartAndResolveControllerUrlAsync()
+    internal static async Task<(Uri? url, string token, string nativeNonce, string errorMessage)> StartAndResolveControllerUrlAsync()
     {
         var (pythonExe, bootstrapPath, appDir) = ResolveBundledPaths();
         if (!File.Exists(pythonExe))
         {
-            return (null, "未找到内置 Python 运行时（python\\python.exe），请重新安装官方安装包。");
+            return (null, string.Empty, string.Empty, "未找到内置 Python 运行时（python\\python.exe），请重新安装官方安装包。");
         }
         if (!File.Exists(bootstrapPath))
         {
-            return (null, "未找到内置管理脚本（app\\bootstrap.py），请检查安装包完整性。");
+            return (null, string.Empty, string.Empty, "未找到内置管理脚本（app\\bootstrap.py），请检查安装包完整性。");
         }
 
         var psi = new ProcessStartInfo
@@ -115,6 +119,7 @@ internal static class Program
         psi.ArgumentList.Add("-B");
         psi.ArgumentList.Add(bootstrapPath);
         psi.ArgumentList.Add("--emit-url");
+        psi.ArgumentList.Add("--emit-native-nonce");
 
         psi.Environment.Clear();
         foreach (string key in AllowedChildEnvVars)
@@ -141,7 +146,7 @@ internal static class Program
             using var proc = Process.Start(psi);
             if (proc is null)
             {
-                return (null, "无法启动本机管理控制器进程。");
+                return (null, string.Empty, string.Empty, "无法启动本机管理控制器进程。");
             }
 
             // Read stdout and stderr concurrently with a real 20s timeout (no pipe deadlock!).
@@ -156,7 +161,7 @@ internal static class Program
             catch (OperationCanceledException)
             {
                 try { proc.Kill(entireProcessTree: true); } catch { }
-                return (null, "连接本机管理服务超时（20 秒）。");
+                return (null, string.Empty, string.Empty, "连接本机管理服务超时（20 秒）。");
             }
 
             string stdout = await stdoutTask.ConfigureAwait(false);
@@ -167,10 +172,11 @@ internal static class Program
                 string msg = string.IsNullOrWhiteSpace(stderr)
                     ? "本机管理服务未能就绪，请检查状态目录中的 controller.log。"
                     : stderr.Trim();
-                return (null, msg);
+                return (null, string.Empty, string.Empty, msg);
             }
 
-            string line = stdout.Trim();
+            string[] lines = stdout.Split(new[] { "\r\n", "\n" }, StringSplitOptions.RemoveEmptyEntries);
+            string line = lines.Length > 0 ? lines[0].Trim() : string.Empty;
             if (!Uri.TryCreate(line, UriKind.Absolute, out Uri? uri)
                 || uri.Scheme != "http"
                 || uri.Host != "127.0.0.1"
@@ -178,26 +184,81 @@ internal static class Program
                 || string.IsNullOrEmpty(uri.Fragment)
                 || !uri.Fragment.StartsWith("#token=", StringComparison.Ordinal))
             {
-                return (null, "本机管理服务返回了无效的连接地址，已拒绝加载。");
+                return (null, string.Empty, string.Empty, "本机管理服务返回了无效的连接地址，已拒绝加载。");
             }
 
-            return (uri, string.Empty);
+            string token = uri.Fragment.Substring("#token=".Length).Trim();
+            if (string.IsNullOrEmpty(token))
+            {
+                return (null, string.Empty, string.Empty, "本机管理服务返回的会话令牌无效。");
+            }
+
+            string nativeNonce = string.Empty;
+            for (int i = 1; i < lines.Length; i++)
+            {
+                string extra = lines[i].Trim();
+                if (extra.StartsWith("NATIVE_NONCE=", StringComparison.Ordinal))
+                {
+                    nativeNonce = extra.Substring("NATIVE_NONCE=".Length).Trim();
+                    break;
+                }
+            }
+
+            return (uri, token, nativeNonce, string.Empty);
         }
         catch (Exception ex)
         {
-            return (null, $"无法启动本机管理服务：{ex.Message}");
+            return (null, string.Empty, string.Empty, $"无法启动本机管理服务：{ex.Message}");
         }
+    }
+
+    private static readonly Regex CreemCheckoutPathRegex = new(@"^/checkout/[A-Za-z0-9_]+/[A-Za-z0-9_]+$", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+    internal static readonly Regex FlowIdRegex = new(@"^[A-Za-z0-9_-]{16,128}$", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+    internal static readonly Regex CallbackIdRegex = new(@"^[A-Za-z0-9_-]{1,64}$", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+    private static readonly HashSet<string> AllowedSitePaths = new(StringComparer.Ordinal)
+    {
+        "/", "/privacy.html", "/terms.html", "/refund.html", "/manual.html", "/SHA256SUMS.txt",
+    };
+
+    internal static bool ValidateCreemCheckoutUrl(string? raw)
+    {
+        if (string.IsNullOrEmpty(raw) || raw.Length > 512) return false;
+        foreach (char ch in raw)
+        {
+            if (char.IsWhiteSpace(ch) || ch == '\\' || ch < 32 || ch == 127 || ch is ';' or '?' or '#' or '%')
+            {
+                return false;
+            }
+        }
+        if (!Uri.TryCreate(raw, UriKind.Absolute, out Uri? uri)) return false;
+        if (uri.Scheme != "https") return false;
+        if (!string.IsNullOrEmpty(uri.UserInfo) || !uri.IsDefaultPort) return false;
+        if (!string.Equals(uri.Host, "www.creem.io", StringComparison.OrdinalIgnoreCase)) return false;
+        if (!string.IsNullOrEmpty(uri.Query) || !string.IsNullOrEmpty(uri.Fragment)) return false;
+        if (!CreemCheckoutPathRegex.IsMatch(uri.AbsolutePath)) return false;
+        return string.Equals(uri.AbsoluteUri, raw, StringComparison.Ordinal);
     }
 
     internal static bool IsAllowedExternalUrl(Uri uri)
     {
         if (uri.Scheme != "https") return false;
-        if (!string.Equals(uri.Host, "github.com", StringComparison.OrdinalIgnoreCase)) return false;
+        if (!string.IsNullOrEmpty(uri.UserInfo) || !uri.IsDefaultPort) return false;
         string path = uri.AbsolutePath;
-        return string.Equals(path, "/login/device", StringComparison.OrdinalIgnoreCase)
-            || path.StartsWith("/login/device/", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(path, "/wbw20000/gold-vm-manager", StringComparison.OrdinalIgnoreCase)
-            || path.StartsWith("/wbw20000/gold-vm-manager/", StringComparison.OrdinalIgnoreCase);
+        if (string.Equals(uri.Host, "github.com", StringComparison.OrdinalIgnoreCase))
+        {
+            return string.Equals(path, "/login/device", StringComparison.OrdinalIgnoreCase)
+                || path.StartsWith("/login/device/", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(path, "/wbw20000/gold-vm-manager", StringComparison.OrdinalIgnoreCase)
+                || path.StartsWith("/wbw20000/gold-vm-manager/", StringComparison.OrdinalIgnoreCase);
+        }
+        if (string.Equals(uri.Host, "goldvmmanager.com", StringComparison.OrdinalIgnoreCase))
+        {
+            return string.IsNullOrEmpty(uri.Query)
+                && string.IsNullOrEmpty(uri.Fragment)
+                && AllowedSitePaths.Contains(path);
+        }
+        return false;
     }
 
     internal static bool IsLocalControllerUrl(Uri uri)
@@ -206,6 +267,8 @@ internal static class Program
             && uri.Host == "127.0.0.1"
             && uri.Port == ControllerPort;
     }
+
+    internal static string ControllerOrigin => $"http://127.0.0.1:{ControllerPort}";
 }
 
 internal sealed class MainWindow : Form
@@ -217,6 +280,21 @@ internal sealed class MainWindow : Form
     private readonly Button _retryButton;
     private readonly Panel _overlayPanel;
     private bool _connecting;
+    private string _controllerToken = string.Empty;
+    private string _nativeNonce = string.Empty;
+    private bool _checkoutOpening;
+    private DateTimeOffset _lastCheckoutAt = DateTimeOffset.MinValue;
+    private bool _pickerOpen;
+
+    private static readonly HttpClient LoopbackHttp = new(new HttpClientHandler
+    {
+        UseProxy = false,
+        AllowAutoRedirect = false,
+        UseCookies = false,
+    })
+    {
+        Timeout = TimeSpan.FromSeconds(10),
+    };
 
     public MainWindow()
     {
@@ -317,13 +395,15 @@ internal sealed class MainWindow : Form
 
         try
         {
-            var (url, err) = await Program.StartAndResolveControllerUrlAsync();
+            var (url, token, nativeNonce, err) = await Program.StartAndResolveControllerUrlAsync();
             if (url is null)
             {
                 ShowFailure(err);
                 return;
             }
 
+            _controllerToken = token;
+            _nativeNonce = nativeNonce;
             await EnsureWebViewInitializedAsync();
             _webView.Source = url;
             _overlayPanel.Visible = false;
@@ -369,6 +449,12 @@ internal sealed class MainWindow : Form
         core.Settings.IsStatusBarEnabled = false;
         core.Settings.AreDefaultContextMenusEnabled = false;
         core.Settings.AreDefaultScriptDialogsEnabled = true;
+        core.Settings.IsWebMessageEnabled = true;
+
+        core.WebMessageReceived += async (_, args) =>
+        {
+            await HandleWebMessageAsync(core, args);
+        };
 
         // Deny all browser hardware/storage permissions and cancel unexpected downloads.
         core.PermissionRequested += (_, args) =>
@@ -411,6 +497,148 @@ internal sealed class MainWindow : Form
                 try { Process.Start(new ProcessStartInfo(target.AbsoluteUri) { UseShellExecute = true }); } catch { }
             }
         };
+    }
+
+    private async Task<JsonDocument?> PostLocalControllerJsonAsync(string route, object bodyObj, bool includeNativeNonce)
+    {
+        if (string.IsNullOrEmpty(_controllerToken)) return null;
+        string jsonBody = JsonSerializer.Serialize(bodyObj);
+        using var req = new HttpRequestMessage(HttpMethod.Post, Program.ControllerOrigin + route);
+        req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _controllerToken);
+        req.Headers.TryAddWithoutValidation("Origin", Program.ControllerOrigin);
+        if (includeNativeNonce && !string.IsNullOrEmpty(_nativeNonce))
+        {
+            req.Headers.TryAddWithoutValidation("X-Gold-Native-Nonce", _nativeNonce);
+        }
+        req.Content = new StringContent(jsonBody, Encoding.UTF8, "application/json");
+        using HttpResponseMessage resp = await LoopbackHttp.SendAsync(req, HttpCompletionOption.ResponseHeadersRead);
+        using Stream stream = await resp.Content.ReadAsStreamAsync();
+        using var ms = new MemoryStream();
+        byte[] buf = new byte[1024];
+        int total = 0;
+        while (true)
+        {
+            int n = await stream.ReadAsync(buf.AsMemory(0, buf.Length));
+            if (n <= 0) break;
+            total += n;
+            if (total > 4096) return null;
+            ms.Write(buf, 0, n);
+        }
+        if (!resp.IsSuccessStatusCode) return null;
+        return JsonDocument.Parse(ms.ToArray());
+    }
+
+    private async Task HandleWebMessageAsync(CoreWebView2 core, CoreWebView2WebMessageReceivedEventArgs args)
+    {
+        if (!Uri.TryCreate(args.Source, UriKind.Absolute, out Uri? src) || !Program.IsLocalControllerUrl(src))
+        {
+            return;
+        }
+        JsonDocument doc;
+        try
+        {
+            doc = JsonDocument.Parse(args.WebMessageAsJson);
+        }
+        catch (JsonException)
+        {
+            return;
+        }
+        using (doc)
+        {
+            if (doc.RootElement.ValueKind != JsonValueKind.Object) return;
+            var keys = new HashSet<string>(StringComparer.Ordinal);
+            foreach (JsonProperty prop in doc.RootElement.EnumerateObject())
+            {
+                keys.Add(prop.Name);
+            }
+            if (!doc.RootElement.TryGetProperty("type", out JsonElement typeEl) || typeEl.ValueKind != JsonValueKind.String)
+            {
+                return;
+            }
+            string? msgType = typeEl.GetString();
+
+            if (msgType == "openExternalCheckout")
+            {
+                if (!keys.SetEquals(new[] { "type", "flow_id" })) return;
+                if (!doc.RootElement.TryGetProperty("flow_id", out JsonElement fidEl) || fidEl.ValueKind != JsonValueKind.String) return;
+                string flowId = fidEl.GetString() ?? string.Empty;
+                if (!Program.FlowIdRegex.IsMatch(flowId)) return;
+                DateTimeOffset now = DateTimeOffset.UtcNow;
+                if (_checkoutOpening || (now - _lastCheckoutAt).TotalSeconds < 1.0) return;
+                _checkoutOpening = true;
+                _lastCheckoutAt = now;
+                try
+                {
+                    using JsonDocument? respDoc = await PostLocalControllerJsonAsync("/api/addon/checkout-url", new { flow_id = flowId }, includeNativeNonce: false);
+                    if (respDoc is not null
+                        && respDoc.RootElement.TryGetProperty("checkout_url", out JsonElement urlEl)
+                        && urlEl.ValueKind == JsonValueKind.String)
+                    {
+                        string rawUrl = urlEl.GetString() ?? string.Empty;
+                        if (Program.ValidateCreemCheckoutUrl(rawUrl))
+                        {
+                            Process.Start(new ProcessStartInfo(rawUrl) { UseShellExecute = true });
+                        }
+                    }
+                }
+                catch { }
+                finally
+                {
+                    _checkoutOpening = false;
+                }
+                return;
+            }
+
+            if (msgType == "pickLicenseFile")
+            {
+                if (!keys.SetEquals(new[] { "type", "callback_id" })) return;
+                if (!doc.RootElement.TryGetProperty("callback_id", out JsonElement cbEl) || cbEl.ValueKind != JsonValueKind.String) return;
+                string callbackId = cbEl.GetString() ?? string.Empty;
+                if (!Program.CallbackIdRegex.IsMatch(callbackId)) return;
+                if (_pickerOpen)
+                {
+                    core.PostWebMessageAsJson(JsonSerializer.Serialize(new { type = "pickLicenseResult", callback_id = callbackId, cancelled = true }));
+                    return;
+                }
+                _pickerOpen = true;
+                try
+                {
+                    using var dlg = new OpenFileDialog
+                    {
+                        Title = "选择 GoldVMManager-Mailbox 许可证文件",
+                        Filter = "GoldVMManager License (*.gvmlic)|*.gvmlic",
+                        DereferenceLinks = false,
+                        CheckFileExists = true,
+                        Multiselect = false,
+                    };
+                    DialogResult dr = dlg.ShowDialog(this);
+                    if (dr != DialogResult.OK || string.IsNullOrWhiteSpace(dlg.FileName))
+                    {
+                        core.PostWebMessageAsJson(JsonSerializer.Serialize(new { type = "pickLicenseResult", callback_id = callbackId, cancelled = true }));
+                        return;
+                    }
+                    using JsonDocument? respDoc = await PostLocalControllerJsonAsync("/api/addon/license-pick", new { path = dlg.FileName }, includeNativeNonce: true);
+                    if (respDoc is not null
+                        && respDoc.RootElement.TryGetProperty("pick_id", out JsonElement pickEl)
+                        && pickEl.ValueKind == JsonValueKind.String)
+                    {
+                        core.PostWebMessageAsJson(JsonSerializer.Serialize(new { type = "pickLicenseResult", callback_id = callbackId, pick_id = pickEl.GetString() }));
+                    }
+                    else
+                    {
+                        core.PostWebMessageAsJson(JsonSerializer.Serialize(new { type = "pickLicenseResult", callback_id = callbackId, error = "无法读取或校验所选的 .gvmlic 许可证文件" }));
+                    }
+                }
+                catch
+                {
+                    core.PostWebMessageAsJson(JsonSerializer.Serialize(new { type = "pickLicenseResult", callback_id = callbackId, error = "许可证选择器发生异常" }));
+                }
+                finally
+                {
+                    _pickerOpen = false;
+                }
+            }
+        }
     }
 
     private void ShowFailure(string message)

@@ -19,10 +19,10 @@ HERE=Path(__file__).resolve().parent
 HOME=Path.home()
 STATE=pcompat.default_state_dir(HOME)
 PORT=18765
-CONTROLLER_VERSION='1.7.18'
+CONTROLLER_VERSION='1.7.19'
 # Monotonic positive release build number; must equal install_app CFBundleVersion,
 # windows/installer.iss MyAppBuildNumber and the csproj FileVersion 4th segment.
-BUILD_NUMBER = 34
+BUILD_NUMBER = 35
 OPENER=build_opener(ProxyHandler({}))
 _VERSION_RE = re.compile(r'^[0-9]{1,3}(?:\.[0-9]{1,3}){2}$')
 
@@ -170,6 +170,8 @@ def main():
     if '--emit-url' in sys.argv[1:]:
         # Only the native wrapper consumes this captured pipe; never write it to logs.
         print(url)
+        if '--emit-native-nonce' in sys.argv[1:] and isinstance(info.get('native_nonce'), str) and info['native_nonce']:
+            print('NATIVE_NONCE=' + info['native_nonce'])
     elif pcompat.IS_WINDOWS:
         # On Windows, launch native WebView2 shell only; never leak #token= into default browser history (P2-9).
         win_exe = HERE.parent / 'GoldVMManager.exe'

@@ -39,21 +39,20 @@ import github_star
 import debian_artifacts as dart
 import debian_engine
 import debian_registry as dreg
+import addon_bridge
 if not pcompat.IS_WINDOWS:
-    import addon_bridge
     import lifecycle
     import vm_deletion
     import vm_disk_growth
     import oneclick
 else:
-    addon_bridge = None
     lifecycle = None
     vm_deletion = None
     vm_disk_growth = None
     oneclick = None
 
 APP = 'gold-vm-manager'
-VERSION = '1.7.18'
+VERSION = '1.7.19'
 # Monotonic release build number shared with bootstrap/install_app/installer/csproj (G04).
 BUILD_NUMBER = bootstrap.BUILD_NUMBER
 VERSION_BUILD_LABEL = f'v{VERSION} · 构建 {BUILD_NUMBER}'
@@ -223,12 +222,10 @@ class Controller:
         self.github_star = github_star.StarService(
             lambda: private_json(STATE_DIR / "github-star.json", {}),
             lambda receipt: atomic_json(STATE_DIR / "github-star.json", receipt))
-        self.addon = (
-            None if pcompat.IS_WINDOWS else addon_bridge.AddonUpgradeService(
-                lambda name, default=None: private_json(STATE_DIR / name, default),
-                lambda name, value: atomic_json(STATE_DIR / name, value),
-                lambda name: (STATE_DIR / name).unlink() if (STATE_DIR / name).exists() and not (STATE_DIR / name).is_symlink() else None,
-            )
+        self.addon = addon_bridge.AddonUpgradeService(
+            lambda name, default=None: private_json(STATE_DIR / name, default),
+            lambda name, value: atomic_json(STATE_DIR / name, value),
+            lambda name: (STATE_DIR / name).unlink() if (STATE_DIR / name).exists() and not pcompat.is_reparse_or_symlink(STATE_DIR / name) else None,
         )
         self.debian = debian_engine.DebianController(
             STATE_DIR, Path(__file__).resolve().parent, event_cb=self.event)
@@ -410,14 +407,15 @@ class Controller:
                 result['debian:' + vid] = dreg.read_debian_shares_for_ui(STATE_DIR, vid)
             except dreg.DebianRegistryError as exc:
                 raise AppError(str(exc), exc.code, exc.status) from None
-        for mname in self.bases():
-            if _is_isolated_vm(mname):
-                continue
-            try:
-                sid = self._macos_vm_stable_id(mname)
-                result['macos:' + sid] = self._configured(mname)
-            except AppError:
-                raise
+        if not pcompat.IS_WINDOWS:
+            for mname in self.bases():
+                if _is_isolated_vm(mname):
+                    continue
+                try:
+                    sid = self._macos_vm_stable_id(mname)
+                    result['macos:' + sid] = self._configured(mname)
+                except AppError:
+                    raise
         return result
 
     def addon_action(self, op, payload):
@@ -488,6 +486,8 @@ class Controller:
                         raise AppError('未找到该 Debian 虚拟机', 'unknown_vm', 404)
                     vm_id = entry['vm_id']
                 elif vm_type == 'macos':
+                    if pcompat.IS_WINDOWS:
+                        raise AppError('Windows 仅支持 Debian 虚拟机', 'unsupported_vm_type', 400)
                     vm_id = self._macos_vm_stable_id(vm_name)
                 else:
                     raise AppError('虚拟机类型必须是 debian 或 macos', 'invalid_vm_type', 400)
@@ -543,6 +543,8 @@ class Controller:
                     read_fresh_fn = read_fresh_debian
                     save_fn = lambda sp: self.debian_shares(vm_name, sp)
                 elif vm_type == 'macos':
+                    if pcompat.IS_WINDOWS:
+                        raise AppError('Windows 仅支持 Debian 虚拟机', 'unsupported_vm_type', 400)
                     self._vm(vm_name)
                     if _is_isolated_vm(vm_name):
                         raise AppError('Purge 测试虚拟机禁止共享宿主目录', 'shares_disabled', 403)
@@ -2183,10 +2185,11 @@ class AppServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = not pcompat.IS_WINDOWS
 
-    def __init__(self, address, controller, token, instance):
+    def __init__(self, address, controller, token, instance, native_nonce=None):
         self.controller = controller
         self.token = token
         self.instance = instance
+        self.native_nonce = native_nonce or secrets.token_urlsafe(24)
         super().__init__(address, Handler)
         self.origin = 'http://127.0.0.1:' + str(self.server_address[1])
 
@@ -2285,10 +2288,7 @@ class Handler(BaseHTTPRequestHandler):
             elif path == '/api/project-star':
                 self._json(200, self.server.controller.github_star.status())
             elif path == '/api/addon/status':
-                if pcompat.IS_WINDOWS:
-                    self._json(200, {'ok': True, 'supported': False, 'installed': False, 'hidden': True})
-                else:
-                    self._json(200, self.server.controller.addon.status())
+                self._json(200, self.server.controller.addon.status())
             elif path == '/api/preinstall/capabilities':
                 if pcompat.IS_WINDOWS:
                     raise AppError('Windows 不支持 macOS Tart 预装流程', 'unsupported_platform', 501)
@@ -2381,9 +2381,14 @@ class Handler(BaseHTTPRequestHandler):
             elif path in ('/api/project-star/start', '/api/project-star/poll', '/api/project-star/cancel'):
                 value = self.server.controller.project_star(path.rsplit('/', 1)[1], payload)
             elif path.startswith('/api/addon/'):
-                if pcompat.IS_WINDOWS:
-                    raise AppError('Windows 暂不支持此扩展组件', 'unsupported_platform', 501)
                 op = path[len('/api/addon/'):]
+                if pcompat.IS_WINDOWS and op == 'license-pick':
+                    got_nonce = self.headers.get('X-Gold-Native-Nonce', '')
+                    if not hmac.compare_digest(
+                        got_nonce.encode('latin-1', errors='replace'),
+                        str(self.server.native_nonce).encode('ascii'),
+                    ):
+                        raise AppError('许可证文件选择仅限原生桌面外壳发起', 'native_nonce_required', 403)
                 value = self.server.controller.addon_action(op, payload)
             elif path in ('/api/preinstall/create', '/api/preinstall/resume', '/api/preinstall/archive',
                           '/api/build', '/api/pick-ipsw', '/api/pick-directory', '/api/reveal-directory'):
@@ -2497,12 +2502,14 @@ def main():
         os.close(lock_fd)
         raise SystemExit('Gold VM Manager is already running')
     token = secrets.token_urlsafe(32)
+    native_nonce = secrets.token_urlsafe(24)
     instance = uuid.uuid4().hex
     controller = Controller()
-    server = AppServer(('127.0.0.1', args.port), controller, token, instance)
+    server = AppServer(('127.0.0.1', args.port), controller, token, instance, native_nonce=native_nonce)
     info_path = STATE_DIR / 'server.json'
     atomic_json(info_path, {'version': 1, 'app': APP, 'pid': os.getpid(),
                            'port': server.server_address[1], 'token': token,
+                           'native_nonce': native_nonce,
                            'instance': instance, 'started_at': now()})
     def stop(signum, frame):
         threading.Thread(target=server.shutdown, daemon=True).start()

@@ -3,7 +3,7 @@
 - **版本**：v1.1（Step 2 `court` 独立方案审查 `O20261207-28` 结论 **`APPROVE WITH REVISIONS`**，0 P0 / 3 P1 / 10 P2 / 10 Nit；本版已逐条闭环全部 P1-1..P1-3、P2-1..P2-10、N-1..N-10 与 T-22..T-38，冻结为 Step 3 编码与 Step 4 代码审查基线）
 - **日期**：2026-12-07
 - **主干基线**：`origin/main` @ `6354078`（`v1.7.11`）
-- **工作分支**：`feat/clash-proxy-chain`（独立 worktree `/Users/mima0000/project2026/cc/gold-vm-manager-proxy-chain`）
+- **工作分支**：`feat/clash-proxy-chain`（独立 worktree）
 - **审查报告**：`docs/reviews/REVIEW_PLAN_002_clash_proxy_chain.md`
 - **`packet_policy.py` 基线 SHA-256（不可变更）**：`3feded0b8521c8c1f71b880731c18b53f00df64162e114b7c6936474851da10a`
 - **核实 Mihomo 核心版本**：Debian 钉住 `Mihomo v1.19.34`；本机 macOS Clash Verge `verge-mihomo` 实测 `Mihomo Meta v1.19.33 darwin arm64 (with_gvisor)`，已用 `-t` 实测通过本方案生成的链式配置与 `rules: ['MATCH,PROXY', 'MATCH,REJECT']`

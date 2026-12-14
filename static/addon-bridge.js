@@ -103,6 +103,11 @@
     }
 
     function renderSidebar(st) {
+      if (st.supported === false) {
+        if (wrap) wrap.hidden = true;
+        if (restoreBtn) restoreBtn.hidden = true;
+        return;
+      }
       const hidden = Boolean(st.hidden);
       if (wrap) wrap.hidden = hidden;
       if (restoreBtn) restoreBtn.hidden = !hidden;
@@ -168,6 +173,13 @@
           $('flow-recover-btn').hidden = Boolean(!st.pending_order);
           stopPoll();
         }
+      } else if (!st.installed && st.error_code === 'windows_protocol_unsupported') {
+        flowBox.hidden = false;
+        $('flow-text').textContent = '检测到旧版扩展（不支持 Windows 协议），请使用新版许可证或在线重新安装以升级至支持 Windows 的版本。';
+        $('flow-cancel-btn').hidden = true;
+        $('flow-reopen-btn').hidden = true;
+        $('flow-recover-btn').hidden = Boolean(!st.pending_order);
+        stopPoll();
       } else {
         flowBox.hidden = true;
         stopPoll();
@@ -241,18 +253,22 @@
         const deb = await api('/api/debian/state');
         (deb.vms || []).forEach((v) => vmChoices.push({ type: 'debian', name: v.name, state: v.state }));
       } catch (_) {}
-      try {
-        const tart = await api('/api/state');
-        (tart.vms || []).forEach((v) => {
-          if (v.name) vmChoices.push({ type: 'macos', name: v.name, state: v.state });
-        });
-      } catch (_) {}
+      if (!(lastStatus && lastStatus.platform === 'windows')) {
+        try {
+          const tart = await api('/api/state');
+          (tart.vms || []).forEach((v) => {
+            if (v.name) vmChoices.push({ type: 'macos', name: v.name, state: v.state });
+          });
+        } catch (_) {}
+      }
 
       sel.textContent = '';
       if (!vmChoices.length) {
         const opt = document.createElement('option');
         opt.value = '';
-        opt.textContent = '暂无虚拟机（请先新建一台 Debian 或 macOS 虚拟机）';
+        opt.textContent = (lastStatus && lastStatus.platform === 'windows')
+          ? '暂无虚拟机（请先新建一台 Debian 虚拟机）'
+          : '暂无虚拟机（请先新建一台 Debian 或 macOS 虚拟机）';
         sel.appendChild(opt);
         $('bind-btn').disabled = true;
         if ($('unbind-btn')) $('unbind-btn').disabled = true;
@@ -284,6 +300,16 @@
       if (handler && typeof handler.postMessage === 'function') {
         try {
           await handler.postMessage({ flow_id: flowId });
+          return true;
+        } catch (err) {
+          toast('无法打开收银台：' + String(err || '白名单校验未通过'));
+          return false;
+        }
+      }
+      const wv = browser.chrome?.webview;
+      if (wv && typeof wv.postMessage === 'function') {
+        try {
+          wv.postMessage({ type: 'openExternalCheckout', flow_id: flowId });
           return true;
         } catch (err) {
           toast('无法打开收银台：' + String(err || '白名单校验未通过'));
@@ -325,19 +351,59 @@
       }
     }
 
+    function requestWinWebViewLicensePick() {
+      return new Promise((resolve, reject) => {
+        const wv = browser.chrome?.webview;
+        if (!wv || typeof wv.postMessage !== 'function' || typeof wv.addEventListener !== 'function') {
+          reject(new Error('原生文件选择器不可用'));
+          return;
+        }
+        const cbId = 'lic_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 10);
+        let done = false;
+        const cleanup = () => {
+          done = true;
+          clearTimeout(timer);
+          try { wv.removeEventListener('message', onMsg); } catch (_) {}
+        };
+        const onMsg = (ev) => {
+          const data = ev && ev.data;
+          if (!data || data.type !== 'pickLicenseResult' || data.callback_id !== cbId) return;
+          cleanup();
+          if (data.cancelled) {
+            resolve(null);
+          } else if (data.error) {
+            reject(new Error(String(data.error)));
+          } else {
+            resolve(data.pick_id || null);
+          }
+        };
+        const timer = setTimeout(() => {
+          if (!done) {
+            cleanup();
+            reject(new Error('选择许可证超时，请重试'));
+          }
+        }, 120000);
+        wv.addEventListener('message', onMsg);
+        wv.postMessage({ type: 'pickLicenseFile', callback_id: cbId });
+      });
+    }
+
     async function pickLocalLicense() {
       const errEl = $('error-box');
       errEl.hidden = true;
       const diagWrap = $('error-diag-wrap');
       if (diagWrap) diagWrap.hidden = true;
       const handler = browser.webkit?.messageHandlers?.pickLicenseFile;
-      if (!handler || typeof handler.postMessage !== 'function') {
+      const hasWebView2 = Boolean(browser.chrome?.webview && typeof browser.chrome.webview.postMessage === 'function');
+      if ((!handler || typeof handler.postMessage !== 'function') && !hasWebView2) {
         errEl.textContent = '请在 Gold VM 管理器原生窗口内选择本地 .gvmlic 文件，或使用下方「订单号 + 邮箱找回」。';
         errEl.hidden = false;
         return;
       }
       try {
-        const pickId = await handler.postMessage({});
+        const pickId = (handler && typeof handler.postMessage === 'function')
+          ? await handler.postMessage({})
+          : await requestWinWebViewLicensePick();
         if (!pickId) return;
         await api('/api/addon/install-local', { method: 'POST', body: { pick_id: pickId } });
         toast('已开始验签安装本地许可证…');

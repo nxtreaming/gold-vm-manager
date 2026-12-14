@@ -33,12 +33,6 @@ MAX_UPLOAD_BYTES = 256 * 1024 * 1024
 MAX_PROPFIND_ENTRIES = 10000
 DAV_NS = 'DAV:'
 _SHARE_NAME_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$')
-_WINDOWS_RESERVED_NAMES = frozenset({
-    'CON', 'PRN', 'AUX', 'NUL', 'CONIN$', 'CONOUT$',
-    *(f'COM{i}' for i in range(1, 10)),
-    *(f'LPT{i}' for i in range(1, 10)),
-})
-_FORBIDDEN_PART_CHARS = frozenset(':*?"<>|/\\\x00')
 _DANGEROUS_WRITE_NAMES = frozenset({'desktop.ini', 'autorun.inf', 'thumbs.db'})
 _DANGEROUS_WRITE_EXTS = frozenset({
     '.lnk', '.url', '.scf', '.library-ms', '.search-ms',
@@ -47,20 +41,34 @@ _DANGEROUS_WRITE_EXTS = frozenset({
 
 
 def _is_safe_component(part: str) -> bool:
-    if not part or part in ('.', '..'):
+    return pcompat.is_safe_windows_component(part, reject_gvm_put=True)
+
+
+def _format_etag(st: os.stat_result) -> str:
+    """Deterministic strong ETag using inode/FileId + nanosecond mtime + size."""
+    return f'"{st.st_ino:x}-{st.st_mtime_ns:x}-{st.st_size:x}"'
+
+
+def _etag_list_matches(header_val: str | None, current_etag: str | None, *, strong: bool = False) -> bool:
+    """Return True if an If-Match (strong=True) / If-None-Match (strong=False) header matches current_etag."""
+    if not header_val:
         return False
-    if part.startswith('.gvm-put-'):
+    raw = header_val.strip()
+    if raw == '*':
+        return current_etag is not None
+    if current_etag is None:
         return False
-    if part[-1] in (' ', '.'):
+    if strong and current_etag.startswith('W/'):
         return False
-    if any(ord(c) < 32 or ord(c) == 127 or c in _FORBIDDEN_PART_CHARS for c in part):
-        return False
-    stem = part.split('.', 1)[0].upper()
-    if stem in _WINDOWS_RESERVED_NAMES:
-        return False
-    if pcompat._SHORT_NAME_RE.search(part):
-        return False
-    return True
+    for token in raw.split(','):
+        t = token.strip()
+        if t.startswith('W/'):
+            if strong:
+                continue
+            t = t[2:].strip()
+        if t == current_etag:
+            return True
+    return False
 
 
 def _is_dangerous_write_name(name: str) -> bool:
@@ -146,6 +154,7 @@ def _xml_propfind_response(href: str, target: Path) -> ET.Element:
         ET.SubElement(res_type, f'{{{DAV_NS}}}collection')
     else:
         ET.SubElement(prop, f'{{{DAV_NS}}}getcontentlength').text = str(st.st_size)
+        ET.SubElement(prop, f'{{{DAV_NS}}}getetag').text = _format_etag(st)
     ET.SubElement(prop, f'{{{DAV_NS}}}getlastmodified').text = formatdate(st.st_mtime, usegmt=True)
     ET.SubElement(propstat, f'{{{DAV_NS}}}status').text = 'HTTP/1.1 200 OK'
     return resp
@@ -298,6 +307,26 @@ class _ShareWebDAVHandler(BaseHTTPRequestHandler):
         xml_body = b'<?xml version="1.0" encoding="utf-8"?>\n' + ET.tostring(multistatus, encoding='utf-8')
         self._send_bytes(207, 'application/xml; charset=utf-8', xml_body)
 
+    def _check_write_preconditions(self, target: Path) -> bool:
+        """Enforce RFC 9110 If-Match (strong) / If-None-Match (weak) on mutating requests (412 on mismatch)."""
+        if_match = self.headers.get('If-Match')
+        if_none_match = self.headers.get('If-None-Match')
+        if not if_match and not if_none_match:
+            return True
+        cur_etag: str | None = None
+        if target.exists() and not target.is_dir():
+            try:
+                cur_etag = _format_etag(target.stat())
+            except OSError:
+                cur_etag = None
+        if if_match and not _etag_list_matches(if_match, cur_etag, strong=True):
+            self._send_empty(412)
+            return False
+        if if_none_match and _etag_list_matches(if_none_match, cur_etag, strong=False):
+            self._send_empty(412)
+            return False
+        return True
+
     def do_HEAD(self) -> None:
         self.do_GET()
 
@@ -313,20 +342,24 @@ class _ShareWebDAVHandler(BaseHTTPRequestHandler):
             self._send_empty(404)
             return
         try:
-            st = target.stat()
-            if self.command == 'HEAD':
+            with target.open('rb') as fin:
+                st = os.fstat(fin.fileno())
+                etag = _format_etag(st)
+                if _etag_list_matches(self.headers.get('If-None-Match'), etag, strong=False):
+                    # RFC 9110 §15.4.5: 304 must not send misleading Content-Length: 0.
+                    self.send_response(304)
+                    self.send_header('ETag', etag)
+                    self.send_header('Cache-Control', 'no-store')
+                    self.end_headers()
+                    return
                 self.send_response(200)
                 self.send_header('Content-Type', 'application/octet-stream')
                 self.send_header('Content-Length', str(st.st_size))
                 self.send_header('Last-Modified', formatdate(st.st_mtime, usegmt=True))
+                self.send_header('ETag', etag)
+                self.send_header('Cache-Control', 'no-store')
                 self.end_headers()
-            else:
-                with target.open('rb') as fin:
-                    self.send_response(200)
-                    self.send_header('Content-Type', 'application/octet-stream')
-                    self.send_header('Content-Length', str(st.st_size))
-                    self.send_header('Last-Modified', formatdate(st.st_mtime, usegmt=True))
-                    self.end_headers()
+                if self.command != 'HEAD':
                     while True:
                         chunk = fin.read(65536)
                         if not chunk:
@@ -410,6 +443,9 @@ class _ShareWebDAVHandler(BaseHTTPRequestHandler):
             self.close_connection = True
             self._send_empty(403)
             return
+        if not self._check_write_preconditions(target):
+            self.close_connection = True
+            return
         existed = target.exists()
         tmp_path = parent / f'.gvm-put-{secrets.token_hex(8)}.tmp'
         try:
@@ -434,7 +470,12 @@ class _ShareWebDAVHandler(BaseHTTPRequestHandler):
                 return
             pcompat.safe_replace(tmp_path, target)
             _apply_motw(target)
-            self._send_empty(204 if existed else 201)
+            extra = {}
+            try:
+                extra['ETag'] = _format_etag(target.stat())
+            except OSError:
+                pass
+            self._send_empty(204 if existed else 201, extra or None)
         except OSError:
             self._send_empty(500)
         finally:
@@ -484,6 +525,8 @@ class _ShareWebDAVHandler(BaseHTTPRequestHandler):
         target = _resolve_jailed(spec.root, rel_parts, must_exist=True)
         if target is None:
             self._send_empty(404)
+            return
+        if not self._check_write_preconditions(target):
             return
         try:
             if pcompat.is_reparse_or_symlink(target):
@@ -535,6 +578,9 @@ class _ShareWebDAVHandler(BaseHTTPRequestHandler):
             return
         if pcompat.is_reparse_or_symlink(src) or pcompat.is_reparse_or_symlink(dst):
             self._send_empty(403)
+            return
+        # RFC 4918/9110: preconditions apply to Request-URI (src).
+        if not self._check_write_preconditions(src):
             return
         try:
             pcompat.safe_replace(src, dst)

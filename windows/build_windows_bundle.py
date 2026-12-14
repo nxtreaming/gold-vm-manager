@@ -25,6 +25,7 @@ ROOT = Path(__file__).resolve().parent.parent
 WINDOWS_PYTHON_FILES = (
     'bootstrap.py',
     'manager.py',
+    'addon_bridge.py',
     'github_star.py',
     'platform_compat.py',
     'diagnostics.py',
@@ -70,7 +71,6 @@ EXAMPLE_FILES = (
 
 # Modules that are strictly macOS-only (guarded behind `if not pcompat.IS_WINDOWS:`).
 MACOS_ONLY_MODULES = frozenset({
-    'addon_bridge',
     'lifecycle',
     'vm_deletion',
     'vm_disk_growth',
@@ -177,7 +177,11 @@ def verify_windows_closure(root: Path = ROOT) -> dict[str, bytes]:
                     raise RuntimeError(f'{rel} uses forbidden dynamic import_module()')
             if isinstance(node, ast.Import):
                 mods = [alias.name.split('.')[0] for alias in node.names]
-            elif isinstance(node, ast.ImportFrom) and node.module:
+            elif isinstance(node, ast.ImportFrom):
+                if rel == 'addon_bridge.py' and (node.level or 0) > 0:
+                    raise RuntimeError(f'addon_bridge.py relative import is forbidden (level={node.level})')
+                if not node.module:
+                    continue
                 mods = [node.module.split('.')[0]]
             else:
                 continue
@@ -192,6 +196,9 @@ def verify_windows_closure(root: Path = ROOT) -> dict[str, bytes]:
                     continue
                 if (root / f'{mod}.py').exists() and f'{mod}.py' not in py_set:
                     raise RuntimeError(f'Incomplete Windows Python closure: {rel} imports {mod}.py')
+                is_local = (root / f'{mod}.py').exists() or (root / mod).is_dir()
+                if rel == 'addon_bridge.py' and is_local and mod not in {'diagnostics', 'platform_compat'}:
+                    raise RuntimeError(f'addon_bridge.py local import {mod!r} violates strict allowlist')
     return snapshot
 
 
@@ -357,7 +364,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.verify_only:
         snap = verify_windows_closure(ROOT)
         build_number = verify_build_number_invariants(ROOT)['build_number']
-        print(json.dumps({'ok': True, 'file_count': len(snap), 'build_number': build_number}))
+        inv = verify_version_and_policy_invariants(ROOT)
+        print(json.dumps({'ok': True, 'file_count': len(snap), 'build_number': build_number, **inv}))
         return 0
     if args.output is None:
         raise SystemExit('--output is required unless --verify-only is set')
