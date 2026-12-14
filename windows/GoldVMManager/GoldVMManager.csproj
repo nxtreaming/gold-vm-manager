@@ -8,8 +8,8 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>GoldVMManager</AssemblyName>
     <Product>Gold VM Manager</Product>
-    <Version>1.7.17</Version>
-    <FileVersion>1.7.17.33</FileVersion>
+    <Version>1.7.18</Version>
+    <FileVersion>1.7.18.34</FileVersion>
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <PublishSingleFile>true</PublishSingleFile>
     <SelfContained>true</SelfContained>
