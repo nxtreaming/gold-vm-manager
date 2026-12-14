@@ -21,3 +21,10 @@
 | Clash Verge reports it is running from a temporary path | Quit Clash. In the **guest Finder**, drag the apps individually from `gold-installers` to the guest Desktop, then from the Desktop to Applications. If already copied directly to Applications, move the app to the guest Desktop and back. Open the copy in Applications; do not remove quarantine attributes. |
 
 For support, share the app version, host macOS version, failed step, and fixed error code—not your YAML, endpoints, account details or unredacted logs.
+
+## Extension anti-rollback recovery (`installed_version_unknown` / `hwm_corrupted`)
+
+- **`installed_version_unknown`**: An existing mailbox extension installation was detected, but the local status probe could not determine its version (for example after partial file deletion or antivirus quarantine). First restart Gold VM Manager and retry; if it still fails, remove or back up the damaged extension directory and re-run installation:
+  - macOS: `~/Library/Application Support/GoldVMManager-Mailbox`
+  - Windows: `%LOCALAPPDATA%\GoldVMManager-Mailbox`
+- **`hwm_corrupted`**: The local high-water-mark file `addon_install_hwm.json` inside the manager state directory (macOS: `~/Library/Application Support/GoldVMManager/addon_install_hwm.json`; Windows: `%LOCALAPPDATA%\GoldVMManager\addon_install_hwm.json`) failed integrity or permission checks. Check directory permissions or remove that single file before retrying. Note that deleting `addon_install_hwm.json` resets the local anti-rollback floor for that machine until the next successful status probe or installation.

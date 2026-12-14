@@ -82,9 +82,31 @@ ORDER_ID_RE = re.compile(r'^GVM(?:US|CN)\d{13}[0-9A-F]{8}$')
 EMAIL_RE = re.compile(r'^[^\x00-\x20\x7f@]+@[^\x00-\x20\x7f@]+\.[^\x00-\x20\x7f@]{2,}$')
 ACCESS_TOKEN_RE = re.compile(r'^[A-Za-z0-9._~+/=-]{16,512}$')
 CHECKOUT_PATH_RE = re.compile(r'^/checkout/[A-Za-z0-9_]+/[A-Za-z0-9_]+$')
-DOWNLOAD_PATH_RE = re.compile(r'^/api/files/[0-9]+\.[0-9]+\.[0-9]+/(?:tarball|sig)$')
-TOP_DIR_RE = re.compile(r'^goldvmmanager-mailbox-v([0-9]+\.[0-9]+\.[0-9]+)$')
-SEMVER_RE = re.compile(r'^([0-9]+)\.([0-9]+)\.([0-9]+)$')
+DOWNLOAD_PATH_RE = re.compile(r'\A/api/files/[0-9]+\.[0-9]+\.[0-9]+/(?:tarball|sig)\Z')
+DOWNLOAD_QUERY_SAFE_RE = re.compile(r'\A[A-Za-z0-9._~%&=/+:,\-@!*()$]*\Z')
+TOP_DIR_RE = re.compile(r'\Agoldvmmanager-mailbox-v([0-9]+\.[0-9]+\.[0-9]+)\Z')
+SEMVER_RE = re.compile(r'\A([0-9]+)\.([0-9]+)\.([0-9]+)\Z')
+HWM_STATE_FILE = 'addon_install_hwm.json'
+_HWM_ALLOWED_KEYS = frozenset(('schema', 'min_installed_version', 'updated_at'))
+_BIND_FORBIDDEN_HOME_ROOTS = frozenset((
+    'appdata',
+    'library',
+    'applications',
+    'desktop',
+    'documents',
+    'downloads',
+    'pictures',
+    'movies',
+    'music',
+    'videos',
+    'public',
+    'favorites',
+    'links',
+    'contacts',
+    'searches',
+    'saved games',
+    '3d objects',
+))
 SAFE_ALIAS_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$')
 SAFE_ERROR_CODE_RE = re.compile(r'^[a-z0-9_]{1,64}$')
 SAFE_HOST_RE = re.compile(r'^[a-z0-9_-]{1,32}$')
@@ -138,7 +160,9 @@ def _sanitize_error_code(raw, fallback):
 
 
 def parse_semver(ver):
-    m = SEMVER_RE.match(str(ver or ''))
+    if type(ver) is not str:
+        raise AddonError('invalid_version', '版本号格式无效', 400)
+    m = SEMVER_RE.fullmatch(ver)
     if not m:
         raise AddonError('invalid_version', '版本号格式无效', 400)
     return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
@@ -197,6 +221,7 @@ def validate_download_url(raw_url, api_base=API_BASE):
             or (p.hostname or '').lower() != (b.hostname or '').lower()
             or p_port != b_port
             or not DOWNLOAD_PATH_RE.fullmatch(p.path or '')
+            or (p.query and not DOWNLOAD_QUERY_SAFE_RE.fullmatch(p.query))
             or p.fragment):
         raise AddonError('invalid_download_url', '拒绝不受信任的下载地址', 502)
     return raw_url
@@ -465,6 +490,7 @@ def safe_extract_and_check(
     dest_dir,
     min_version=MIN_RELEASE_VERSION,
     strict_greater=False,
+    expected_version=None,
 ):
     """Single-parser streaming safe tar.gz extraction & pre-exec anti-rollback gate."""
     flags = os.O_RDONLY | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_CLOEXEC', 0)
@@ -494,6 +520,7 @@ def safe_extract_and_check(
     if pcompat.IS_WINDOWS and parse_semver(eff_min_ver) < parse_semver(MIN_RELEASE_VERSION_WINDOWS):
         eff_min_ver = MIN_RELEASE_VERSION_WINDOWS
     min_sv = parse_semver(eff_min_ver)
+    expected_sv = parse_semver(expected_version) if expected_version is not None else None
 
     top = None
     top_ver = None
@@ -526,11 +553,13 @@ def safe_extract_and_check(
 
                     if top is None:
                         top = parts[0]
-                        tm = TOP_DIR_RE.match(top)
+                        tm = TOP_DIR_RE.fullmatch(top)
                         if not tm:
                             raise AddonError('unsafe_archive', '归档顶层目录命名不合法', 502)
                         top_ver = tm.group(1)
                         top_sv = parse_semver(top_ver)
+                        if expected_sv is not None and top_sv != expected_sv:
+                            raise AddonError('update_version_mismatch', '下载的扩展版本与确认升级目标不一致，请重新检查更新', 409)
                         if (strict_greater and top_sv <= min_sv) or (not strict_greater and top_sv < min_sv):
                             if pcompat.IS_WINDOWS and top_sv < parse_semver(MIN_RELEASE_VERSION_WINDOWS):
                                 raise AddonError('windows_min_version_required', f'Windows 端需要 v{MIN_RELEASE_VERSION_WINDOWS} 及以上版本的扩展包', 409)
@@ -598,8 +627,10 @@ def safe_extract_and_check(
         raise AddonError('invalid_archive', '归档 release.json 无效', 502) from None
     if not isinstance(meta, dict):
         raise AddonError('invalid_archive', '归档 release.json 格式无效', 502)
-    rel_ver = str(meta.get('version') or '')
+    rel_ver = meta.get('version')
     rel_sv = parse_semver(rel_ver)
+    if expected_sv is not None and rel_sv != expected_sv:
+        raise AddonError('update_version_mismatch', '归档元数据版本与确认升级目标不一致，请重新检查更新', 409)
     if rel_ver != top_ver or (strict_greater and rel_sv <= min_sv) or (not strict_greater and rel_sv < min_sv):
         raise AddonError('rollback_rejected', '归档版本校验不通过或为降级包', 409)
     entry_py = os.path.join(root_dir, 'installer', 'entry.py')
@@ -793,20 +824,23 @@ def _http_json(method, url, body_obj=None, headers=None, timeout=15, max_bytes=6
             meta['retry_after'] = int(ra.strip())
         err.close()
         if code >= 500:
+            _dh, _dr = diag.sanitize_url_host_route(url, default_route='addon_api')
             diag.record_download_event(
-                component='addon_bridge', stage='error', url_host='goldvmmanager.com', url_route='addon_api',
+                component='addon_bridge', stage='error', url_host=_dh, url_route=_dr,
                 http_status=code, error_code=f'http_{code}', duration_ms=int((time.monotonic() - t0) * 1000),
             )
         return code, meta
     except AddonError as exc:
+        _dh, _dr = diag.sanitize_url_host_route(url, default_route='addon_api')
         diag.record_download_event(
-            component='addon_bridge', stage='error', url_host='goldvmmanager.com', url_route='addon_api',
+            component='addon_bridge', stage='error', url_host=_dh, url_route=_dr,
             error_code=exc.code, exc=exc, duration_ms=int((time.monotonic() - t0) * 1000),
         )
         raise
     except (URLError, OSError, ValueError, UnicodeError, http.client.HTTPException, RecursionError) as exc:
+        _dh, _dr = diag.sanitize_url_host_route(url, default_route='addon_api')
         diag.record_download_event(
-            component='addon_bridge', stage='error', url_host='goldvmmanager.com', url_route='addon_api',
+            component='addon_bridge', stage='error', url_host=_dh, url_route=_dr,
             error_code='network_error', exc=exc, duration_ms=int((time.monotonic() - t0) * 1000),
         )
         raise AddonError('network_error', '暂时无法连接官方服务，请检查网络后重试', 503) from None
@@ -847,15 +881,17 @@ def _http_download_file(
                     if written > max_bytes:
                         raise AddonError('archive_too_large', '下载文件超出大小上限', 502)
                     out.write(chunk)
+        _dh, _dr = diag.sanitize_url_host_route(url, default_route='addon_download')
         diag.record_download_event(
-            component='addon_bridge', stage='success', url_host='goldvmmanager.com', url_route='addon_download',
+            component='addon_bridge', stage='success', url_host=_dh, url_route=_dr,
             http_status=200, bytes_downloaded=written, duration_ms=int((clock() - t0) * 1000),
         )
     except AddonError as exc:
+        _dh, _dr = diag.sanitize_url_host_route(url, default_route='addon_download')
         diag.record_download_event(
             component='addon_bridge',
             stage='cancelled' if exc.code == 'install_cancelled' else 'error',
-            url_host='goldvmmanager.com', url_route='addon_download',
+            url_host=_dh, url_route=_dr,
             http_status=http_code if isinstance(http_code, int) else None,
             error_code=exc.code, exc=exc, bytes_downloaded=written,
             duration_ms=int((clock() - t0) * 1000),
@@ -863,8 +899,9 @@ def _http_download_file(
         raise
     except (HTTPError, URLError, OSError, http.client.HTTPException) as exc:
         code = exc.code if isinstance(exc, HTTPError) else http_code
+        _dh, _dr = diag.sanitize_url_host_route(url, default_route='addon_download')
         diag.record_download_event(
-            component='addon_bridge', stage='error', url_host='goldvmmanager.com', url_route='addon_download',
+            component='addon_bridge', stage='error', url_host=_dh, url_route=_dr,
             http_status=code if isinstance(code, int) else None,
             error_code='download_failed', exc=exc, bytes_downloaded=written,
             duration_ms=int((clock() - t0) * 1000),
@@ -1013,8 +1050,10 @@ def _sanitize_status_payload(doc):
                 caps_pub.append(cap)
                 if len(caps_pub) >= 32:
                     break
+    raw_ver = doc.get('version')
+    clean_ver = raw_ver if (type(raw_ver) is str and SEMVER_RE.fullmatch(raw_ver)) else ''
     return {
-        'version': str(doc.get('version') or '')[:32],
+        'version': clean_ver,
         'build_date': str(doc.get('build_date') or '')[:32],
         'cli_path': str(doc.get('cli_path') or '')[:256],
         'license': lic_pub,
@@ -1098,6 +1137,7 @@ class AddonUpgradeService:
         self._alias_ops = set()
         self._alias_cond = threading.Condition(self.lock)
         self._status_fetch_lock = threading.Lock()
+        self._hwm_lock = threading.Lock()
         self._status_cache = None
         self._status_cache_at = 0.0
         self._checkout_in_flight = False
@@ -1275,6 +1315,63 @@ class AddonUpgradeService:
             'version': self._flow.get('version'),
         }
 
+    def _read_hwm_unlocked(self):
+        try:
+            doc = self._read_json(HWM_STATE_FILE, None)
+        except Exception:
+            raise AddonError('hwm_corrupted', '本地扩展版本高水位状态文件异常或不可信', 500) from None
+        if doc is None:
+            return None
+        if (not isinstance(doc, dict)
+                or not set(doc.keys()).issubset(_HWM_ALLOWED_KEYS)
+                or doc.get('schema') != 1):
+            raise AddonError('hwm_corrupted', '本地扩展版本高水位状态格式无效', 500)
+        ver = doc.get('min_installed_version')
+        try:
+            parse_semver(ver)
+        except AddonError:
+            raise AddonError('hwm_corrupted', '本地扩展版本高水位版本号无效', 500) from None
+        return ver
+
+    def _read_hwm(self):
+        with self._hwm_lock:
+            return self._read_hwm_unlocked()
+
+    def _seed_hwm(self, ver):
+        """Monotonically advance the local installed-version high-water mark without breaking callers."""
+        try:
+            new_sv = parse_semver(ver)
+        except AddonError:
+            return
+        with self._hwm_lock:
+            try:
+                cur_ver = self._read_hwm_unlocked()
+            except AddonError:
+                return
+            if cur_ver is not None and parse_semver(cur_ver) >= new_sv:
+                return
+            try:
+                self._write_json(HWM_STATE_FILE, {
+                    'schema': 1,
+                    'min_installed_version': ver,
+                    'updated_at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+                })
+            except Exception as exc:
+                diag.record_download_event(component='addon_bridge', stage='error', error_code='hwm_write_failed', exc=exc)
+
+    def _has_existing_install_marker(self):
+        ep = self._entry_path()
+        if ep.is_file() or os.path.lexists(str(ep)):
+            return True
+        if pcompat.IS_WINDOWS:
+            try:
+                ptr = self._install_root() / WIN_POINTER_CURRENT
+                if os.path.lexists(str(ptr)):
+                    return True
+            except AddonError:
+                return True
+        return False
+
     def _probe_entry_status_strict(self):
         """Fresh 12s status probe that never swallows errors or reads cached negative status."""
         try:
@@ -1288,6 +1385,8 @@ class AddonUpgradeService:
         entry_info = _sanitize_status_payload(doc)
         if pcompat.IS_WINDOWS and WIN_CAPABILITY_POINTER not in entry_info.get('capabilities', []):
             raise AddonError('windows_protocol_unsupported', '已安装扩展不支持 Windows Protocol 1 指针协议，请升级扩展', 502)
+        if entry_info.get('version'):
+            self._seed_hwm(entry_info['version'])
         with self.lock:
             self._status_cache = (True, entry_info)
             self._status_cache_at = self._clock()
@@ -1329,6 +1428,7 @@ class AddonUpgradeService:
         if installed and info.get('version'):
             try:
                 parse_semver(info['version'])
+                self._seed_hwm(info['version'])
                 return info['version']
             except AddonError:
                 return None
@@ -1714,6 +1814,7 @@ class AddonUpgradeService:
         use_existing_license=False,
         prepared_download=None,
         strict_greater_than=None,
+        expected_version=None,
         cancel_ev=None,
     ):
         if not self._install_lock.acquire(blocking=False):
@@ -1736,11 +1837,30 @@ class AddonUpgradeService:
                     os.close(fd)
                 pcompat.harden_private_path(Path(lic_tmp), is_dir=False)
 
-            # Dynamic anti-rollback lower bound = max(installed_version, platform min_version)
+            # Dynamic anti-rollback lower bound = max(platform min_version, installed_version, monotonic HWM)
             min_ver = MIN_RELEASE_VERSION_WINDOWS if pcompat.IS_WINDOWS else MIN_RELEASE_VERSION
+            hwm_ver = self._read_hwm()
+            has_existing = self._has_existing_install_marker()
             installed_ver = self._installed_version()
+            if has_existing and not installed_ver:
+                try:
+                    strict_info = self._probe_entry_status_strict()
+                    cand_ver = strict_info.get('version') or ''
+                    if cand_ver:
+                        parse_semver(cand_ver)
+                        installed_ver = cand_ver
+                except AddonError:
+                    installed_ver = None
+                if not installed_ver and not hwm_ver:
+                    raise AddonError(
+                        'installed_version_unknown',
+                        '检测到已安装信箱扩展但状态探针不可用，已按抗回滚策略中止',
+                        409,
+                    )
             if installed_ver and parse_semver(installed_ver) > parse_semver(min_ver):
                 min_ver = installed_ver
+            if hwm_ver and parse_semver(hwm_ver) > parse_semver(min_ver):
+                min_ver = hwm_ver
             strict_greater = False
             if strict_greater_than:
                 if parse_semver(strict_greater_than) >= parse_semver(min_ver):
@@ -1786,7 +1906,11 @@ class AddonUpgradeService:
 
             extract_dir = os.path.join(tmp, 'extracted')
             root_dir, extracted_ver = safe_extract_and_check(
-                tar_path, extract_dir, min_version=min_ver, strict_greater=strict_greater,
+                tar_path,
+                extract_dir,
+                min_version=min_ver,
+                strict_greater=strict_greater,
+                expected_version=expected_version,
             )
 
             with self.lock:
@@ -1820,9 +1944,12 @@ class AddonUpgradeService:
                     self._finish_flow(flow_id, 'failed', error_code='entry_pointer_invalid')
                     return
 
+            self._seed_hwm(extracted_ver)
             self._invalidate_status_cache()
             with self.lock:
                 cur_oid = self._flow.get('order_id') if self._flow else None
+                if expected_version is not None:
+                    self._last_update_check = None
             final_status = 'installed_with_warnings' if res.get('warnings') else 'installed'
             self._finish_flow(
                 flow_id,
@@ -1856,16 +1983,20 @@ class AddonUpgradeService:
         return doc
 
     def check_update(self):
+        with self.lock:
+            self._last_update_check = None
         rc, doc = self._run_entry(['check-update', '--protocol', '1', '--json'], timeout=20)
         if rc != 0 or not doc.get('ok'):
             raise AddonError(_sanitize_error_code(doc.get('error_code'), 'check_update_failed'), '检查更新失败', 503)
         if doc.get('update_available') and doc.get('within_update_window') and doc.get('latest_version'):
-            with self.lock:
-                self._last_update_check = {
-                    'installed_version': str(doc.get('installed_version') or ''),
-                    'latest_version': str(doc.get('latest_version') or ''),
-                    'checked_at': self._clock(),
-                }
+            latest_ver = doc.get('latest_version')
+            if type(latest_ver) is str and SEMVER_RE.fullmatch(latest_ver):
+                with self.lock:
+                    self._last_update_check = {
+                        'installed_version': str(doc.get('installed_version') or ''),
+                        'latest_version': latest_ver,
+                        'checked_at': self._clock(),
+                    }
         return doc
 
     def apply_update(self, target_version):
@@ -1873,6 +2004,17 @@ class AddonUpgradeService:
         if type(target_version) is not str:
             raise AddonError('update_confirmation_required', '请先检查更新并确认要升级的目标版本', 400)
         target_sv = parse_semver(target_version)
+        with self.lock:
+            last_chk = dict(self._last_update_check) if self._last_update_check else None
+        if (not last_chk
+                or (self._clock() - float(last_chk.get('checked_at', 0.0))) > FLOW_TTL_SECONDS):
+            raise AddonError('update_confirmation_required', '更新检查结果已过期，请先重新检查更新', 409)
+        try:
+            checked_sv = parse_semver(last_chk.get('latest_version'))
+        except AddonError:
+            raise AddonError('update_confirmation_required', '请先重新检查更新', 409) from None
+        if target_sv != checked_sv:
+            raise AddonError('update_confirmation_required', '确认升级的目标版本与最新检查结果不一致，请重新检查更新', 409)
         installed_ver = self._installed_version()
         if not installed_ver:
             raise AddonError('addon_not_installed', '尚未安装信箱扩展', 404)
@@ -1915,6 +2057,7 @@ class AddonUpgradeService:
                 'use_existing_license': True,
                 'prepared_download': prep,
                 'strict_greater_than': installed_ver,
+                'expected_version': target_version,
                 'cancel_ev': cancel_ev,
             },
             daemon=True,
@@ -2202,6 +2345,25 @@ class AddonUpgradeService:
                     break
         return vm_key, cand
 
+    def _check_lexical_ancestors_no_reparse(self, path_obj):
+        """Walk every lexical component from home_dir down to path_obj refusing any symlink/reparse."""
+        home_abs = Path(os.path.abspath(str(self.home_dir)))
+        target_abs = Path(os.path.abspath(str(path_obj)))
+        try:
+            rel_parts = target_abs.relative_to(home_abs).parts
+        except ValueError:
+            home_real = Path(os.path.realpath(str(self.home_dir)))
+            try:
+                rel_parts = target_abs.relative_to(home_real).parts
+                home_abs = home_real
+            except ValueError:
+                raise AddonError('invalid_bind_response', '信箱目录必须位于当前用户主目录内', 502) from None
+        cur = home_abs
+        for part in rel_parts:
+            cur = cur / part
+            if os.path.lexists(str(cur)) and pcompat.is_reparse_or_symlink(cur):
+                raise AddonError('invalid_bind_response', '信箱目录或祖先路径不能为符号链接或重解析点', 502)
+
     def _validate_bind_dirs(self, dry, live=None):
         in_dir = dry.get('in_dir')
         out_dir = dry.get('out_dir')
@@ -2211,22 +2373,35 @@ class AddonUpgradeService:
         out_p = Path(out_dir)
         if not in_p.is_absolute() or not out_p.is_absolute():
             raise AddonError('invalid_bind_response', '扩展返回的信箱目录不是绝对路径', 502)
-        if pcompat.is_reparse_or_symlink(in_p) or pcompat.is_reparse_or_symlink(out_p):
-            raise AddonError('invalid_bind_response', '信箱目录不能为符号链接或重解析点', 502)
+        if pcompat.IS_WINDOWS and (not pcompat.is_local_drive_path(in_p) or not pcompat.is_local_drive_path(out_p)):
+            raise AddonError('invalid_bind_response', 'Windows 信箱目录必须位于本地磁盘驱动器', 502)
+        self._check_lexical_ancestors_no_reparse(in_p)
+        self._check_lexical_ancestors_no_reparse(out_p)
         home_real, home_parts = _norm_path_parts(self.home_dir)
         _, in_parts = _norm_path_parts(in_dir)
         _, out_parts = _norm_path_parts(out_dir)
         if in_parts == out_parts or _paths_overlap(in_parts, out_parts):
             raise AddonError('invalid_bind_response', 'agent-in 与 agent-out 目录不可重合或互为父子', 502)
-        if len(in_parts) <= len(home_parts) or in_parts[:len(home_parts)] != home_parts:
-            raise AddonError('invalid_bind_response', '信箱目录必须位于当前用户主目录内', 502)
-        if len(out_parts) <= len(home_parts) or out_parts[:len(home_parts)] != home_parts:
-            raise AddonError('invalid_bind_response', '信箱目录必须位于当前用户主目录内', 502)
+        if len(in_parts) < len(home_parts) + 3 or in_parts[:len(home_parts)] != home_parts:
+            raise AddonError('invalid_bind_response', '信箱目录必须位于当前用户主目录下的独立信箱子目录内', 502)
+        if len(out_parts) < len(home_parts) + 3 or out_parts[:len(home_parts)] != home_parts:
+            raise AddonError('invalid_bind_response', '信箱目录必须位于当前用户主目录下的独立信箱子目录内', 502)
+        if in_parts[-1] != 'in' or out_parts[-1] != 'out' or in_parts[:-1] != out_parts[:-1]:
+            raise AddonError('invalid_bind_response', '信箱目录必须为同级 in / out 兄弟目录结构', 502)
+        first_seg = in_parts[len(home_parts)]
+        if (first_seg.startswith('.')
+                or first_seg == 'onedrive'
+                or first_seg.startswith('onedrive ')
+                or first_seg.startswith('onedrive-')
+                or first_seg in _BIND_FORBIDDEN_HOME_ROOTS):
+            raise AddonError('invalid_bind_response', '拒绝将系统敏感目录或云同步目录作为信箱目录', 502)
         if live is not None:
             l_in = live.get('in_dir')
             l_out = live.get('out_dir')
             if l_in != in_dir or l_out != out_dir:
                 raise AddonError('invalid_bind_response', '信箱预检与初始化目录不一致', 502)
+            self._check_lexical_ancestors_no_reparse(Path(l_in))
+            self._check_lexical_ancestors_no_reparse(Path(l_out))
         return os.path.normpath(in_dir), os.path.normpath(out_dir)
 
     def _mint_conflict_token(self, vm_key, snapshot_digest, reason):

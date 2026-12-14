@@ -27,10 +27,12 @@ import threading
 import urllib.parse
 import xml.etree.ElementTree as ET
 
+import diagnostics as diag
 import platform_compat as pcompat
 
 MAX_UPLOAD_BYTES = 256 * 1024 * 1024
 MAX_PROPFIND_ENTRIES = 10000
+MAX_PROPFIND_SCAN_FACTOR = 4
 DAV_NS = 'DAV:'
 _SHARE_NAME_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$')
 _DANGEROUS_WRITE_NAMES = frozenset({'desktop.ini', 'autorun.inf', 'thumbs.db'})
@@ -38,6 +40,9 @@ _DANGEROUS_WRITE_EXTS = frozenset({
     '.lnk', '.url', '.scf', '.library-ms', '.search-ms',
     '.searchconnector-ms', '.settingcontent-ms', '.website',
 })
+_CLSID_DIR_RE = re.compile(
+    r'\.\{[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\}[. ]*$'
+)
 
 
 def _is_safe_component(part: str) -> bool:
@@ -74,6 +79,8 @@ def _etag_list_matches(header_val: str | None, current_etag: str | None, *, stro
 def _is_dangerous_write_name(name: str) -> bool:
     low = name.lower()
     if low in _DANGEROUS_WRITE_NAMES:
+        return True
+    if _CLSID_DIR_RE.search(name):
         return True
     return any(low.endswith(ext) for ext in _DANGEROUS_WRITE_EXTS)
 
@@ -284,20 +291,38 @@ class _ShareWebDAVHandler(BaseHTTPRequestHandler):
         multistatus.append(_xml_propfind_response(base_href, target))
 
         if depth == '1' and target.is_dir():
+            valid_entries: list[tuple[str, Path, os.stat_result]] = []
+            max_scan = MAX_PROPFIND_ENTRIES * MAX_PROPFIND_SCAN_FACTOR
+            scanned = 0
+            truncated = False
             try:
-                entries = sorted(target.iterdir(), key=lambda p: p.name)
+                with os.scandir(target) as it:
+                    for dent in it:
+                        scanned += 1
+                        if scanned > max_scan:
+                            truncated = True
+                            break
+                        child = Path(dent.path)
+                        if pcompat.is_reparse_or_symlink(child):
+                            continue
+                        try:
+                            cst = child.lstat()
+                            if stat.S_ISLNK(cst.st_mode):
+                                continue
+                        except OSError:
+                            continue
+                        if len(valid_entries) >= MAX_PROPFIND_ENTRIES:
+                            truncated = True
+                            break
+                        valid_entries.append((dent.name, child, cst))
             except OSError:
-                entries = []
-            for idx, child in enumerate(entries):
-                if idx >= MAX_PROPFIND_ENTRIES:
-                    break
-                if pcompat.is_reparse_or_symlink(child):
-                    continue
+                valid_entries = []
+            if truncated:
+                diag.record_download_event(component='win_share_server', stage='error', error_code='propfind_truncated')
+            valid_entries.sort(key=lambda item: item[0])
+            for name, child, cst in valid_entries:
                 try:
-                    cst = child.lstat()
-                    if stat.S_ISLNK(cst.st_mode):
-                        continue
-                    child_href = base_href + urllib.parse.quote(child.name)
+                    child_href = base_href + urllib.parse.quote(name)
                     if stat.S_ISDIR(cst.st_mode):
                         child_href += '/'
                     multistatus.append(_xml_propfind_response(child_href, child))
@@ -584,6 +609,11 @@ class _ShareWebDAVHandler(BaseHTTPRequestHandler):
             return
         try:
             pcompat.safe_replace(src, dst)
+            try:
+                if not pcompat.is_reparse_or_symlink(dst) and dst.is_file():
+                    _apply_motw(dst)
+            except OSError:
+                pass
             self._send_empty(204)
         except OSError:
             self._send_empty(500)
