@@ -482,14 +482,14 @@ class TestTartClipboardPolicyAndHardening(unittest.TestCase):
 
 
 class TestReleaseVersionConsistency(unittest.TestCase):
-    def test_version_1719_is_consistent_across_repo_and_packager(self):
-        self.assertEqual(manager.VERSION, '1.7.19')
-        self.assertEqual(bootstrap.CONTROLLER_VERSION, '1.7.19')
+    def test_version_1720_is_consistent_across_repo_and_packager(self):
+        self.assertEqual(manager.VERSION, '1.7.20')
+        self.assertEqual(bootstrap.CONTROLLER_VERSION, '1.7.20')
         src = Path(install_app.__file__).read_text(encoding='utf-8')
-        self.assertIn("'CFBundleShortVersionString':'1.7.19'", src)
+        self.assertIn("'CFBundleShortVersionString':'1.7.20'", src)
         m_build = re.search(r"'CFBundleVersion'\s*:\s*'(\d+)'", src)
         self.assertIsNotNone(m_build)
-        self.assertEqual(int(m_build.group(1)), 35)
+        self.assertEqual(int(m_build.group(1)), 36)
         self.assertEqual(int(m_build.group(1)), bootstrap.BUILD_NUMBER)
         # Scan all root markdown docs for gold-vm-manager release URLs to ensure zero stale links (N-6).
         for doc_path in sorted(ROOT.glob('*.md')):

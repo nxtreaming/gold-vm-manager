@@ -19,10 +19,10 @@ HERE=Path(__file__).resolve().parent
 HOME=Path.home()
 STATE=pcompat.default_state_dir(HOME)
 PORT=18765
-CONTROLLER_VERSION='1.7.19'
+CONTROLLER_VERSION='1.7.20'
 # Monotonic positive release build number; must equal install_app CFBundleVersion,
 # windows/installer.iss MyAppBuildNumber and the csproj FileVersion 4th segment.
-BUILD_NUMBER = 35
+BUILD_NUMBER = 36
 OPENER=build_opener(ProxyHandler({}))
 _VERSION_RE = re.compile(r'^[0-9]{1,3}(?:\.[0-9]{1,3}){2}$')
 
