@@ -706,3 +706,278 @@ test('G01: debian bind VPN modal inspects YAML, renders multi-issue table, and c
   for (const fn of row18Cb.listeners.change || []) fn({ target: row18Cb });
   assert.equal(row18Cb.checked, true);
 });
+
+// ---------- PLAN_011 Wave-2: clipboard modes, preflight drawer, manifest export, golden rollback ----------
+
+function jsonResponse(body, status = 200) {
+  return { ok: status >= 200 && status < 300, status, json: async () => body, text: async () => JSON.stringify(body) };
+}
+
+function wave2Harness(vms, extraFetch) {
+  const h = createFakeDomHarness({ hostPlatform: 'macos', enginePlatform: 'macos', vms, extraFetch });
+  // The fake DOM has no CSS global; focus restoration looks nodes up via CSS.escape.
+  h.sandbox.CSS = { escape: (s) => String(s) };
+  return h;
+}
+
+const W2_STOPPED = {
+  name: 'w2-vm', state: 'stopped', cpu: 2, memory_gib: 4, disk_gib: 16, allocated_mib: 512,
+  vpn_configured: false, clipboard_enabled: true, clipboard_mode: 'bidirectional', clipboard_applicable: true,
+  headless_effective: false, network: { mode: 'offline', runtime_mode: null }, shares: [],
+};
+
+test('PLAN_011: static audit keeps the new UI free of innerHTML and closed-source wording', () => {
+  for (const fname of ['debian.js', 'app.js']) {
+    const src = fs.readFileSync(path.join(STATIC_DIR, fname), 'utf8');
+    assert.doesNotMatch(src, /innerHTML/, `static/${fname} must not use innerHTML`);
+  }
+  assert.match(DEBIAN_JS, /check_rich_clipboard:\s*true/);
+  assert.match(DEBIAN_JS, /\/export-user-data`, 'POST', \{ reveal: true \}/);
+  assert.match(DEBIAN_JS, /'\/api\/debian\/golden\/rollback', 'POST', \{\}/);
+  assert.match(INDEX_HTML, /id="preflight-dialog"/);
+  assert.match(INDEX_HTML, /id="preflight-results"/);
+});
+
+test('PLAN_011: card shows the host_to_guest clipboard mode and the three-state dialog posts {mode}', async () => {
+  const h = wave2Harness([{ ...W2_STOPPED, clipboard_mode: 'host_to_guest' }], async (url) => {
+    if (url.endsWith('/api/debian/vms/w2-vm/clipboard')) {
+      return jsonResponse({ ok: true, clipboard_mode: 'off', clipboard_enabled: false, restart_required: false, viewers_closed: 0, message: '剪贴板已关闭，下次启动自动生效' });
+    }
+    return null;
+  });
+  await flushMicrotasks(12);
+  assert.match(h.body.textContent, /剪贴板：仅宿主→客机（可粘贴进客机，客机内容不会回写宿主机）/);
+
+  const item = h.body.querySelectorAll('.debian-menu-item').find((b) => b.textContent === '剪贴板模式…');
+  assert.ok(item, 'stopped VM menu must offer the clipboard mode dialog');
+  // The legacy two-state toggle is still offered next to it.
+  assert.ok(h.body.querySelectorAll('.debian-menu-item').some((b) => b.textContent === '关闭剪贴板同步'));
+  item.click();
+  await flushMicrotasks(12);
+
+  const modal = h.body.querySelector('.debian-modal');
+  assert.ok(modal, 'clipboard mode modal must open');
+  assert.match(modal.textContent, /第三方 VNC 客户端不受单向剪贴板保护/);
+  const select = modal.querySelectorAll('select')[0];
+  assert.ok(select);
+  assert.deepEqual(select.children.map((o) => o.value), ['off', 'host_to_guest', 'bidirectional']);
+  assert.equal(select.value, 'host_to_guest');
+  select.value = 'off';
+  await modal.children[0].listeners.submit[0]({ preventDefault() {} });
+  await flushMicrotasks(24);
+
+  const reqs = h.requests.filter((r) => r.url.endsWith('/api/debian/vms/w2-vm/clipboard'));
+  assert.equal(reqs.length, 1);
+  assert.deepEqual(reqs[0].body, { mode: 'off' });
+});
+
+test('PLAN_011: unchanged clipboard mode submits nothing; rich-clipboard warning from a mode switch renders on the card', async () => {
+  const h = wave2Harness([{ ...W2_STOPPED, clipboard_mode: 'off', clipboard_enabled: false }], async (url) => {
+    if (url.endsWith('/api/debian/vms/w2-vm/clipboard')) {
+      return jsonResponse({
+        ok: true, clipboard_mode: 'bidirectional', clipboard_enabled: true, restart_required: false, viewers_closed: 0,
+        message: '剪贴板已设为双向',
+        rich_clipboard_warning: { code: 'rich_clipboard_detected', snapshot: true, categories: ['excel_spreadsheet'], recommended_mode: 'host_to_guest', message: '当前瞬时快照提示：宿主机剪贴板里有表格。' },
+      });
+    }
+    return null;
+  });
+  await flushMicrotasks(12);
+  const open = () => h.body.querySelectorAll('.debian-menu-item').find((b) => b.textContent === '剪贴板模式…').click();
+
+  open();
+  await flushMicrotasks(12);
+  let modal = h.body.querySelector('.debian-modal');
+  await modal.children[0].listeners.submit[0]({ preventDefault() {} });
+  await flushMicrotasks(24);
+  assert.equal(h.requests.filter((r) => r.url.endsWith('/clipboard')).length, 0, 'same mode must not POST');
+
+  open();
+  await flushMicrotasks(12);
+  modal = h.body.querySelectorAll('.debian-modal').at(-1);
+  modal.querySelectorAll('select')[0].value = 'bidirectional';
+  await modal.children[0].listeners.submit[0]({ preventDefault() {} });
+  await flushMicrotasks(12);
+  const post = h.requests.find((r) => r.url.endsWith('/api/debian/vms/w2-vm/clipboard'));
+  assert.deepEqual(post.body, { mode: 'bidirectional' });
+  const bar = h.body.querySelector('.debian-rich-warning');
+  assert.ok(bar, 'rich clipboard warning bar must render on the card');
+  assert.match(bar.textContent, /当前瞬时快照提示/);
+  assert.ok(bar.querySelectorAll('button').some((b) => b.textContent === '知道了'));
+});
+
+test('PLAN_011: open desktop asks for the rich-clipboard snapshot and shows the returned warning', async () => {
+  const running = { ...W2_STOPPED, state: 'running', vnc_ready: true, clipboard_effective: true, clipboard_mode_effective: 'bidirectional' };
+  const h = wave2Harness([running], async (url) => {
+    if (url.endsWith('/api/debian/vms/w2-vm/action')) {
+      return jsonResponse({
+        ok: true, message: '已打开桌面', clipboard_mode: 'bidirectional',
+        rich_clipboard_warning: { code: 'rich_clipboard_detected', snapshot: true, categories: [], recommended_mode: 'host_to_guest', message: '当前瞬时快照提示：宿主机剪贴板里有富格式内容。' },
+      });
+    }
+    return null;
+  });
+  await flushMicrotasks(12);
+  const openBtn = h.body.querySelectorAll('button').find((b) => b.textContent === '打开桌面');
+  assert.ok(openBtn);
+  openBtn.click();
+  await flushMicrotasks(30);
+  const act = h.requests.find((r) => r.url.endsWith('/api/debian/vms/w2-vm/action'));
+  assert.deepEqual(act.body, { action: 'open-vnc', check_rich_clipboard: true });
+  const bar = h.body.querySelector('.debian-rich-warning');
+  assert.ok(bar);
+  assert.ok(bar.querySelectorAll('button').some((b) => b.textContent === '改为仅宿主→客机'));
+});
+
+test('PLAN_011: running card explains a tightened mode is enforced by the viewer before guest restart', async () => {
+  const running = { ...W2_STOPPED, state: 'running', vnc_ready: true, clipboard_mode: 'host_to_guest', clipboard_effective: true, clipboard_mode_effective: 'bidirectional' };
+  const h = wave2Harness([running]);
+  await flushMicrotasks(12);
+  assert.match(h.body.textContent, /剪贴板：已设为仅宿主→客机（重新打开桌面即按新模式连接，客机侧重启后生效）/);
+});
+
+test('PLAN_011 G02: 运行前自检 opens a read-only drawer built from GET /preflight with textContent only', async () => {
+  const h = wave2Harness([W2_STOPPED], async (url, init) => {
+    if (url.endsWith('/api/debian/vms/w2-vm/preflight')) {
+      assert.equal(init.method, 'GET');
+      return jsonResponse({
+        ok: true, vm: 'w2-vm', state: 'stopped', busy: false, overall: 'fail', build_number: 33, checked_at: '2026-12-13T08:00:00+00:00',
+        checks: [
+          { id: 'vm_state', status: 'ok', code: 'vm_stopped', message: '电脑已关机' },
+          { id: 'vnc_port', status: 'fail', code: 'port_in_use', message: '桌面端口已被其他程序占用' },
+          { id: '<img src=x>', status: 'weird', code: 'x', message: '<b>raw</b>' },
+        ],
+        shares: [{ name: 'docs', status: 'symlink_rejected' }],
+      });
+    }
+    return null;
+  });
+  await flushMicrotasks(12);
+  const item = h.body.querySelectorAll('.debian-menu-item').find((b) => b.textContent === '运行前自检');
+  assert.ok(item);
+  item.click();
+  await flushMicrotasks(30);
+  const pre = h.requests.find((r) => r.url.endsWith('/api/debian/vms/w2-vm/preflight'));
+  assert.ok(pre);
+  assert.equal(pre.method, 'GET');
+  const modal = h.body.querySelector('.debian-modal');
+  assert.ok(modal);
+  const text = modal.textContent;
+  assert.match(text, /有未通过的项目/);
+  assert.match(text, /桌面端口/);
+  assert.match(text, /桌面端口已被其他程序占用/);
+  assert.match(text, /是符号链接，已拒绝/);
+  assert.match(text, /构建 33/);
+  // Unknown ids/status fall back to fixed labels; markup-looking text stays plain text.
+  assert.match(text, /其他检查/);
+  assert.equal(modal.querySelectorAll('img').length, 0);
+  assert.equal(modal.querySelectorAll('b').length, 0);
+  assert.ok(modal.querySelectorAll('button').some((b) => b.textContent === '重新检查'));
+});
+
+test('PLAN_011 G04: 导出故障清单 posts {reveal:true} to /export-user-data for a stopped VM only', async () => {
+  const h = wave2Harness([W2_STOPPED], async (url) => {
+    if (url.endsWith('/api/debian/vms/w2-vm/export-user-data')) {
+      return jsonResponse({ ok: true, filename: 'GoldVM-UserData-0123abcd-20261213-080000-ab12.json', bytes: 900, revealed: true, message: '已导出只读故障清单' });
+    }
+    return null;
+  });
+  await flushMicrotasks(12);
+  const item = h.body.querySelectorAll('.debian-menu-item').find((b) => b.textContent === '导出故障清单');
+  assert.ok(item);
+  item.click();
+  await flushMicrotasks(12);
+  const modal = h.body.querySelector('.debian-modal');
+  assert.match(modal.textContent, /不包含任何文件内容、密码/);
+  await modal.children[0].listeners.submit[0]({ preventDefault() {} });
+  await flushMicrotasks(24);
+  const post = h.requests.find((r) => r.url.endsWith('/export-user-data'));
+  assert.ok(post);
+  assert.equal(post.method, 'POST');
+  assert.deepEqual(post.body, { reveal: true });
+
+  const hRun = wave2Harness([{ ...W2_STOPPED, state: 'running', vnc_ready: true }]);
+  await flushMicrotasks(12);
+  assert.equal(hRun.body.querySelectorAll('.debian-menu-item').some((b) => b.textContent === '导出故障清单'), false);
+});
+
+const W2_UPGRADE = {
+  ok: true, build_number: 33, current_generation: 'gen-b', previous_generation: 'gen-a', legacy_layout: false,
+  template_compatible: true, can_rollback: true, rollback_blocker: null,
+  rollback_target: { generation: 'gen-a', legacy_target: false, template_schema: 2, build_number: 32 },
+  disk: { ok: true, warning: false, available_bytes: 64 * 2 ** 30 }, build_in_progress: false,
+  running_vms: ['w2-vm'], warnings: ['vms_running'], golden_operation_busy: false,
+};
+
+test('PLAN_011 G04: 回退到上一代系统模板 runs the upgrade preflight, confirms, then POSTs {} to /golden/rollback', async () => {
+  const h = wave2Harness([], async (url) => {
+    if (url.endsWith('/api/debian/upgrade/preflight')) return jsonResponse(W2_UPGRADE);
+    if (url.endsWith('/api/debian/golden/rollback')) return jsonResponse({ ok: true, generation: 'gen-a', message: '已回退到上一代系统模板' });
+    return null;
+  });
+  await flushMicrotasks(12);
+  const item = h.body.querySelectorAll('.debian-menu-item').find((b) => b.textContent === '回退到上一代系统模板…');
+  assert.ok(item, 'advanced menu must offer golden rollback');
+  item.click();
+  await flushMicrotasks(24);
+  assert.ok(h.requests.some((r) => r.url.endsWith('/api/debian/upgrade/preflight') && r.method === 'GET'));
+  assert.equal(h.requests.some((r) => r.url.endsWith('/api/debian/golden/rollback')), false, 'no rollback before confirmation');
+  const modal = h.body.querySelector('.debian-modal');
+  assert.ok(modal);
+  assert.match(modal.textContent, /第 gen-a 代（构建 32）/);
+  assert.match(modal.textContent, /正在运行的 1 台也不会被打断/);
+  await modal.children[0].listeners.submit[0]({ preventDefault() {} });
+  await flushMicrotasks(24);
+  const post = h.requests.find((r) => r.url.endsWith('/api/debian/golden/rollback'));
+  assert.ok(post);
+  assert.equal(post.method, 'POST');
+  assert.deepEqual(post.body, {});
+});
+
+test('PLAN_011 G04: rollback is refused client-side when the preflight reports a blocker, and a 409 reason is shown in words', async () => {
+  const blocked = wave2Harness([], async (url) => {
+    if (url.endsWith('/api/debian/upgrade/preflight')) return jsonResponse({ ...W2_UPGRADE, can_rollback: false, rollback_blocker: 'no_previous_generation', rollback_target: null });
+    return null;
+  });
+  await flushMicrotasks(12);
+  blocked.body.querySelectorAll('.debian-menu-item').find((b) => b.textContent === '回退到上一代系统模板…').click();
+  await flushMicrotasks(24);
+  assert.equal(blocked.body.querySelector('.debian-modal'), null);
+  assert.equal(blocked.requests.some((r) => r.url.endsWith('/api/debian/golden/rollback')), false);
+
+  const failing = wave2Harness([], async (url) => {
+    if (url.endsWith('/api/debian/upgrade/preflight')) return jsonResponse(W2_UPGRADE);
+    if (url.endsWith('/api/debian/golden/rollback')) {
+      return jsonResponse({ ok: false, error: 'x', code: 'rollback_target_invalid', details: { reason: 'efi_digest_mismatch' } }, 409);
+    }
+    return null;
+  });
+  await flushMicrotasks(12);
+  failing.body.querySelectorAll('.debian-menu-item').find((b) => b.textContent === '回退到上一代系统模板…').click();
+  await flushMicrotasks(24);
+  const modal = failing.body.querySelector('.debian-modal');
+  await modal.children[0].listeners.submit[0]({ preventDefault() {} });
+  await flushMicrotasks(24);
+  const err = modal.querySelector('.form-error');
+  assert.equal(err.hidden, false);
+  assert.match(err.textContent, /未执行回退：上一代模板的启动变量文件校验不一致。当前模板保持不变。/);
+});
+
+test('PLAN_011 G04: 升级前检查 drawer lists rollback target, warnings and offers the rollback button', async () => {
+  const h = wave2Harness([], async (url) => {
+    if (url.endsWith('/api/debian/upgrade/preflight')) return jsonResponse(W2_UPGRADE);
+    return null;
+  });
+  await flushMicrotasks(12);
+  h.body.querySelectorAll('.debian-menu-item').find((b) => b.textContent === '升级前检查').click();
+  await flushMicrotasks(24);
+  const modal = h.body.querySelector('.debian-modal');
+  assert.ok(modal);
+  assert.match(modal.textContent, /第 gen-b 代/);
+  assert.match(modal.textContent, /可回退到/);
+  assert.match(modal.textContent, /回退和重新准备都不会改动它们已有的磁盘/);
+  const rb = modal.querySelectorAll('button').find((b) => b.textContent === '回退到上一代系统模板…');
+  assert.ok(rb);
+  assert.equal(rb.hidden, false);
+  assert.equal(h.requests.some((r) => r.url.endsWith('/api/debian/golden/rollback')), false);
+});

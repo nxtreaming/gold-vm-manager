@@ -700,6 +700,27 @@ class TestDiagnosticsRedactionAndSecurity(unittest.TestCase):
             self.assertIsNone(res['golden_build']['progress'])
             json.dumps(res, allow_nan=False)
 
+    def test_plan011_summary_and_copy_text_carry_build_number(self):
+        """PLAN_011 G04: build number travels in the summary and the first copy-text line."""
+        import bootstrap
+        with tempfile.TemporaryDirectory() as td:
+            state_dir = Path(td) / 'state'
+            state_dir.mkdir()
+            with mock.patch.object(diag, '_check_system_proxy_configured', return_value=False):
+                explicit = diag.collect_redacted_summary_only(state_dir, app_version='1.7.17', home_dir=Path(td), build_number=33)
+                default = diag.collect_redacted_summary_only(state_dir, app_version='1.7.17', home_dir=Path(td))
+                bogus = diag.collect_redacted_summary_only(state_dir, app_version='1.7.17', home_dir=Path(td), build_number=True)
+            self.assertEqual(explicit['build_number'], 33)
+            self.assertTrue(explicit['copy_text'].startswith('GoldVM v1.7.17 build 33 ('))
+            # Default falls back to the release build number.
+            self.assertEqual(default['build_number'], bootstrap.BUILD_NUMBER)
+            self.assertEqual(diag.current_build_number(), bootstrap.BUILD_NUMBER)
+            # Non-int markers (bool, str) are dropped, never echoed.
+            self.assertIsNone(bogus['build_number'])
+            self.assertNotIn(' build ', bogus['copy_text'].splitlines()[0])
+            self.assertIsNone(diag._clean_build_number('33; rm -rf /'))
+            self.assertIsNone(diag._clean_build_number(0))
+
 
 if __name__ == '__main__':
     unittest.main()

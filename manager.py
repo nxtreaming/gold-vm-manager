@@ -26,6 +26,8 @@ from urllib.parse import urlsplit, unquote
 import uuid
 
 import platform_compat as pcompat
+import bootstrap
+import clipboard_guard
 import diagnostics as diag
 import runtime_shares as shares_lib
 import managed_registry
@@ -52,6 +54,9 @@ else:
 
 APP = 'gold-vm-manager'
 VERSION = '1.7.17'
+# Monotonic release build number shared with bootstrap/install_app/installer/csproj (G04).
+BUILD_NUMBER = bootstrap.BUILD_NUMBER
+VERSION_BUILD_LABEL = f'v{VERSION} · 构建 {BUILD_NUMBER}'
 VPN_VALIDATE_PATH = '/api/preinstall/vpn/validate'
 VPN_INSPECT_PATH = '/api/preinstall/vpn/inspect'
 # Cover JSON escaping for the 256 KiB input limit without raising other routes' caps.
@@ -285,6 +290,7 @@ class Controller:
                 debian_readiness=readiness,
                 home_dir=HOME,
                 vm_counts=vm_counts,
+                build_number=BUILD_NUMBER,
             )
             self._diagnostics_summary_cache = (time.monotonic(), summary)
             return dict(summary)
@@ -320,6 +326,7 @@ class Controller:
                     include_runtime_logs=include_runtime_logs,
                     debian_readiness=readiness,
                     home_dir=HOME,
+                    build_number=BUILD_NUMBER,
                 )
             except OSError:
                 raise AppError('无法写入诊断日志压缩包，请检查磁盘空间与权限', 'diagnostics_export_failed', 500) from None
@@ -1367,7 +1374,10 @@ class Controller:
             memory = pcompat.host_memory_gib()
             return {
                 'ok': True,
-                'app': {'name': 'Gold VM Manager', 'version': VERSION},
+                'app': {'name': 'Gold VM Manager', 'version': VERSION, 'build_number': BUILD_NUMBER},
+                'app_version': VERSION,
+                'build_number': BUILD_NUMBER,
+                'version_build_label': VERSION_BUILD_LABEL,
                 'host': {
                     'cpu_count': os.cpu_count(),
                     'memory_gib': memory,
@@ -1530,7 +1540,8 @@ class Controller:
                 memory = round(int(mem.stdout.strip()) / (1024 ** 3))
             except ValueError:
                 memory = None
-            return {'ok': True, 'app': {'name': 'Gold VM Manager', 'version': VERSION},
+            return {'ok': True, 'app': {'name': 'Gold VM Manager', 'version': VERSION, 'build_number': BUILD_NUMBER},
+                    'app_version': VERSION, 'build_number': BUILD_NUMBER, 'version_build_label': VERSION_BUILD_LABEL,
                     'host': {'cpu_count': os.cpu_count(), 'memory_gib': memory,
                              'free_disk_gib': round(usage.f_bavail * usage.f_frsize / (1024 ** 3), 1),
                              'platform': 'macos'},
@@ -1543,7 +1554,7 @@ class Controller:
         try:
             return fn(*args, **kwargs)
         except debian_engine.DebianControllerError as exc:
-            raise AppError(str(exc), exc.code, exc.status) from None
+            raise AppError(str(exc), exc.code, exc.status, getattr(exc, 'details', None)) from None
         except dreg.DebianRegistryError as exc:
             raise AppError(str(exc), exc.code, exc.status) from None
         except dart.DebianArtifactError as exc:
@@ -1551,6 +1562,146 @@ class Controller:
 
     def debian_state(self):
         return self._debian_call(self.debian.state)
+
+    def clipboard_guard_status(self):
+        """GET /api/clipboard/guard: on-demand, read-only host clipboard format snapshot (M3)."""
+        try:
+            res = clipboard_guard.inspect_host_clipboard()
+        except Exception:  # noqa: BLE001 - never surface probe details
+            res = {'protected_rich': False, 'categories': [], 'recommended_mode': 'ok', 'probe_status': 'unavailable'}
+        categories = [c for c in (res.get('categories') or []) if c in clipboard_guard.CATEGORIES]
+        protected = res.get('protected_rich') is True
+        return {
+            'ok': True,
+            'protected_rich': protected,
+            'categories': categories,
+            'recommended_mode': 'host_to_guest' if protected else 'ok',
+            'probe_status': res.get('probe_status') if res.get('probe_status') in ('ok', 'unavailable', 'unsupported') else 'unavailable',
+            'snapshot': True,
+        }
+
+    def debian_upgrade_preflight(self):
+        return self._debian_call(self.debian.upgrade_preflight)
+
+    def debian_golden_rollback(self, payload):
+        return self._debian_call(self.debian.rollback_golden_template, payload)
+
+    def debian_preflight(self, vm):
+        return self._debian_call(self.debian.preflight_vm, vm)
+
+    def debian_export_user_data(self, vm, payload):
+        return self._debian_call(self.debian.export_vm_user_data, vm, payload)
+
+    def tart_preflight(self, vm):
+        """GET /api/vms/<name>/preflight: read-only Tart VM checks (G02, macOS only).
+
+        self.lock only snapshots busy/known state; slow probes (tart list, codesign, disk,
+        clipboard) run after it is released. Messages come from a static table only.
+        """
+        messages = {
+            'vm_found': '已找到这台虚拟机',
+            'vm_missing': '本机未找到这台虚拟机，请检查磁盘位置',
+            'vm_running': '虚拟机正在运行（只读检查，不影响运行）',
+            'vm_stopped': '虚拟机已关机，可以启动',
+            'vm_other_state': '虚拟机处于暂停或其他状态',
+            'inventory_failed': '无法读取虚拟机列表',
+            'tart_ok': '虚拟化工具（tart）就绪',
+            'tart_missing': '未找到虚拟化工具（tart）',
+            'tart_signature_ok': '虚拟化工具签名校验通过',
+            'tart_signature_invalid': '虚拟化工具签名校验未通过',
+            'codesign_unavailable': '本机无法执行签名校验，已跳过',
+            'disk_space_ok': '磁盘可用空间充足',
+            'disk_space_low': '磁盘可用空间偏低（少于 4 GiB）',
+            'disk_space_critical': '磁盘可用空间严重不足（少于 1 GiB）',
+            'disk_check_failed': '无法读取磁盘可用空间',
+            'vm_files_ok': '虚拟机磁盘与配置文件完好',
+            'vm_files_missing': '虚拟机磁盘或配置文件缺失',
+            'launcher_ok': '保护启动器已配置',
+            'launcher_missing': '保护启动器未配置，将以普通方式启动',
+            'skipped_busy': '虚拟机正在执行操作，已跳过部分检查',
+            'clipboard_off': '剪贴板共享已关闭',
+            'clipboard_shared': '剪贴板共享已开启',
+            'rich_clipboard_detected': '宿主机剪贴板当前有富格式内容；开启共享时客机可读取（瞬时快照提示）',
+        }
+
+        def item(check_id, status, code):
+            return {'id': check_id, 'status': status, 'code': code, 'message': messages[code]}
+
+        with self.lock:
+            base = self._vm(vm)
+            busy = vm in self.operations or self.build_busy(vm)
+        checks = []
+        try:
+            inv = self.inventory(fresh=True)
+        except AppError:
+            inv = None
+        vm_state = None
+        if inv is None:
+            checks.append(item('vm_state', 'warn', 'inventory_failed'))
+        elif vm not in inv:
+            checks.append(item('vm_state', 'fail', 'vm_missing'))
+        else:
+            vm_state = inv[vm].get('State')
+            code = {'running': 'vm_running', 'stopped': 'vm_stopped'}.get(vm_state, 'vm_other_state')
+            checks.append(item('vm_state', 'ok' if code != 'vm_other_state' else 'warn', code))
+
+        tart_app = TART.parent.parent.parent
+        tart_ok = TART.is_file() and os.access(TART, os.X_OK) and not pcompat.is_reparse_or_symlink(TART)
+        checks.append(item('tart', 'ok' if tart_ok else 'fail', 'tart_ok' if tart_ok else 'tart_missing'))
+        if tart_ok:
+            codesign = Path('/usr/bin/codesign')
+            if not codesign.is_file():
+                checks.append(item('tart_signature', 'warn', 'codesign_unavailable'))
+            else:
+                try:
+                    r = self._run([str(codesign), '--verify', '--strict', str(tart_app)], timeout=20)
+                except AppError:
+                    r = None
+                if r is None:
+                    checks.append(item('tart_signature', 'warn', 'codesign_unavailable'))
+                else:
+                    checks.append(item('tart_signature', 'ok' if r.returncode == 0 else 'fail',
+                                       'tart_signature_ok' if r.returncode == 0 else 'tart_signature_invalid'))
+        try:
+            free = shutil.disk_usage(str(HOME)).free
+            code = 'disk_space_critical' if free < 1024 ** 3 else ('disk_space_low' if free < 4 * 1024 ** 3 else 'disk_space_ok')
+            checks.append(item('disk_space', {'disk_space_ok': 'ok', 'disk_space_low': 'warn'}.get(code, 'fail'), code))
+        except OSError:
+            checks.append(item('disk_space', 'warn', 'disk_check_failed'))
+
+        vm_dir = VM_ROOT / vm
+        files_ok = all(
+            (vm_dir / fname).is_file() and not pcompat.is_reparse_or_symlink(vm_dir / fname)
+            for fname in ('config.json', 'disk.img')
+        ) and not pcompat.is_reparse_or_symlink(vm_dir)
+        checks.append(item('vm_files', 'ok' if files_ok else 'fail', 'vm_files_ok' if files_ok else 'vm_files_missing'))
+        launcher_ok = (base / 'launcher.py').is_file()
+        checks.append(item('launcher', 'ok' if launcher_ok else 'warn', 'launcher_ok' if launcher_ok else 'launcher_missing'))
+        if busy:
+            checks.append(item('operations', 'warn', 'skipped_busy'))
+
+        clip_shared = False
+        try:
+            if (base / 'environment.json').is_file():
+                environment = self._environment(vm)
+                if environment.get('version') in PROTECTED_VERSIONS:
+                    import preinstall_runtime
+                    clip_shared = bool(preinstall_runtime.clipboard_policy(base, isolated=_is_isolated_vm(vm)).get('enabled'))
+        except (AppError, OSError, ValueError, RuntimeError):
+            clip_shared = False
+        if clip_shared:
+            snap = self.clipboard_guard_status()
+            if snap['protected_rich']:
+                checks.append(item('clipboard', 'warn', 'rich_clipboard_detected'))
+            else:
+                checks.append(item('clipboard', 'ok', 'clipboard_shared'))
+        else:
+            checks.append(item('clipboard', 'ok', 'clipboard_off'))
+
+        statuses = {c['status'] for c in checks}
+        overall = 'fail' if 'fail' in statuses else ('warn' if 'warn' in statuses else 'ok')
+        return {'ok': True, 'vm': vm, 'engine': 'tart', 'state': vm_state, 'busy': busy,
+                'overall': overall, 'checks': checks, 'build_number': BUILD_NUMBER, 'checked_at': now()}
 
     def debian_prepare_golden(self, payload):
         return self._debian_call(self.debian.prepare_golden, payload)
@@ -1666,7 +1817,7 @@ class Controller:
                 self.operations.pop(vm, None)
         msg = '已开启宿主机剪贴板通道；客机内需已安装剪贴板组件，下次正常启动后生效' if enabled else '已关闭剪贴板共享，下次启动将传入 --no-clipboard'
         self.event(vm, 'clipboard', msg)
-        return {
+        result = {
             'ok': True,
             'clipboard_shared': bool(pol['enabled']),
             'clipboard_state': pol['state'],
@@ -1674,6 +1825,18 @@ class Controller:
             'clipboard_locked_reason': pol['locked_reason'],
             'message': msg,
         }
+        if enabled and pol['enabled']:
+            # Outside self.lock, after the change is saved: a snapshot hint only, never a blocker (M7).
+            snap = self.clipboard_guard_status()
+            if snap['protected_rich']:
+                result['rich_clipboard_warning'] = {
+                    'code': 'rich_clipboard_detected',
+                    'snapshot': True,
+                    'categories': snap['categories'],
+                    'recommended_mode': 'host_to_guest',
+                    'message': '当前瞬时快照提示：宿主机剪贴板里有表格、富文本、设计稿或图片等格式内容，开启共享后客机可以读取。不需要时请关闭剪贴板共享。',
+                }
+        return result
 
     def debian_vpn(self, vm, payload):
         return self._debian_call(self.debian.bind_vpn, vm, payload)
@@ -2113,6 +2276,7 @@ class Handler(BaseHTTPRequestHandler):
                     'ok': True,
                     'app': APP,
                     'version': VERSION,
+                    'build_number': BUILD_NUMBER,
                     'instance': self.server.instance,
                     'capabilities': health_caps,
                 })
@@ -2139,6 +2303,30 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(200, self.server.controller.debian_cache())
             elif path == '/api/diagnostics/summary':
                 self._json(200, self.server.controller.diagnostics_summary())
+            elif path == '/api/clipboard/guard':
+                self._json(200, self.server.controller.clipboard_guard_status())
+            elif path == '/api/debian/upgrade/preflight':
+                self._json(200, self.server.controller.debian_upgrade_preflight())
+            elif path.startswith('/api/debian/vms/') or path.startswith('/api/vms/'):
+                try:
+                    decoded = unquote(path, errors='strict')
+                except UnicodeError:
+                    raise AppError('请求路径编码无效', 'invalid_url') from None
+                dmatch = re.fullmatch(r'/api/debian/vms/([^/]+)/preflight', decoded)
+                tmatch = re.fullmatch(r'/api/vms/([^/]+)/preflight', decoded)
+                if not dmatch and not tmatch:
+                    raise AppError('未找到资源', 'not_found', 404)
+                vm_name = (dmatch or tmatch).group(1)
+                try:
+                    managed_registry.validate_name(vm_name)
+                except ValueError:
+                    raise AppError('虚拟机名称无效', 'invalid_name', 400) from None
+                if dmatch:
+                    self._json(200, self.server.controller.debian_preflight(vm_name))
+                else:
+                    if pcompat.IS_WINDOWS:
+                        raise AppError('Windows 不支持 macOS Tart 虚拟机操作', 'unsupported_platform', 501)
+                    self._json(200, self.server.controller.tart_preflight(vm_name))
             elif path in ('/', '/index.html', '/app.js', '/style.css', '/preinstall.js', '/preinstall.css', '/github-star.js', '/diagnostics.js', '/debian.js', '/debian.css', '/addon-bridge.js', '/addon-bridge.css'):
                 name = 'index.html' if path in ('/', '/index.html') else path[1:]
                 asset = STATIC / name
@@ -2227,6 +2415,8 @@ class Handler(BaseHTTPRequestHandler):
                 value = self.server.controller.debian_cancel_golden(payload)
             elif path == '/api/debian/cache/clear':
                 value = self.server.controller.debian_clear_cache(payload)
+            elif path == '/api/debian/golden/rollback':
+                value = self.server.controller.debian_golden_rollback(payload)
             elif path == '/api/debian/vms/create':
                 value = self.server.controller.debian_create(payload)
             elif path == '/api/debian/pick-directory':
@@ -2234,11 +2424,17 @@ class Handler(BaseHTTPRequestHandler):
             elif path == '/api/debian/pick-file':
                 value = self.server.controller.debian_pick_file(payload)
             elif path.startswith('/api/debian/vms/'):
-                dmatch = re.fullmatch(r'/api/debian/vms/([^/]+)/(action|shares|vpn|clipboard|delete)', unquote(path, errors='strict'))
+                dmatch = re.fullmatch(r'/api/debian/vms/([^/]+)/(action|shares|vpn|clipboard|delete|export-user-data)', unquote(path, errors='strict'))
                 if not dmatch:
                     raise AppError('未找到 Debian 操作', 'not_found', 404)
                 dvm, droute = dmatch.groups()
-                if droute == 'action':
+                if droute == 'export-user-data':
+                    try:
+                        managed_registry.validate_name(dvm)
+                    except ValueError:
+                        raise AppError('虚拟机名称无效', 'invalid_name', 400) from None
+                    value = self.server.controller.debian_export_user_data(dvm, payload)
+                elif droute == 'action':
                     value = self.server.controller.debian_action(dvm, payload)
                 elif droute == 'shares':
                     value = self.server.controller.debian_shares(dvm, payload)

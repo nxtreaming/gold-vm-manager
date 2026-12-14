@@ -248,6 +248,15 @@
       <div class="modal-footer"><button id="growth-cancel" class="button button-secondary dialog-close" type="button">关闭</button><button id="growth-submit" class="button button-primary" type="button" disabled>确认扩容</button></div>
     </form>
   </dialog>
+  <dialog id="preflight-dialog" class="modal share-modal preflight-dialog" aria-labelledby="preflight-title" aria-describedby="preflight-description">
+    <form id="preflight-form" novalidate>
+      <div class="modal-heading"><div><div class="eyebrow">READ-ONLY CHECK</div><h2 id="preflight-title">运行前自检</h2></div><button class="icon-button dialog-close" type="button" aria-label="关闭对话框">×</button></div>
+      <p id="preflight-description" class="modal-description">只读检查 Tart、磁盘空间、虚拟机文件、保护启动器与剪贴板设置，不会启动或修改虚拟机。</p>
+      <div id="preflight-results" class="preflight-results" aria-live="polite"></div>
+      <p id="preflight-error" class="form-error" role="alert" hidden></p>
+      <div class="modal-footer"><button class="button button-secondary dialog-close" type="button">关闭</button><button id="preflight-rerun" class="button button-primary" type="button">重新检查</button></div>
+    </form>
+  </dialog>
   <dialog id="delete-dialog" class="modal confirm-modal" aria-labelledby="delete-title" aria-describedby="delete-description">
     <form id="delete-form" novalidate>
       <div class="modal-heading"><h2 id="delete-title">永久删除 VM</h2><button class="icon-button dialog-close" type="button" aria-label="关闭">×</button></div>

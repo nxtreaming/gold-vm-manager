@@ -9,11 +9,15 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import errno
+import json
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
 import signal
+import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -21,13 +25,139 @@ import threading
 import time
 import uuid
 
+import bootstrap
+import clipboard_guard
 import debian_artifacts as artifacts
 import debian_builder
 import debian_registry as dreg
+import diagnostics as diag
 import managed_registry as registry
 import platform_compat as pcompat
 import process_identity
 import vnc_auth
+
+
+# Trust boundary (H3): the only clipboard boundary a guest cannot bypass is the argv of
+# the host TigerVNC viewer that THIS app launches. Guest-side Xvnc flags are defence in
+# depth only. Third-party VNC clients ignore every mode below.
+_VIEWER_CLIP_ARGS: dict[str, tuple[str, ...]] = {
+    'off': ('-AcceptClipboard=0', '-SendClipboard=0'),
+    'host_to_guest': ('-AcceptClipboard=0', '-SendClipboard=1', '-MaxCutText=1048576'),
+    'bidirectional': ('-AcceptClipboard=1', '-SendClipboard=1', '-MaxCutText=1048576'),
+}
+# Clipboard mode -> value reported by _parse_tigervnc_clipboard_mode3 for a matching viewer.
+_VIEWER_MODE_BY_CLIPBOARD = {'off': 'disabled', 'host_to_guest': 'host_to_guest', 'bidirectional': 'enabled'}
+
+THIRD_PARTY_VNC_WARNING = (
+    '第三方 VNC 客户端不受单向剪贴板保护：其他 VNC 软件不会遵守本 App 的剪贴板模式，'
+    '请只用本 App 的「打开桌面」连接这台电脑。'
+)
+RICH_CLIPBOARD_WARNING_TEXT = (
+    '当前瞬时快照提示：宿主机剪贴板里有表格、富文本、设计稿或图片等格式内容。'
+    '双向模式下客机可以读取这些内容；需要持续保护请使用「仅宿主→客机」。'
+)
+
+EXPORT_DIR_NAME = 'GoldVM-Exports'
+EXPORT_MAX_FILES = 20
+EXPORT_MAX_BYTES = 1024 * 1024
+EXPORT_SERIAL_TAIL_BYTES = 64 * 1024
+EXPORT_MAX_SHARES = 64
+MAX_STAT_ENTRIES = 10000
+_EXPORT_NAME_RE = re.compile(r'^GoldVM-UserData-[0-9a-f]{8}-\d{8}-\d{6}-[0-9a-f]{4}\.json$')
+_GEN_RE = re.compile(r'^[0-9a-f]{32}$')
+
+PREFLIGHT_DISK_WARN_BYTES = 4 * 1024 ** 3
+PREFLIGHT_DISK_FAIL_BYTES = 1 * 1024 ** 3
+
+# Static copy for read-only preflight results (G02). Never interpolate exception text,
+# host paths, node addresses or secrets into these.
+PREFLIGHT_MESSAGES: dict[str, str] = {
+    'vm_stopped': '电脑已关机，可以启动',
+    'vm_running': '电脑正在运行（只读检查，不影响运行）',
+    'vm_transition': '电脑正在启动或关机中',
+    'vm_orphaned': '检测到残留进程，请先强制停止残留进程',
+    'vm_unknown': '电脑状态异常，请先核查进程',
+    'disk_space_ok': '磁盘可用空间充足',
+    'disk_space_low': '磁盘可用空间偏低（少于 4 GiB），运行中写入可能失败',
+    'disk_space_critical': '磁盘可用空间严重不足（少于 1 GiB），请先释放空间',
+    'disk_check_failed': '无法读取磁盘可用空间',
+    'vm_disk_ok': '虚拟磁盘文件完好',
+    'vm_disk_missing': '找不到这台电脑的虚拟磁盘文件',
+    'vm_disk_unsafe': '虚拟磁盘路径异常（链接或非常规文件），已拒绝使用',
+    'qcow2_ok': '磁盘镜像格式校验通过',
+    'qcow2_unreadable': '磁盘镜像格式校验未通过',
+    'qemu_img_missing': '缺少 qemu-img，无法校验磁盘镜像',
+    'backing_ok': '这台电脑依赖的系统模板代际仍然存在',
+    'backing_missing': '这台电脑依赖的系统模板代际已不存在',
+    'efi_ok': '启动变量文件完好',
+    'efi_missing': '缺少启动变量文件或路径异常',
+    'helper_ok': '虚拟机引擎就绪',
+    'helper_missing': '虚拟机引擎未就绪，请点「高级 → 检查运行环境」',
+    'helper_signature_ok': '虚拟机引擎签名校验通过',
+    'helper_signature_invalid': '虚拟机引擎签名校验未通过，请点「高级 → 检查运行环境」重新准备',
+    'codesign_unavailable': '本机无法执行签名校验，已跳过',
+    'engine_status_failed': '无法读取运行环境状态',
+    'gvproxy_ok': '网络组件就绪',
+    'gvproxy_missing': '缺少网络组件，请点「高级 → 检查运行环境」',
+    'mihomo_ok': '代理组件就绪',
+    'mihomo_missing': '缺少代理组件，经代理启动会失败',
+    'vpn_not_configured': '还没设置代理节点，只能离线启动',
+    'viewer_ok': '桌面查看器（TigerVNC）就绪',
+    'viewer_missing': '没找到桌面查看器（TigerVNC），启动后无法打开桌面',
+    'shares_none': '没有配置共享文件夹',
+    'shares_ok': '共享文件夹都可用',
+    'share_missing': '有共享文件夹在宿主机上已不存在或不可用',
+    'shares_unreadable': '共享文件夹配置不可读',
+    'port_free': '桌面端口空闲',
+    'port_in_use': '桌面端口被其他程序占用',
+    'skipped_busy': '电脑正在运行或执行操作，已跳过端口占用探测',
+    'run_lock_free': '运行锁空闲',
+    'run_lock_held': '运行锁被占用，可能有残留进程',
+    'clipboard_off': '剪贴板已关闭',
+    'clipboard_host_to_guest': '剪贴板为仅宿主→客机',
+    'clipboard_bidirectional': '剪贴板为双向',
+    'rich_clipboard_detected': '宿主机剪贴板当前有富格式内容；双向模式下客机可读取，建议改用「仅宿主→客机」',
+    'launcher_ok': '内置启动器支持当前剪贴板模式',
+    'launcher_outdated': '内置启动器版本过旧，不支持「仅宿主→客机」剪贴板模式，启动会被拒绝',
+    'golden_ok': '系统模板就绪',
+    'golden_missing': '系统模板没准备好（不影响已有电脑启动，但不能新建）',
+}
+
+
+def _clipboard_rank(mode: object) -> int:
+    """Strictness rank: lower is stricter. Unknown values count as strictest ('off')."""
+    return dreg.CLIPBOARD_MODES.index(mode) if mode in dreg.CLIPBOARD_MODES else 0
+
+
+def _launcher_supports_capability(launcher_source: str, capability: str) -> bool:
+    """Cheap version-skew gate: does the bundled launcher declare `capability`?"""
+    if not isinstance(launcher_source, str) or not launcher_source:
+        return False
+    pattern = r"^LAUNCHER_CAPABILITIES\s*=\s*\([^)]*'" + re.escape(capability) + r"'"
+    return re.search(pattern, launcher_source, re.M) is not None
+
+
+def _rich_clipboard_warning() -> dict | None:
+    """On-demand host clipboard snapshot (format names only). Never raises, never blocks a caller."""
+    try:
+        res = clipboard_guard.inspect_host_clipboard()
+    except Exception:  # noqa: BLE001 - advisory only
+        return None
+    if not isinstance(res, dict) or res.get('protected_rich') is not True:
+        return None
+    categories = [c for c in (res.get('categories') or []) if c in clipboard_guard.CATEGORIES]
+    return {
+        'code': 'rich_clipboard_detected',
+        'snapshot': True,
+        'categories': categories,
+        'recommended_mode': 'host_to_guest',
+        'message': RICH_CLIPBOARD_WARNING_TEXT,
+    }
+
+
+def default_export_dir() -> Path:
+    """User-visible export location (never inside the private state directory)."""
+    return Path.home() / 'Downloads' / EXPORT_DIR_NAME
 
 
 def _vnc_des_obfuscate(password: str) -> bytes:
@@ -74,6 +204,39 @@ def _effective_clipboard(status: dict, is_active: bool) -> bool | None:
         return val
     val2 = status.get('clipboard_effective')
     return val2 if type(val2) is bool else None
+
+
+def _effective_clipboard_mode(status: dict | None, entry: dict | None, is_active: bool, headless_eff: bool) -> str | None:
+    """Runtime clipboard mode of the current boot (None when stopped, headless or unknown).
+
+    A launcher that reports ``clipboard_mode`` is taken at its word. Older launchers only
+    report on/off, so "on" is combined with the configured mode and the stricter one wins.
+    """
+    if not is_active or headless_eff:
+        return None
+    st = status if isinstance(status, dict) else {}
+    raw = st.get('clipboard_mode')
+    if raw in dreg.CLIPBOARD_MODES:
+        return raw
+    eff = _effective_clipboard(st, True)
+    if eff is None:
+        return None
+    if eff is False:
+        return 'off'
+    return dreg.stricter_clipboard_mode('bidirectional', dreg.resolve_clipboard_mode(entry))
+
+
+def _viewer_target_mode(status: dict | None, entry: dict | None) -> str:
+    """Viewer mode for open-vnc: min_strictness(runtime_mode, config_mode) (H3).
+
+    Tightening the configured mode therefore takes effect on the next desktop window
+    even before the guest is restarted.
+    """
+    config_mode = dreg.resolve_clipboard_mode(entry)
+    runtime_mode = _effective_clipboard_mode(status, entry, True, False)
+    if runtime_mode is None:
+        return config_mode
+    return dreg.stricter_clipboard_mode(runtime_mode, config_mode)
 
 
 def _is_status_headless(status: dict | None, is_active: bool, operation: dict | None = None) -> bool:
@@ -319,6 +482,53 @@ def _parse_tigervnc_clipboard_mode(args: list[str]) -> str:
     return 'unknown'
 
 
+def _parse_tigervnc_clipboard_mode3(args: list[str]) -> str:
+    """Return 'enabled', 'host_to_guest', 'disabled' or 'unknown' for TigerVNC viewer argv tokens.
+
+    Like _parse_tigervnc_clipboard_mode (kept unchanged for its existing contract), but also
+    recognises the one-way pair ``-AcceptClipboard=0 -SendClipboard=1`` and a single numeric
+    ``-MaxCutText=<n>``. Any other clipboard/cut-text token, duplicates or malformed values
+    yield 'unknown' so callers replace the viewer instead of trusting it.
+    """
+    accept: str | None = None
+    send: str | None = None
+    max_cut: str | None = None
+    skip_next = False
+    for tok in args:
+        if skip_next:
+            skip_next = False
+            continue
+        if tok in ('-PasswordFile', '--PasswordFile'):
+            skip_next = True
+            continue
+        if tok in ('-AcceptClipboard=0', '-AcceptClipboard=1'):
+            if accept is not None:
+                return 'unknown'
+            accept = tok[-1]
+        elif tok in ('-SendClipboard=0', '-SendClipboard=1'):
+            if send is not None:
+                return 'unknown'
+            send = tok[-1]
+        elif tok.startswith('-MaxCutText='):
+            value = tok[len('-MaxCutText='):]
+            if max_cut is not None or not (1 <= len(value) <= 10 and value.isascii() and value.isdigit()):
+                return 'unknown'
+            max_cut = value
+        elif 'clipboard' in tok.lower() or 'cuttext' in tok.lower():
+            return 'unknown'
+    if skip_next:
+        return 'unknown'
+    if accept is None and send is None:
+        return 'enabled'
+    if accept == '1' and send == '1':
+        return 'enabled'
+    if accept == '0' and send == '0':
+        return 'disabled'
+    if accept == '0' and send == '1':
+        return 'host_to_guest'
+    return 'unknown'
+
+
 def _strip_viewer_command_prefix(command: str, prefixes: list[str]) -> str | None:
     for prefix in prefixes:
         if not prefix:
@@ -417,7 +627,7 @@ def _find_tigervnc_viewers(viewer: Path, vnc_port: int) -> list[dict] | None:
             'comm': comm_clean,
             'etime_sec': _parse_etime_seconds(d_etime),
             'args': tokens[:-1],
-            'clipboard_mode': _parse_tigervnc_clipboard_mode(tokens[:-1]),
+            'clipboard_mode': _parse_tigervnc_clipboard_mode3(tokens[:-1]),
         })
     return matches
 
@@ -602,20 +812,36 @@ def _terminate_verified_viewers(
     return (not uncertain) and (not still_alive)
 
 
+def _viewer_clipboard_args(clipboard_enabled: bool = True, clipboard_mode: str | None = None) -> list[str]:
+    """Map the requested viewer clipboard mode to TigerVNC argv (raises ValueError on conflict).
+
+    `clipboard_enabled` keeps its historical default (True); an explicit `clipboard_enabled=False`
+    combined with a mode that lets clipboard data through is a conflict, as is an unknown mode.
+    """
+    if clipboard_mode is None:
+        return list(_VIEWER_CLIP_ARGS['bidirectional' if clipboard_enabled else 'off'])
+    if clipboard_mode not in _VIEWER_CLIP_ARGS:
+        raise ValueError('unsupported viewer clipboard mode')
+    if type(clipboard_enabled) is not bool:
+        raise ValueError('clipboard_enabled must be a bool')
+    if clipboard_enabled is False and clipboard_mode != 'off':
+        raise ValueError('clipboard_enabled conflicts with clipboard_mode')
+    return list(_VIEWER_CLIP_ARGS[clipboard_mode])
+
+
 def _open_tigervnc(
     viewer: Path,
     port: int,
     password: str,
     *,
     clipboard_enabled: bool = True,
+    clipboard_mode: str | None = None,
     state_dir: Path | None = None,
 ) -> subprocess.Popen:
     # TigerVNC's PasswordFile format is one obfuscated eight-byte DES block.
     # Never pass the password via argv or clipboard.
-    clip_flag = '1' if clipboard_enabled else '0'
-    clip_args = [f'-AcceptClipboard={clip_flag}', f'-SendClipboard={clip_flag}']
-    if clipboard_enabled:
-        clip_args.append('-MaxCutText=1048576')
+    # Validated before the try block so a conflicting request raises ValueError to the caller.
+    clip_args = _viewer_clipboard_args(clipboard_enabled, clipboard_mode)
     try:
         block = vnc_auth.obfuscate_vnc_password(password)
         if pcompat.IS_WINDOWS:
@@ -672,10 +898,139 @@ def _open_tigervnc(
 
 
 class DebianControllerError(ValueError):
-    def __init__(self, message: str, code: str = 'debian_error', status: int = 400) -> None:
+    def __init__(self, message: str, code: str = 'debian_error', status: int = 400, details: dict | None = None) -> None:
         super().__init__(message)
         self.code = code
         self.status = status
+        self.details = details
+
+
+def _preflight_item(check_id: str, status: str, code: str, **extra) -> dict:
+    item = {'id': check_id, 'status': status, 'code': code, 'message': PREFLIGHT_MESSAGES.get(code, '')}
+    item.update(extra)
+    return item
+
+
+def _safe_build_marker(value: object) -> int | str | None:
+    return value if dreg._valid_build_marker(value) else None
+
+
+def _probe_loopback_port_free(port: int) -> bool:
+    """True when 127.0.0.1:<port> can be bound right now (socket closed immediately)."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        if pcompat.IS_WINDOWS and hasattr(socket, 'SO_EXCLUSIVEADDRUSE'):
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        sock.bind(('127.0.0.1', int(port)))
+        return True
+    except OSError:
+        return False
+    finally:
+        sock.close()
+
+
+def _share_inventory(share: dict) -> dict:
+    """Read-only, content-free inventory of one registered share (H5).
+
+    Lists only direct children with os.scandir (never follows links, never opens files);
+    the host path itself is never returned.
+    """
+    raw_name = share.get('name') if isinstance(share, dict) else None
+    item = {
+        'name': raw_name[:64] if isinstance(raw_name, str) else '',
+        'mode': 'rw' if isinstance(share, dict) and share.get('read_only') is False else 'ro',
+        'enabled': bool(share.get('enabled', True)) if isinstance(share, dict) else False,
+        'exists': False,
+        'status': 'ok',
+        'regular_files': 0,
+        'total_bytes': 0,
+        'truncated': False,
+    }
+    if not isinstance(share, dict) or share.get('invalid'):
+        item['status'] = 'invalid_config'
+        return item
+    raw_path = share.get('path')
+    if not isinstance(raw_path, str) or not raw_path or not Path(raw_path).is_absolute():
+        item['status'] = 'invalid_config'
+        return item
+    path = Path(raw_path)
+    try:
+        if pcompat.is_reparse_or_symlink(path):
+            item['exists'] = True
+            item['status'] = 'symlink_rejected'
+            return item
+        info = os.lstat(path)
+    except FileNotFoundError:
+        item['status'] = 'missing'
+        return item
+    except (OSError, ValueError):
+        item['status'] = 'unreadable'
+        return item
+    item['exists'] = True
+    if not stat.S_ISDIR(info.st_mode):
+        item['status'] = 'not_directory'
+        return item
+    count = 0
+    total = 0
+    scanned = 0
+    try:
+        with os.scandir(path) as entries:
+            for dent in entries:
+                scanned += 1
+                if scanned > MAX_STAT_ENTRIES:
+                    item['truncated'] = True
+                    break
+                try:
+                    if dent.is_symlink() or not dent.is_file(follow_symlinks=False):
+                        continue
+                    dstat = dent.stat(follow_symlinks=False)
+                    if not stat.S_ISREG(dstat.st_mode):
+                        continue
+                    if pcompat.IS_WINDOWS and pcompat.is_reparse_or_symlink(Path(dent.path)):
+                        continue
+                    if not os.access(dent.path, os.R_OK):
+                        continue
+                except (OSError, ValueError):
+                    continue
+                count += 1
+                total += int(dstat.st_size)
+    except OSError:
+        item['status'] = 'unreadable'
+    item['regular_files'] = count
+    item['total_bytes'] = total
+    return item
+
+
+def _rotate_export_dir(target_dir: Path, keep: int = EXPORT_MAX_FILES) -> int:
+    """Keep the newest `keep` manifests (name-matched regular files only); return removed count."""
+    candidates: list[tuple[float, str]] = []
+    try:
+        with os.scandir(target_dir) as entries:
+            for dent in entries:
+                if not _EXPORT_NAME_RE.fullmatch(dent.name):
+                    continue
+                try:
+                    if dent.is_symlink():
+                        continue
+                    info = dent.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    continue
+                candidates.append((info.st_mtime, dent.name))
+    except OSError:
+        return 0
+    candidates.sort(reverse=True)
+    removed = 0
+    for _mtime, fname in candidates[max(0, keep):]:
+        old = target_dir / fname
+        try:
+            if not pcompat.is_reparse_or_symlink(old):
+                old.unlink()
+                removed += 1
+        except OSError:
+            continue
+    return removed
 
 
 class DebianController:
@@ -688,10 +1043,13 @@ class DebianController:
         self.lock = threading.RLock()
         self.operations: dict[str, dict] = {}
         self.errors: dict[str, str] = {}
+        # Viewer processes launched by this controller: pid -> Popen, plus pid -> (vm_name, mode)
+        # kept under the same lock and evicted together (N5: one registry, not two).
         self._viewer_procs: dict[int, object] = {}
+        self._viewer_meta: dict[int, tuple[str | None, str | None]] = {}
         self._viewer_procs_lock = threading.Lock()
 
-    def _record_viewer_proc(self, proc: object) -> None:
+    def _record_viewer_proc(self, proc: object, vm_name: str | None = None, viewer_mode: str | None = None) -> None:
         if proc is None:
             return
         pid = getattr(proc, 'pid', None)
@@ -701,8 +1059,69 @@ class DebianController:
                 poll = getattr(old_proc, 'poll', None)
                 if callable(poll) and poll() is not None:
                     self._viewer_procs.pop(old_pid, None)
+            for old_pid in list(self._viewer_meta):
+                if old_pid not in self._viewer_procs:
+                    self._viewer_meta.pop(old_pid, None)
             if type(pid) is int and pid > 1:
                 self._viewer_procs[pid] = proc
+                self._viewer_meta[pid] = (
+                    vm_name if isinstance(vm_name, str) else None,
+                    viewer_mode if viewer_mode in dreg.CLIPBOARD_MODES else None,
+                )
+
+    def _terminate_tracked_viewers(self, name: str, *, keep=None, wait: bool = True, timeout_s: float = 2.0) -> int:
+        """Windows only (H3/N5): close viewers this controller launched for VM `name`.
+
+        `keep(mode)` returning True spares a viewer; viewers with an unknown mode are never
+        spared. Popen handles are used directly, so a recycled PID is never signalled.
+        Returns the number of viewers asked to close.
+        """
+        if not pcompat.IS_WINDOWS:
+            return 0
+        targets: list[tuple[int, object]] = []
+        with self._viewer_procs_lock:
+            for pid, proc in list(self._viewer_procs.items()):
+                vm_name, mode = self._viewer_meta.get(pid, (None, None))
+                if vm_name != name:
+                    continue
+                if keep is not None and mode is not None and keep(mode):
+                    continue
+                targets.append((pid, proc))
+        closed = 0
+        live: list[tuple[int, object]] = []
+        for pid, proc in targets:
+            poll = getattr(proc, 'poll', None)
+            try:
+                if callable(poll) and poll() is not None:
+                    continue
+                proc.terminate()
+            except OSError:
+                continue
+            closed += 1
+            live.append((pid, proc))
+        if wait:
+            deadline = time.monotonic() + max(0.0, timeout_s)
+            for _pid, proc in live:
+                remaining = max(0.0, deadline - time.monotonic())
+                try:
+                    proc.wait(timeout=remaining)
+                except subprocess.TimeoutExpired:
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+                except OSError:
+                    pass
+        with self._viewer_procs_lock:
+            for pid, proc in targets:
+                if self._viewer_procs.get(pid) is proc:
+                    self._viewer_procs.pop(pid, None)
+                    self._viewer_meta.pop(pid, None)
+        return closed
+
+    def _tracked_viewer_vms(self) -> set[str]:
+        with self._viewer_procs_lock:
+            return {vm for pid, (vm, _mode) in self._viewer_meta.items() if vm and pid in self._viewer_procs}
 
     def _emit(self, vm: str, action: str, message: str, level: str = 'info') -> None:
         if callable(self._event_cb):
@@ -848,6 +1267,7 @@ class DebianController:
                 raise DebianControllerError(str(exc), 'invalid_debian_registry', 500) from None
 
             vms = []
+            stopped_names: list[str] = []
             for name, entry in sorted(reg['vms'].items()):
                 vm_id = entry['vm_id']
                 read_err: str | None = None
@@ -878,8 +1298,12 @@ class DebianController:
                 op = self.operations.get(name)
                 headless_eff = _is_status_headless(status, is_active, op)
                 clipboard_applicable = not headless_eff
-                clip_cfg = entry.get('clipboard_enabled', True) is not False
+                clip_mode_cfg = dreg.resolve_clipboard_mode(entry)
+                clip_mode_eff = _effective_clipboard_mode(status, entry, is_active, headless_eff)
+                clip_cfg = clip_mode_cfg != 'off'
                 clip_eff = _effective_clipboard(status, is_active) if clipboard_applicable else None
+                if vm_state == 'stopped':
+                    stopped_names.append(name)
                 raw_enforced = status.get('clipboard_guest_enforced')
                 clip_guest_enforced = (
                     raw_enforced if (is_active and clipboard_applicable and type(raw_enforced) is bool) else None
@@ -901,6 +1325,8 @@ class DebianController:
                     'vnc_ready': False if headless_eff else bool(vm_state == 'running' and status.get('vnc_ready')),
                     'vpn_configured': bool(entry.get('vpn_configured')),
                     'vpn_summary': vpn_summary,
+                    'clipboard_mode': clip_mode_cfg,
+                    'clipboard_mode_effective': clip_mode_eff,
                     'clipboard_enabled': clip_cfg,
                     'clipboard_applicable': clipboard_applicable,
                     'clipboard_effective': clip_eff,
@@ -925,13 +1351,22 @@ class DebianController:
 
             golden_op_raw = (self.operations.get('__golden__') or {}).get('action')
             golden_op = golden_op_raw if golden_op_raw in ('prepare-ensure-tools', 'prepare-import', 'build-golden') else None
-            return {
+            result = {
                 'ok': True,
                 'engine': gstatus,
                 'golden_operation': golden_op,
+                'golden_rollback_active': golden_op_raw == 'golden-rollback',
                 'golden_build': self.golden_build_status(),
                 'vms': vms,
             }
+        # Windows: a VM that has stopped must not keep a tracked viewer window (N5). Signals are
+        # sent outside self.lock and without waiting.
+        if pcompat.IS_WINDOWS and stopped_names:
+            tracked = self._tracked_viewer_vms()
+            for stopped in stopped_names:
+                if stopped in tracked:
+                    self._terminate_tracked_viewers(stopped, wait=False)
+        return result
 
     def _golden_build_path(self) -> Path:
         return artifacts.debian_root(self.state_dir) / 'golden-build.json'
@@ -1445,41 +1880,86 @@ class DebianController:
         return {'ok': True, 'shares': shares, 'message': msg}
 
     def set_clipboard(self, name: str, payload: dict) -> dict:
-        if type(payload) is not dict or set(payload) != {'enabled'} or type(payload.get('enabled')) is not bool:
-            raise DebianControllerError('剪贴板设置请求格式错误')
-        enabled = payload['enabled']
+        """Persist a VM's clipboard mode: {enabled}, {mode} or a consistent {enabled, mode} (H1/H2)."""
+        bad_request = DebianControllerError(
+            '剪贴板设置请求格式错误：enabled 须为布尔值，mode 须为 off / host_to_guest / bidirectional，且二者须一致',
+            'invalid_clipboard_setting', 400,
+        )
+        if type(payload) is not dict or not payload or set(payload) - {'enabled', 'mode'}:
+            raise bad_request
+        enabled = payload.get('enabled') if 'enabled' in payload else None
+        mode = payload.get('mode') if 'mode' in payload else None
+        if 'enabled' in payload and type(enabled) is not bool:
+            raise bad_request
+        if 'mode' in payload and (type(mode) is not str or mode not in dreg.CLIPBOARD_MODES):
+            raise bad_request
+        if enabled is not None and mode is not None and enabled != (mode != 'off'):
+            raise bad_request
         with self.lock:
             entry = self._require_entry(name)
             if name in self.operations:
                 raise DebianControllerError('此 VM 正在执行操作，请稍后再修改剪贴板设置', 'busy', 409)
             self.operations[name] = {'action': 'clipboard', 'started_at': _now_iso()}
+        previous_mode = dreg.resolve_clipboard_mode(entry)
         try:
+            kwargs: dict = {}
+            if enabled is not None:
+                kwargs['enabled'] = enabled
+            if mode is not None:
+                kwargs['mode'] = mode
             try:
-                updated = dreg.set_debian_clipboard(self.state_dir, name, enabled)
+                updated = dreg.set_debian_clipboard(self.state_dir, name, **kwargs)
             except dreg.DebianRegistryError as exc:
                 raise DebianControllerError(str(exc), exc.code, exc.status) from None
             vm_state, status, _ = self._live_state(entry['vm_id'])
         finally:
             with self.lock:
                 self.operations.pop(name, None)
+        new_mode = dreg.resolve_clipboard_mode(updated)
         is_active = vm_state in ('starting', 'running', 'stopping')
         headless_eff = _is_status_headless(status, is_active)
         restart_required = is_active
         clip_eff = _effective_clipboard(status, is_active) if not headless_eff else None
-        msg = (
-            '双向剪贴板已设为开机默认开启；当前运行中的虚拟机需重启后生效' if (enabled and restart_required)
-            else '双向剪贴板已设为开机默认开启，下次启动自动生效' if enabled
-            else '双向剪贴板已设为关闭；当前运行中的虚拟机需重启后生效' if restart_required
-            else '双向剪贴板已关闭，下次启动不再与宿主机同步剪贴板'
-        )
+        clip_mode_eff = _effective_clipboard_mode(status, updated, is_active, headless_eff)
+        tightened = _clipboard_rank(new_mode) < _clipboard_rank(previous_mode)
+
+        viewers_closed = 0
+        if tightened:
+            # Windows has no reliable argv probe for viewers, so close our own looser ones now.
+            limit = _clipboard_rank(new_mode)
+            viewers_closed = self._terminate_tracked_viewers(name, keep=lambda m: _clipboard_rank(m) <= limit)
+
+        label = {
+            'off': '剪贴板已关闭',
+            'host_to_guest': '剪贴板已设为仅宿主→客机（宿主机可粘贴进客机，客机内容不会回写宿主机）',
+            'bidirectional': '剪贴板已设为双向（客机可读写宿主机剪贴板）',
+        }[new_mode]
+        if restart_required and tightened:
+            msg = label + '；重新打开桌面窗口时宿主机查看器立即按新模式连接，客机侧需重启后生效'
+        elif restart_required:
+            msg = label + '；当前运行中的电脑需重启后生效'
+        else:
+            msg = label + '，下次启动自动生效'
+        if viewers_closed:
+            msg += f'（已自动关闭 {viewers_closed} 个按旧模式连接的桌面窗口）'
         self._emit(name, 'clipboard', msg)
-        return {
+        result = {
             'ok': True,
-            'clipboard_enabled': updated.get('clipboard_enabled', True) is not False,
+            'clipboard_mode': new_mode,
+            'clipboard_mode_effective': clip_mode_eff,
+            'clipboard_enabled': new_mode != 'off',
             'clipboard_effective': clip_eff,
             'restart_required': restart_required,
+            'viewers_closed': viewers_closed,
             'message': msg,
         }
+        if new_mode == 'bidirectional' and previous_mode != 'bidirectional':
+            # Outside self.lock; a slow or failing probe never blocks the change (M7).
+            warning = _rich_clipboard_warning()
+            if warning is not None:
+                result['rich_clipboard_warning'] = warning
+                self._emit(name, 'clipboard_rich_warning', '切换为双向剪贴板时宿主机剪贴板含富格式内容（瞬时快照提示）', 'warn')
+        return result
 
     def delete_vm(self, name: str, payload: dict) -> dict:
         if type(payload) is not dict or set(payload) != {'confirm_name', 'acknowledge_erase'}:
@@ -1515,6 +1995,523 @@ class DebianController:
 
         self._emit(name, 'delete', '已永久删除 Debian 虚拟机及其虚拟磁盘')
         return res
+
+    # ---------- G04: upgrade preflight / golden rollback / read-only manifest export ----------
+
+    def _active_vm_names(self) -> list[str]:
+        """VMs that are busy or not positively stopped (hint only; probes run outside self.lock)."""
+        with self.lock:
+            names = {n for n in self.operations if n != '__golden__'}
+        try:
+            reg = dreg.load_debian_registry(self.state_dir)
+        except (dreg.DebianRegistryError, ValueError, OSError):
+            return sorted(names)
+        for vm_name, entry in reg['vms'].items():
+            try:
+                vm_state, _status, _pid = self._live_state(entry['vm_id'])
+            except (dreg.DebianRegistryError, ValueError, OSError):
+                vm_state = 'unknown'
+            if vm_state != 'stopped':
+                names.add(vm_name)
+        return sorted(names)
+
+    def upgrade_preflight(self) -> dict:
+        """Read-only upgrade/rebuild readiness (M5, N7, N11). Never takes build.lock."""
+        with self.lock:
+            golden_busy = '__golden__' in self.operations
+        active = self._active_vm_names()
+        try:
+            res = artifacts.debian_upgrade_preflight(self.state_dir, busy_vm_names=active, source_dir=self.source_dir)
+        except Exception:  # noqa: BLE001 - advisory endpoint, fixed error only
+            raise DebianControllerError('升级预检暂时不可用，请稍后重试', 'upgrade_preflight_failed', 500) from None
+        res = dict(res)
+        res['golden_operation_busy'] = golden_busy
+        return res
+
+    def rollback_golden_template(self, payload: dict | None = None) -> dict:
+        """Point the golden template back to its verified previous generation (H6, N1, N6).
+
+        Lock order: self.lock (short; check + claim '__golden__') -> release -> non-blocking
+        build.lock -> registry.state_lock (inside artifacts). self.lock is never held while
+        build.lock is acquired, and the '__golden__' claim is always cleared in finally.
+        """
+        if payload is not None and (type(payload) is not dict or payload):
+            raise DebianControllerError('回退母镜像请求格式错误', 'invalid_request', 400)
+        with self.lock:
+            if '__golden__' in self.operations:
+                raise DebianControllerError('已有母镜像准备、构建或回退任务正在进行中，请稍候', 'busy', 409)
+            current = self.golden_build_status()
+            if current and current.get('active'):
+                raise DebianControllerError('已有 Debian 13 母镜像正在构建中，请等待当前任务完成', 'build_in_progress', 409)
+            self.operations['__golden__'] = {'action': 'golden-rollback', 'started_at': _now_iso()}
+        build_lock_fd: int | None = None
+        try:
+            try:
+                build_lock_fd = debian_builder.acquire_build_lock(self.state_dir)
+            except artifacts.DebianArtifactError as exc:
+                status = 409 if exc.code == 'build_in_progress' else 500
+                raise DebianControllerError(str(exc), exc.code, status) from None
+            except (ValueError, OSError):
+                raise DebianControllerError('无法取得母镜像构建锁', 'build_lock_failed', 500) from None
+            try:
+                res = artifacts.rollback_golden_template(self.state_dir, source_dir=self.source_dir)
+            except artifacts.GoldenRollbackError as exc:
+                raise DebianControllerError(str(exc), exc.code, 409, details={'reason': exc.reason}) from None
+            except artifacts.DebianArtifactError as exc:
+                raise DebianControllerError(str(exc), exc.code, 409) from None
+            except (ValueError, OSError, subprocess.SubprocessError):
+                raise DebianControllerError('回退未完成，当前母镜像未被修改', 'rollback_failed', 500) from None
+        finally:
+            debian_builder.release_build_lock(build_lock_fd)
+            with self.lock:
+                self.operations.pop('__golden__', None)
+        running = self._active_vm_names()
+        self._emit('debian-golden', 'golden_rollback', '已回退到上一代 Debian 13 母镜像；之后新建的电脑使用回退后的模板')
+        msg = '已回退到上一代系统模板；之后新建的电脑使用回退后的模板'
+        if running:
+            msg += '。正在运行的电脑不受影响（各自独立的磁盘），重启后仍使用自己的磁盘'
+        return {
+            'ok': True,
+            'generation': res.get('generation'),
+            'rolled_back_from': res.get('rolled_back_from'),
+            'previous_generation': res.get('previous_generation'),
+            'quarantined_generations': list(res.get('quarantined_generations') or []),
+            'legacy_target': bool(res.get('legacy_target')),
+            'running_vms': running,
+            'message': msg,
+        }
+
+    def _prepare_export_dir(self, export_dir: Path | str | None) -> Path:
+        target = Path(export_dir) if export_dir is not None else default_export_dir()
+        if not target.is_absolute():
+            raise DebianControllerError('导出目录必须是绝对路径', 'invalid_export_dir', 400)
+        norm = os.path.normcase
+        state_real = norm(os.path.realpath(str(self.state_dir)))
+        target_real = norm(os.path.realpath(str(target)))
+        if target_real == state_real or target_real.startswith(state_real.rstrip(os.sep) + os.sep):
+            raise DebianControllerError('导出目录不能位于应用私有状态目录内', 'invalid_export_dir', 400)
+        for candidate in (target, target.parent):
+            if os.path.lexists(candidate) and pcompat.is_reparse_or_symlink(candidate):
+                raise DebianControllerError('导出目录不能是符号链接', 'invalid_export_dir', 400)
+        try:
+            target.mkdir(parents=True, mode=0o700, exist_ok=True)
+        except OSError:
+            raise DebianControllerError('无法创建导出目录，请检查下载文件夹权限', 'export_failed', 500) from None
+        if pcompat.is_reparse_or_symlink(target) or not target.is_dir():
+            raise DebianControllerError('导出目录路径异常', 'invalid_export_dir', 400)
+        try:
+            if pcompat.IS_WINDOWS:
+                pcompat.harden_private_path(target, is_dir=True)
+            elif os.lstat(target).st_uid == os.getuid():
+                os.chmod(target, 0o700)
+        except OSError:
+            pass
+        return target
+
+    def _build_export_manifest(self, name: str, entry: dict, vdir: Path) -> dict:
+        """Metadata + share inventory + redacted serial tail. No secrets, no file contents (H5)."""
+        vm_id = entry['vm_id']
+        created_at = entry.get('created_at')
+        meta = {
+            'vm_name': name,
+            'os': entry.get('os') if isinstance(entry.get('os'), str) else artifacts.active_guest_os(),
+            'engine': entry.get('engine') if entry.get('engine') in ('debian-vz', 'debian-qemu') else None,
+            'network_mode': 'protected' if entry.get('vpn_configured') else 'offline',
+            'clipboard_mode': dreg.resolve_clipboard_mode(entry),
+            'created_build_number': _safe_build_marker(entry.get('created_build_number')),
+            'last_started_build_number': _safe_build_marker(entry.get('last_started_build_number')),
+            'created_at': created_at if isinstance(created_at, str) and len(created_at) <= 64 else None,
+            'cpus': entry.get('cpus') if type(entry.get('cpus')) is int else None,
+            'memory_gib': entry.get('memory_gib') if type(entry.get('memory_gib')) in (int, float) else None,
+            'disk_gib': entry.get('disk_gib') if type(entry.get('disk_gib')) in (int, float) else None,
+            'disk_format': entry.get('disk_format') if entry.get('disk_format') in ('raw', 'qcow2') else None,
+        }
+        shares_status = 'ok'
+        share_items: list[dict] = []
+        try:
+            shares = dreg.read_debian_shares_for_ui(self.state_dir, vm_id)
+        except dreg.DebianRegistryError:
+            shares = []
+            shares_status = 'unreadable'
+        for share in shares[:EXPORT_MAX_SHARES]:
+            share_items.append(_share_inventory(share))
+
+        tail = {'available': False, 'truncated': False, 'max_bytes': EXPORT_SERIAL_TAIL_BYTES, 'text': ''}
+        serial = vdir / 'serial.log'
+        if os.path.lexists(serial):
+            try:
+                read = diag._read_safe_tail(serial, EXPORT_SERIAL_TAIL_BYTES)
+            except (OSError, ValueError):
+                read = None
+            if read is None:
+                tail['status'] = 'unreadable'
+            else:
+                text, truncated = read
+                text = diag.redact_text(text) if text else ''
+                try:
+                    vnc_password = dreg.read_vnc_password(self.state_dir, vm_id)
+                except (dreg.DebianRegistryError, ValueError, OSError):
+                    vnc_password = ''
+                if vnc_password and vnc_password in text:
+                    text = text.replace(vnc_password, '[REDACTED]')
+                tail.update({'available': True, 'truncated': bool(truncated), 'text': text})
+        return {
+            'schema': 'gold-vm-user-data-manifest',
+            'version': 1,
+            'exported_at': _now_iso(),
+            'exported_by_build': _safe_build_marker(bootstrap.BUILD_NUMBER),
+            'app_version': getattr(bootstrap, 'CONTROLLER_VERSION', None),
+            'content_policy': 'metadata_and_counts_only',
+            'vm': meta,
+            'shares_status': shares_status,
+            'shares': share_items,
+            'serial_log_tail': tail,
+        }
+
+    @staticmethod
+    def _encode_manifest(doc: dict) -> bytes:
+        raw = json.dumps(doc, ensure_ascii=False, indent=2).encode('utf-8')
+        if len(raw) <= EXPORT_MAX_BYTES:
+            return raw
+        tail = doc.get('serial_log_tail') or {}
+        text = str(tail.get('text') or '').encode('utf-8')
+        over = len(raw) - EXPORT_MAX_BYTES + 4096
+        tail['text'] = text[min(len(text), over):].decode('utf-8', errors='ignore')
+        tail['truncated'] = True
+        raw = json.dumps(doc, ensure_ascii=False, indent=2).encode('utf-8')
+        if len(raw) > EXPORT_MAX_BYTES:
+            tail['text'] = ''
+            doc['shares'] = list(doc.get('shares') or [])[:16]
+            raw = json.dumps(doc, ensure_ascii=False, indent=2).encode('utf-8')
+        return raw
+
+    def _write_export_manifest(self, target_dir: Path, vm_id: str, doc: dict) -> tuple[Path, int]:
+        raw = self._encode_manifest(doc)
+        stamp = datetime.now().strftime('%Y%m%d-%H%M%S')
+        for _ in range(5):
+            dst = target_dir / f'GoldVM-UserData-{vm_id[:8]}-{stamp}-{secrets.token_hex(2)}.json'
+            if os.path.lexists(dst):
+                continue
+            try:
+                fd = pcompat.open_nofollow(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            except FileExistsError:
+                continue
+            except (OSError, ValueError):
+                raise DebianControllerError('无法创建导出文件', 'export_failed', 500) from None
+            try:
+                if not pcompat.IS_WINDOWS:
+                    os.fchmod(fd, 0o600)
+                view = memoryview(raw)
+                written = 0
+                while written < len(view):
+                    n = os.write(fd, view[written:])
+                    if n <= 0:
+                        raise OSError('short write')
+                    written += n
+                os.fsync(fd)
+            except OSError:
+                os.close(fd)
+                try:
+                    dst.unlink()
+                except OSError:
+                    pass
+                raise DebianControllerError('写入导出文件失败，请检查磁盘空间', 'export_failed', 500) from None
+            os.close(fd)
+            if pcompat.IS_WINDOWS:
+                try:
+                    pcompat.harden_private_path(dst, is_dir=False)
+                except OSError:
+                    pass
+            return dst, len(raw)
+        raise DebianControllerError('无法分配导出文件名，请稍后重试', 'export_failed', 500)
+
+    def export_vm_user_data(self, name: str, payload: dict | None = None, *, export_dir: Path | str | None = None) -> dict:
+        """Write a read-only, content-free fault manifest for a stopped VM (H5, N8, L3).
+
+        Contents: redacted metadata, share inventory (names/status/counts via
+        os.scandir(follow_symlinks=False) — no file bytes, no links followed) and the last
+        64 KiB of serial.log through diagnostics redaction. Output goes to the user's
+        Downloads/GoldVM-Exports (or an explicit export_dir), never inside state_dir, with
+        at most 20 manifests kept (oldest by mtime removed).
+        """
+        if payload is None:
+            payload = {}
+        if type(payload) is not dict or set(payload) - {'reveal'}:
+            raise DebianControllerError('导出故障清单请求格式错误')
+        reveal = payload.get('reveal', False)
+        if type(reveal) is not bool:
+            raise DebianControllerError('reveal 参数必须是布尔值')
+        with self.lock:
+            entry = self._require_entry(name)
+            if name in self.operations:
+                raise DebianControllerError('此 VM 正在执行操作，请稍后再导出', 'busy', 409)
+            vm_state, _status, _pid = self._live_state(entry['vm_id'])
+            if vm_state != 'stopped':
+                raise DebianControllerError(
+                    '导出故障清单前请先正常关机；运行中、启动/关机中、残留进程或状态异常的电脑禁止导出',
+                    'wrong_state', 409,
+                )
+            self.operations[name] = {'action': 'export', 'started_at': _now_iso()}
+        try:
+            target_dir = self._prepare_export_dir(export_dir)
+            vdir = dreg.vm_dir(self.state_dir, entry['vm_id'])
+            try:
+                # Held for the whole export so a concurrent start cannot race the snapshot.
+                with dreg.try_vm_run_lock(vdir):
+                    doc = self._build_export_manifest(name, entry, vdir)
+                    path, size = self._write_export_manifest(target_dir, entry['vm_id'], doc)
+            except dreg.DebianRegistryError as exc:
+                raise DebianControllerError(str(exc), exc.code, exc.status) from None
+            _rotate_export_dir(target_dir, EXPORT_MAX_FILES)
+        finally:
+            with self.lock:
+                self.operations.pop(name, None)
+        revealed = False
+        if reveal:
+            try:
+                revealed = bool(pcompat.reveal_file_in_file_manager(path))
+            except Exception:  # noqa: BLE001 - reveal is a convenience only
+                revealed = False
+        self._emit(name, 'export', f'已导出只读故障清单：{path.name}')
+        return {
+            'ok': True,
+            'filename': path.name,
+            'bytes': size,
+            'location': 'downloads' if export_dir is None else 'custom',
+            'revealed': revealed,
+            'shares_listed': len(doc['shares']),
+            'serial_tail_included': bool(doc['serial_log_tail']['available']),
+            'message': f'已导出只读故障清单 {path.name}（仅元数据、共享目录计数与脱敏串口日志尾部）',
+        }
+
+    # ---------- G02: read-only preflight ----------
+
+    def preflight_vm(self, name: str) -> dict:
+        """Read-only per-item checks for one Debian VM (G02, M4).
+
+        Only the config snapshot and live state are taken under self.lock; disk, codesign,
+        qemu-img info -U and clipboard probes run after the lock is released. The port bind
+        probe is skipped (warn/skipped_busy) while the VM is busy or running.
+        """
+        with self.lock:
+            entry = dict(self._require_entry(name))
+            op = self.operations.get(name)
+            busy = op is not None
+            if busy:
+                status, corrupt = self._status_file(entry['vm_id'])
+                status = {} if (corrupt or not isinstance(status, dict)) else dict(status)
+                st = status.get('state') if isinstance(status.get('state'), str) else ''
+                if st in ('starting', 'stopping', 'running'):
+                    vm_state = st
+                elif isinstance(op, dict) and op.get('action') in ('stop', 'restart'):
+                    vm_state = 'stopping'
+                else:
+                    vm_state = 'starting'
+            else:
+                vm_state, status, _pid = self._live_state(entry['vm_id'])
+                status = dict(status) if isinstance(status, dict) else {}
+        # ---- self.lock released: everything below is slow, read-only I/O ----
+        vm_id = entry['vm_id']
+        active = vm_state in ('starting', 'running', 'stopping')
+        checks: list[dict] = []
+
+        if vm_state == 'stopped':
+            checks.append(_preflight_item('vm_state', 'ok', 'vm_stopped'))
+        elif vm_state == 'running':
+            checks.append(_preflight_item('vm_state', 'ok', 'vm_running'))
+        elif active:
+            checks.append(_preflight_item('vm_state', 'warn', 'vm_transition'))
+        elif vm_state == 'orphaned':
+            checks.append(_preflight_item('vm_state', 'fail', 'vm_orphaned'))
+        else:
+            checks.append(_preflight_item('vm_state', 'fail', 'vm_unknown'))
+
+        try:
+            root = artifacts.debian_root(self.state_dir)
+            free = shutil.disk_usage(str(root if root.is_dir() else self.state_dir)).free
+            if free < PREFLIGHT_DISK_FAIL_BYTES:
+                checks.append(_preflight_item('disk_space', 'fail', 'disk_space_critical'))
+            elif free < PREFLIGHT_DISK_WARN_BYTES:
+                checks.append(_preflight_item('disk_space', 'warn', 'disk_space_low'))
+            else:
+                checks.append(_preflight_item('disk_space', 'ok', 'disk_space_ok'))
+        except (OSError, ValueError):
+            checks.append(_preflight_item('disk_space', 'warn', 'disk_check_failed'))
+
+        vdir = dreg.vm_dir(self.state_dir, vm_id)
+        disk = dreg.vm_disk_path(self.state_dir, vm_id, entry)
+        disk_ok = False
+        try:
+            if not os.path.lexists(disk):
+                checks.append(_preflight_item('vm_disk', 'fail', 'vm_disk_missing'))
+            elif pcompat.is_reparse_or_symlink(disk) or not stat.S_ISREG(os.lstat(disk).st_mode):
+                checks.append(_preflight_item('vm_disk', 'fail', 'vm_disk_unsafe'))
+            else:
+                disk_ok = True
+                checks.append(_preflight_item('vm_disk', 'ok', 'vm_disk_ok'))
+        except (OSError, ValueError):
+            checks.append(_preflight_item('vm_disk', 'fail', 'vm_disk_unsafe'))
+
+        if disk_ok and disk.suffix.lower() == '.qcow2':
+            qimg = artifacts.locate_qemu_img_binary(self.state_dir, source_dir=self.source_dir)
+            if qimg is None:
+                checks.append(_preflight_item('disk_image', 'warn', 'qemu_img_missing'))
+            else:
+                ok = False
+                try:
+                    # -U (force share): read-only info that never contends with a running VM's lock.
+                    res = subprocess.run(
+                        [str(qimg), 'info', '-U', '--output=json', str(disk)],
+                        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15, check=False,
+                        env=pcompat.clean_subprocess_env(), **pcompat.popen_hidden_kwargs(),
+                    )
+                    if res.returncode == 0 and len(res.stdout or '') < 1024 * 1024:
+                        info = json.loads(res.stdout or 'null')
+                        ok = isinstance(info, dict) and info.get('format') == 'qcow2'
+                except (OSError, ValueError, subprocess.SubprocessError):
+                    ok = False
+                checks.append(_preflight_item('disk_image', 'ok' if ok else 'fail', 'qcow2_ok' if ok else 'qcow2_unreadable'))
+            backing = entry.get('backing_generation')
+            if isinstance(backing, str) and _GEN_RE.fullmatch(backing):
+                bdisk = artifacts.golden_dir(self.state_dir) / 'releases' / backing / 'disk.qcow2'
+                present = bdisk.is_file() and not pcompat.is_reparse_or_symlink(bdisk)
+                checks.append(_preflight_item('backing', 'ok' if present else 'fail', 'backing_ok' if present else 'backing_missing'))
+
+        efi = vdir / 'efi-vars.bin'
+        try:
+            efi_ok = (os.path.lexists(efi) and not pcompat.is_reparse_or_symlink(efi)
+                      and stat.S_ISREG(os.lstat(efi).st_mode))
+        except (OSError, ValueError):
+            efi_ok = False
+        checks.append(_preflight_item('efi_vars', 'ok' if efi_ok else 'fail', 'efi_ok' if efi_ok else 'efi_missing'))
+
+        try:
+            gstatus = artifacts.golden_status(self.state_dir, source_dir=self.source_dir)
+        except Exception:  # noqa: BLE001 - static code only
+            gstatus = None
+        if not isinstance(gstatus, dict):
+            checks.append(_preflight_item('engine', 'warn', 'engine_status_failed'))
+            gstatus = {}
+        else:
+            checks.append(_preflight_item('engine', 'ok' if gstatus.get('helper_ready') else 'fail',
+                                          'helper_ok' if gstatus.get('helper_ready') else 'helper_missing'))
+            checks.append(_preflight_item('gvproxy', 'ok' if gstatus.get('gvproxy_ready') else 'fail',
+                                          'gvproxy_ok' if gstatus.get('gvproxy_ready') else 'gvproxy_missing'))
+            checks.append(_preflight_item('golden', 'ok' if gstatus.get('golden_ready') else 'warn',
+                                          'golden_ok' if gstatus.get('golden_ready') else 'golden_missing'))
+        if not pcompat.IS_WINDOWS and gstatus.get('helper_ready'):
+            helper_bin = artifacts.debian_root(self.state_dir) / 'bin' / artifacts.HELPER_NAME
+            codesign = Path('/usr/bin/codesign')
+            if not codesign.is_file():
+                checks.append(_preflight_item('helper_signature', 'warn', 'codesign_unavailable'))
+            else:
+                try:
+                    res = subprocess.run(
+                        [str(codesign), '--verify', '--strict', str(helper_bin)],
+                        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15, check=False,
+                        env=pcompat.clean_subprocess_env(),
+                    )
+                    signed = res.returncode == 0
+                except (OSError, subprocess.SubprocessError):
+                    signed = None
+                if signed is None:
+                    checks.append(_preflight_item('helper_signature', 'warn', 'codesign_unavailable'))
+                else:
+                    checks.append(_preflight_item('helper_signature', 'ok' if signed else 'fail',
+                                                  'helper_signature_ok' if signed else 'helper_signature_invalid'))
+
+        if entry.get('vpn_configured'):
+            ready = bool(gstatus.get('mihomo_ready'))
+            checks.append(_preflight_item('vpn', 'ok' if ready else 'fail', 'mihomo_ok' if ready else 'mihomo_missing'))
+        else:
+            checks.append(_preflight_item('vpn', 'warn', 'vpn_not_configured'))
+
+        if pcompat.IS_WINDOWS:
+            viewer_ready = bool(gstatus.get('viewer_ready'))
+        else:
+            try:
+                viewer_ready = _tigervnc_viewer(self.state_dir, self.source_dir) is not None
+            except OSError:
+                viewer_ready = False
+        checks.append(_preflight_item('viewer', 'ok' if viewer_ready else 'warn', 'viewer_ok' if viewer_ready else 'viewer_missing'))
+
+        share_states: list[dict] = []
+        try:
+            shares = dreg.read_debian_shares_for_ui(self.state_dir, vm_id)
+        except dreg.DebianRegistryError:
+            shares = None
+        if shares is None:
+            checks.append(_preflight_item('shares', 'warn', 'shares_unreadable'))
+        else:
+            missing = False
+            for share in shares[:EXPORT_MAX_SHARES]:
+                if share.get('enabled') is False:
+                    share_states.append({'name': str(share.get('name', ''))[:64], 'status': 'disabled'})
+                    continue
+                if share.get('invalid'):
+                    code = 'invalid_config'
+                else:
+                    sp = Path(str(share.get('path', '')))
+                    try:
+                        if not sp.is_absolute():
+                            code = 'invalid_config'
+                        elif pcompat.is_reparse_or_symlink(sp):
+                            code = 'symlink_rejected'
+                        elif not sp.is_dir():
+                            code = 'missing'
+                        else:
+                            code = 'ok'
+                    except (OSError, ValueError):
+                        code = 'unreadable'
+                missing = missing or code != 'ok'
+                share_states.append({'name': str(share.get('name', ''))[:64], 'status': code})
+            if not shares:
+                checks.append(_preflight_item('shares', 'ok', 'shares_none'))
+            else:
+                checks.append(_preflight_item('shares', 'warn' if missing else 'ok', 'share_missing' if missing else 'shares_ok'))
+
+        if busy or active:
+            checks.append(_preflight_item('run_lock', 'warn', 'skipped_busy'))
+            checks.append(_preflight_item('vnc_port', 'warn', 'skipped_busy'))
+        else:
+            locked = dreg.is_vm_run_locked(vdir)
+            checks.append(_preflight_item('run_lock', 'fail' if locked else 'ok', 'run_lock_held' if locked else 'run_lock_free'))
+            port = entry.get('vnc_port')
+            free_port = type(port) is int and _probe_loopback_port_free(port)
+            checks.append(_preflight_item('vnc_port', 'ok' if free_port else 'fail', 'port_free' if free_port else 'port_in_use'))
+
+        clip_mode = dreg.resolve_clipboard_mode(entry)
+        if clip_mode == 'host_to_guest':
+            try:
+                src = (self.source_dir / 'debian_launcher.py').read_text(encoding='utf-8', errors='ignore')
+            except OSError:
+                src = ''
+            supported = _launcher_supports_capability(src, 'clipboard-mode')
+            checks.append(_preflight_item('launcher', 'ok' if supported else 'fail', 'launcher_ok' if supported else 'launcher_outdated'))
+            checks.append(_preflight_item('clipboard', 'ok', 'clipboard_host_to_guest'))
+        elif clip_mode == 'bidirectional':
+            warning = _rich_clipboard_warning()
+            if warning is not None:
+                checks.append(_preflight_item('clipboard', 'warn', 'rich_clipboard_detected', recommended_mode='host_to_guest'))
+            else:
+                checks.append(_preflight_item('clipboard', 'ok', 'clipboard_bidirectional'))
+        else:
+            checks.append(_preflight_item('clipboard', 'ok', 'clipboard_off'))
+
+        statuses = {c['status'] for c in checks}
+        overall = 'fail' if 'fail' in statuses else ('warn' if 'warn' in statuses else 'ok')
+        return {
+            'ok': True,
+            'vm': name,
+            'engine': artifacts.active_engine_name(),
+            'state': vm_state,
+            'busy': busy,
+            'overall': overall,
+            'checks': checks,
+            'shares': share_states,
+            'build_number': _safe_build_marker(bootstrap.BUILD_NUMBER),
+            'checked_at': _now_iso(),
+        }
 
     def _require_entry(self, name: str) -> dict:
         try:
@@ -1647,7 +2644,7 @@ class DebianController:
         return {'ok': True, 'message': '已安全回收孤儿虚拟机进程并清理临时运行目录'}
 
     def action(self, name: str, payload: dict) -> dict:
-        if type(payload) is not dict or set(payload) - {'action', 'confirm_name', 'network_mode', 'headless'}:
+        if type(payload) is not dict or set(payload) - {'action', 'confirm_name', 'network_mode', 'headless', 'check_rich_clipboard'}:
             raise DebianControllerError('操作请求格式错误')
         act = payload.get('action')
         if act not in ('start', 'shutdown', 'force-stop', 'recover', 'open-vnc', 'copy-vnc-password', 'reveal-vnc-password'):
@@ -1657,6 +2654,13 @@ class DebianController:
                 raise DebianControllerError('仅启动操作支持 headless 参数')
             if type(payload.get('headless')) is not bool:
                 raise DebianControllerError('headless 参数必须是布尔值')
+        if 'check_rich_clipboard' in payload:
+            if act != 'open-vnc':
+                raise DebianControllerError('仅打开桌面操作支持 check_rich_clipboard 参数')
+            if type(payload.get('check_rich_clipboard')) is not bool:
+                raise DebianControllerError('check_rich_clipboard 参数必须是布尔值')
+        # Opt-in so API callers that never asked for it never trigger a host clipboard probe.
+        check_rich_clipboard = payload.get('check_rich_clipboard') is True
         requested_headless = bool(payload.get('headless', False))
         if act == 'force-stop' and payload.get('confirm_name') != name:
             raise DebianControllerError('请在确认对话框中确认强制停止该虚拟机', 'confirmation_required', 400)
@@ -1758,11 +2762,21 @@ class DebianController:
                     password = dreg.read_vnc_password(self.state_dir, vm_id)
                 except dreg.DebianRegistryError as exc:
                     raise DebianControllerError(str(exc), exc.code, exc.status) from None
-                return {'ok': True, 'password': password}
+                reveal_result = {'ok': True, 'password': password}
+                reveal_mode = (
+                    _viewer_target_mode(status, entry) if vm_state in ('starting', 'running', 'stopping')
+                    else dreg.resolve_clipboard_mode(entry)
+                )
+                if reveal_mode != 'bidirectional':
+                    reveal_result['third_party_client_warning'] = THIRD_PARTY_VNC_WARNING
+                return reveal_result
 
         if result is not None:
             if emit_args is not None:
                 self._emit(*emit_args)
+            if act in ('shutdown', 'force-stop'):
+                # Windows: viewers of a stopping VM are closed by us, not left dangling (N5).
+                self._terminate_tracked_viewers(name)
             return result
 
         # Execute blocking actions outside self.lock, always clearing self.operations in finally.
@@ -1774,13 +2788,14 @@ class DebianController:
                 if start_mode == 'protected' and not gstatus['mihomo_ready']:
                     raise DebianControllerError('缺少已校验的 Linux ARM64 Mihomo 核心，请先在准备工具中下载校验', 'mihomo_missing', 409)
 
-                clip_enabled = entry.get('clipboard_enabled', True) is not False
+                clip_mode = dreg.resolve_clipboard_mode(entry)
                 self._spawn_launcher(
                     name,
                     vm_id,
                     start_mode,
                     vnc_port,
-                    clipboard_enabled=clip_enabled,
+                    clipboard_enabled=clip_mode != 'off',
+                    clipboard_mode=clip_mode,
                     headless=start_headless,
                 )
                 if start_headless:
@@ -1795,6 +2810,7 @@ class DebianController:
                 result = {'ok': True, 'message': msg, 'network_mode': start_mode, 'headless': start_headless}
             elif act == 'recover' or (act == 'force-stop' and vm_state == 'orphaned'):
                 result = self._recover_orphaned(vm_id, status)
+                self._terminate_tracked_viewers(name)
                 emit_args = (name, 'recover', '已安全回收孤儿虚拟机进程并清理临时目录')
             elif act == 'open-vnc':
                 self._verify_gvproxy_listening(vm_id, status, vnc_port)
@@ -1812,15 +2828,21 @@ class DebianController:
                     password = dreg.read_vnc_password(self.state_dir, vm_id)
                 except dreg.DebianRegistryError as exc:
                     raise DebianControllerError(str(exc), exc.code, exc.status) from None
-                clip_eff = _effective_clipboard(status, True)
-                eff_clip = clip_eff if clip_eff is not None else (entry.get('clipboard_enabled', True) is not False)
+                # Viewer argv is the trust boundary: min_strictness(runtime, config) (H3, B1).
+                target_mode = _viewer_target_mode(status, entry)
                 if pcompat.IS_WINDOWS:
-                    proc = _open_tigervnc(viewer, vnc_port, password, clipboard_enabled=eff_clip, state_dir=self.state_dir)
-                    self._record_viewer_proc(proc)
+                    # Different-mode viewers this controller launched for the VM are closed first (N5).
+                    self._terminate_tracked_viewers(name, keep=lambda m: m == target_mode)
+                    proc = _open_tigervnc(
+                        viewer, vnc_port, password,
+                        clipboard_enabled=target_mode != 'off', clipboard_mode=target_mode,
+                        state_dir=self.state_dir,
+                    )
+                    self._record_viewer_proc(proc, name, target_mode)
                     emit_args = (name, 'open-vnc', '已启动 TigerVNC 桌面连接')
                     result = {'ok': True, 'viewer': 'tigervnc', 'reused': False, 'message': '已启动 TigerVNC，正在连接桌面'}
                 else:
-                    expected_clip_mode = 'enabled' if eff_clip else 'disabled'
+                    expected_clip_mode = _VIEWER_MODE_BY_CLIPBOARD[target_mode]
                     existing_viewers = _find_tigervnc_viewers(viewer, vnc_port)
                     if existing_viewers is None:
                         raise DebianControllerError(
@@ -1873,13 +2895,24 @@ class DebianController:
                                         '旧的桌面窗口未能自动关闭，请先手动关闭旧的 TigerVNC 窗口后重试',
                                         'vnc_viewer_busy', 409,
                                     )
-                            if eff_clip:
+                            if target_mode == 'bidirectional':
                                 proc = _open_tigervnc(viewer, vnc_port, password)
-                            else:
+                            elif target_mode == 'off':
                                 proc = _open_tigervnc(viewer, vnc_port, password, clipboard_enabled=False)
-                            self._record_viewer_proc(proc)
+                            else:
+                                proc = _open_tigervnc(viewer, vnc_port, password, clipboard_mode='host_to_guest')
+                            self._record_viewer_proc(proc, name, target_mode)
                             emit_args = (name, 'open-vnc', '已启动 TigerVNC 桌面连接')
                             result = {'ok': True, 'viewer': 'tigervnc', 'reused': False, 'message': '已启动 TigerVNC，正在连接桌面'}
+                if result is not None:
+                    result['clipboard_mode'] = target_mode
+                    if target_mode != 'bidirectional':
+                        result['third_party_client_warning'] = THIRD_PARTY_VNC_WARNING
+                    if check_rich_clipboard and target_mode == 'bidirectional':
+                        # Outside self.lock; never blocks or fails the desktop launch (M7).
+                        warning = _rich_clipboard_warning()
+                        if warning is not None:
+                            result['rich_clipboard_warning'] = warning
             elif act == 'copy-vnc-password':
                 try:
                     password = dreg.read_vnc_password(self.state_dir, vm_id)
@@ -1891,6 +2924,12 @@ class DebianController:
                     raise DebianControllerError('无法写入系统剪贴板', 'clipboard_failed', 500) from None
                 shortcut = 'Ctrl+V' if pcompat.IS_WINDOWS else '⌘V'
                 result = {'ok': True, 'message': f'已将此虚拟机的 VNC 密码复制到剪贴板，在桌面连接窗口按 {shortcut} 粘贴即可'}
+                copy_mode = (
+                    _viewer_target_mode(status, entry) if vm_state in ('starting', 'running', 'stopping')
+                    else dreg.resolve_clipboard_mode(entry)
+                )
+                if copy_mode != 'bidirectional':
+                    result['third_party_client_warning'] = THIRD_PARTY_VNC_WARNING
         finally:
             with self.lock:
                 self.operations.pop(name, None)
@@ -1909,8 +2948,16 @@ class DebianController:
         vnc_port: int,
         *,
         clipboard_enabled: bool = True,
+        clipboard_mode: str | None = None,
         headless: bool = False,
     ) -> None:
+        if clipboard_mode is None:
+            desired_mode = 'bidirectional' if clipboard_enabled else 'off'
+        elif clipboard_mode in dreg.CLIPBOARD_MODES:
+            desired_mode = clipboard_mode
+        else:
+            raise DebianControllerError('剪贴板模式无效', 'invalid_clipboard_setting', 400)
+        clipboard_enabled = desired_mode != 'off'
         vdir = dreg.vm_dir(self.state_dir, vm_id)
         # Validate launcher and prepare log file BEFORE writing starting reservation!
         launcher = registry.safe_path(self.source_dir / 'debian_launcher.py', must_exist=True)
@@ -1924,9 +2971,44 @@ class DebianController:
             launcher_source = launcher.read_text(encoding='utf-8', errors='ignore')
         except OSError:
             launcher_source = ''
-        if headless and not re.search(r"^LAUNCHER_CAPABILITIES\s*=\s*\([^)]*'headless'", launcher_source, re.M):
+        if headless and not _launcher_supports_capability(launcher_source, 'headless'):
             raise DebianControllerError('当前内置启动器版本不支持无桌面后台运行模式', 'launcher_outdated', 409)
-        launcher_supports_no_clip = (not clipboard_enabled) and ('--no-clipboard' in launcher_source)
+        supports_mode_flag = _launcher_supports_capability(launcher_source, 'clipboard-mode')
+        supports_no_clip_flag = '--no-clipboard' in launcher_source
+        # N2 argument table. Headless: clipboard does not apply, legacy behaviour unchanged.
+        clip_args: list[str] = []
+        reserved_mode: str | None
+        reserved_enabled: bool | None
+        if headless:
+            if not clipboard_enabled and supports_no_clip_flag:
+                clip_args = ['--no-clipboard']
+            reserved_mode = None
+            reserved_enabled = None
+        elif supports_mode_flag:
+            clip_args = ['--clipboard-mode', desired_mode]
+            if desired_mode == 'off' and supports_no_clip_flag:
+                # Consistent with --clipboard-mode off; kept for parsers that only know the legacy flag.
+                clip_args.append('--no-clipboard')
+            reserved_mode = desired_mode
+            reserved_enabled = clipboard_enabled
+        elif desired_mode == 'host_to_guest':
+            # Fail closed: an older launcher would silently run the guest bidirectional.
+            raise DebianControllerError(
+                '当前内置启动器版本不支持「仅宿主→客机」剪贴板模式，已拒绝启动（不会退化为双向）；请升级或重新安装应用组件',
+                'launcher_outdated', 409,
+            )
+        elif desired_mode == 'off':
+            if supports_no_clip_flag:
+                clip_args = ['--no-clipboard']
+                reserved_mode = 'off'
+                reserved_enabled = False
+            else:
+                reserved_mode = None
+                reserved_enabled = None
+        else:
+            # Default-on omits the flag for backward compatibility with older launcher copies.
+            reserved_mode = 'bidirectional'
+            reserved_enabled = True
         status_reservation = {
             'version': 1,
             'vm_id': vm_id,
@@ -1934,7 +3016,8 @@ class DebianController:
             'network_mode': network_mode,
             'network_protected': True,
             'headless': bool(headless),
-            'clipboard_enabled': (None if headless else (bool(clipboard_enabled) if (clipboard_enabled or launcher_supports_no_clip) else None)),
+            'clipboard_mode': reserved_mode,
+            'clipboard_enabled': reserved_enabled,
             'launcher_pid': None,
             'vm_pid': None,
             'gvproxy_pid': None,
@@ -1954,9 +3037,7 @@ class DebianController:
         ]
         if headless:
             argv.append('--headless')
-        # Default-on omits flag for backward compatibility with older launcher copies; only explicit off passes --no-clipboard if supported.
-        if not clipboard_enabled and launcher_supports_no_clip:
-            argv.append('--no-clipboard')
+        argv.extend(clip_args)
         try:
             with logfile.open('x', encoding='utf-8') as log:
                 pcompat.harden_private_path(logfile, is_dir=False)
@@ -1983,3 +3064,8 @@ class DebianController:
             except (ValueError, OSError):
                 pass
             raise DebianControllerError('无法启动 Debian 虚拟机进程', 'spawn_failed', 500) from None
+        # Metadata only (H5 export / G04): which build last started this VM. Never blocks a launch.
+        try:
+            dreg.record_debian_started_build(self.state_dir, name, bootstrap.BUILD_NUMBER)
+        except Exception:  # noqa: BLE001 - best effort
+            pass

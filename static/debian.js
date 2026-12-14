@@ -54,9 +54,97 @@
     debian_download_failed: 'Debian 13 系统镜像下载失败。请点「重新准备」，尝试切换国内镜像源（如中科大/南大）或填写代理端口后重试。',
     debian_disk_write_failed: '写入本地磁盘缓存失败，请检查本机剩余磁盘空间后重试。',
     headless_mode_no_desktop: '该虚拟机当前以无桌面后台模式运行，未启动图形桌面，无法打开桌面或查看 VNC 密码。',
-    launcher_outdated: '当前内置启动器版本不支持无桌面后台运行模式，请升级或重新安装应用组件后再试。',
+    launcher_outdated: '当前内置启动器版本过旧，不支持所选的运行方式（无桌面后台模式或「仅宿主→客机」剪贴板）。请升级或重新安装应用组件；也可以先把剪贴板改为「关闭」或「双向」再启动。',
     insufficient_disk_space: '本地磁盘可用空间不足，无法继续下载或构建；可清理旧下载缓存或释放磁盘空间后重试。',
     build_in_progress: '已有母镜像准备或构建任务正在执行，请等待完成后再清理缓存。',
+    rollback_target_invalid: '上一代系统模板没有通过完整性校验，未执行回退，当前模板保持不变。可在「高级 → 升级前检查」里查看原因。',
+    invalid_export_dir: '导出位置不可用：不能是符号链接，也不能放在应用的私有数据目录里。',
+    invalid_clipboard_setting: '剪贴板模式无效，请从「关闭 / 仅宿主→客机 / 双向」中选择。',
+  };
+
+  // PLAN_011: clipboard modes, strictest first. 'host_to_guest' = host may paste into the guest,
+  // guest content never reaches the host clipboard (enforced by the host viewer and the guest).
+  const CLIPBOARD_MODES = ['off', 'host_to_guest', 'bidirectional'];
+  const CLIPBOARD_MODE_LABELS = {
+    off: '关闭',
+    host_to_guest: '仅宿主→客机',
+    bidirectional: '双向',
+  };
+  const CLIPBOARD_SET_LABELS = {
+    off: '已设为关闭',
+    host_to_guest: '已设为仅宿主→客机',
+    bidirectional: '已设为开启',
+  };
+
+  // Rollback blockers from debian_artifacts.validate_rollback_target (reason codes only).
+  const ROLLBACK_BLOCKERS = {
+    no_previous_generation: '没有可回退的上一代模板（首次准备或旧版目录布局）',
+    current_pointer_invalid: '当前模板记录异常',
+    current_pointer_changed: '检查期间模板发生了变化，请重新检查',
+    target_quarantined: '上一代模板此前已被回退隔离，不能再次使用',
+    target_unsafe_path: '上一代模板路径不安全（含链接）',
+    target_missing: '上一代模板文件已不存在',
+    template_unreadable: '上一代模板描述文件不可读',
+    template_generation_mismatch: '上一代模板描述与目录不一致',
+    template_os_mismatch: '上一代模板的系统类型不符',
+    template_disk_format_mismatch: '上一代模板磁盘格式与当前引擎不符',
+    template_schema_unsupported: '上一代模板格式版本不受当前应用支持',
+    launcher_compat_unsupported: '上一代模板需要更新版本的启动器',
+    efi_digest_missing: '上一代模板缺少启动变量校验值',
+    efi_missing: '上一代模板的启动变量文件缺失',
+    efi_digest_mismatch: '上一代模板的启动变量文件校验不一致',
+    disk_missing: '上一代模板的磁盘文件缺失',
+    disk_size_mismatch: '上一代模板的磁盘大小与记录不符',
+    disk_too_small: '上一代模板的磁盘文件过小',
+    qemu_missing: '缺少磁盘校验工具 qemu-img',
+    qcow2_invalid: '上一代模板的磁盘镜像校验未通过',
+    rollback_check_failed: '回退检查未能完成',
+  };
+
+  // Warning codes from debian_artifacts.debian_upgrade_preflight.
+  const UPGRADE_WARNINGS = {
+    golden_not_ready: '系统模板还没准备好',
+    template_incompatible: '当前系统模板与本版本不兼容，建议重新准备运行环境',
+    disk_space_tight: '磁盘空间偏紧，重新准备时可能不够用',
+    insufficient_disk_space: '磁盘可用空间不足，暂时无法重新准备',
+    disk_check_failed: '磁盘空间检查未能完成',
+    build_in_progress: '已有准备或构建任务正在进行',
+    prune_skipped_stale_staging: '有未完成的新建残留目录，旧模板暂不清理',
+    vms_running: '有电脑正在运行或忙碌；回退和重新准备都不会改动它们已有的磁盘',
+    qemu_img_missing: '缺少 qemu-img 磁盘工具',
+    helper_missing: '虚拟机引擎未就绪',
+  };
+
+  // Check ids from DebianController.preflight_vm; messages themselves come from the server's
+  // static table and are only ever rendered with textContent.
+  const PREFLIGHT_LABELS = {
+    vm_state: '运行状态',
+    disk_space: '磁盘空间',
+    vm_disk: '虚拟磁盘',
+    disk_image: '磁盘镜像',
+    backing: '模板磁盘',
+    efi_vars: '启动变量',
+    engine: '虚拟机引擎',
+    gvproxy: '网络组件',
+    golden: '系统模板',
+    helper_signature: '引擎签名',
+    vpn: '代理组件',
+    viewer: '桌面查看器',
+    shares: '共享文件夹',
+    run_lock: '运行锁',
+    vnc_port: '桌面端口',
+    launcher: '启动器',
+    clipboard: '剪贴板',
+  };
+  const PREFLIGHT_STATUS_LABELS = { ok: '通过', warn: '注意', fail: '未通过' };
+  const SHARE_STATUS_LABELS = {
+    ok: '正常',
+    disabled: '已停用',
+    invalid_config: '配置无效',
+    symlink_rejected: '是符号链接，已拒绝',
+    missing: '文件夹不见了',
+    unreadable: '无法读取',
+    not_directory: '不是文件夹',
   };
 
   const BUILD_PROXY_STORAGE_KEY = 'gold-debian-build-proxy-port';
@@ -1030,22 +1118,319 @@
           render();
         }, 60000));
         render();
+        if (typeof res.third_party_client_warning === 'string' && res.third_party_client_warning) {
+          showNotice(res.third_party_client_warning);
+        }
       }
     }, vm);
   }
 
   function handleCopyPassword(vm) {
     return withBusy(async () => {
-      await act(vm, 'copy-vnc-password');
+      const res = await act(vm, 'copy-vnc-password');
       showNotice('登录密码已复制');
+      if (typeof res?.third_party_client_warning === 'string' && res.third_party_client_warning) {
+        showNotice(res.third_party_client_warning);
+      }
     }, vm);
+  }
+
+  // Rich-clipboard snapshot warnings, per VM, until dismissed (never re-probed on poll).
+  const richWarnings = new Map();
+
+  function rememberRichWarning(name, warning) {
+    if (!warning || typeof warning !== 'object' || warning.code !== 'rich_clipboard_detected') return;
+    richWarnings.set(name, typeof warning.message === 'string' && warning.message
+      ? warning.message
+      : '当前瞬时快照提示：宿主机剪贴板里有富格式内容。双向模式下客机可以读取这些内容；需要持续保护请使用「仅宿主→客机」。');
   }
 
   function handleOpenDesktop(vm) {
     return withBusy(async () => {
-      const result = await act(vm, 'open-vnc');
+      const result = await act(vm, 'open-vnc', { check_rich_clipboard: true });
       showNotice(result.message);
+      rememberRichWarning(vm.name, result.rich_clipboard_warning);
     }, vm);
+  }
+
+  function clipModeOf(vm) {
+    if (typeof vm.clipboard_mode === 'string' && CLIPBOARD_MODES.includes(vm.clipboard_mode)) return vm.clipboard_mode;
+    return vm.clipboard_enabled === false ? 'off' : 'bidirectional';
+  }
+
+  async function submitClipboardMode(vm, mode) {
+    const res = await req(`/api/debian/vms/${encodeURIComponent(vm.name)}/clipboard`, 'POST', { mode });
+    if (mode !== 'bidirectional') richWarnings.delete(vm.name);
+    rememberRichWarning(vm.name, res.rich_clipboard_warning);
+    showNotice(res.message || `剪贴板模式已改为「${CLIPBOARD_MODE_LABELS[mode]}」`);
+    return res;
+  }
+
+  function openClipboardModeModal(vm) {
+    const current = clipModeOf(vm);
+    const windowsNote = isWindowsHost()
+      ? '在 Windows 上收紧模式时，本 App 打开的旧桌面窗口会被自动关闭，重新「打开桌面」即按新模式连接。'
+      : '收紧模式后，重新「打开桌面」时宿主机查看器立即按新模式连接。';
+    openModal({
+      title: `「${vm.name}」的剪贴板模式`,
+      description: `「仅宿主→客机」：可以把宿主机复制的内容粘贴进这台电脑，但这台电脑里复制的内容不会回写宿主机。「双向」：客机可以读写宿主机剪贴板。运行中的电脑客机侧需重启后生效。${windowsNote}只有本 App 的「打开桌面」遵守这里的模式，第三方 VNC 客户端不受单向剪贴板保护。`,
+      fields: [{
+        name: 'mode',
+        label: '剪贴板模式',
+        type: 'select',
+        value: current,
+        options: CLIPBOARD_MODES.map((m) => ({ value: m, label: m === current ? `${CLIPBOARD_MODE_LABELS[m]}（当前）` : CLIPBOARD_MODE_LABELS[m] })),
+      }],
+      submitLabel: '保存',
+      onSubmit: async (v) => {
+        const mode = CLIPBOARD_MODES.includes(v.mode) ? v.mode : current;
+        if (mode === current) return;
+        await submitClipboardMode(vm, mode);
+        await refresh(true);
+      },
+    });
+  }
+
+  function handleAdoptHostToGuest(vm) {
+    return withBusy(async () => {
+      await submitClipboardMode(vm, 'host_to_guest');
+    }, vm);
+  }
+
+  function dismissRichWarning(vm) {
+    richWarnings.delete(vm.name);
+    render(true);
+  }
+
+  // ---------- G02: read-only preflight drawer ----------
+
+  function preflightRow(status, label, message) {
+    const st = Object.hasOwn(PREFLIGHT_STATUS_LABELS, status) ? status : 'warn';
+    const li = el('li', `debian-preflight-item is-${st}`);
+    li.append(
+      el('span', `preflight-chip ${st}`, PREFLIGHT_STATUS_LABELS[st]),
+      el('strong', 'debian-preflight-label', label),
+      el('span', 'debian-preflight-message', message || ''),
+    );
+    return li;
+  }
+
+  function renderVmPreflight(box, res) {
+    box.replaceChildren();
+    const overall = Object.hasOwn(PREFLIGHT_STATUS_LABELS, res?.overall) ? res.overall : 'warn';
+    const headline = {
+      ok: '全部通过，可以放心启动。',
+      warn: '有需要留意的项目，一般不影响启动。',
+      fail: '有未通过的项目，直接启动很可能失败。',
+    }[overall];
+    box.append(el('p', `debian-preflight-summary is-${overall}`, headline));
+    if (res?.busy) box.append(el('p', 'modal-description', '这台电脑正在执行其他操作，运行锁与端口检查已跳过。'));
+    const list = el('ul', 'debian-preflight-list');
+    for (const c of (Array.isArray(res?.checks) ? res.checks : [])) {
+      const label = typeof c?.id === 'string' && Object.hasOwn(PREFLIGHT_LABELS, c.id) ? PREFLIGHT_LABELS[c.id] : '其他检查';
+      list.append(preflightRow(c?.status, label, typeof c?.message === 'string' ? c.message : ''));
+    }
+    box.append(list);
+    const shares = Array.isArray(res?.shares) ? res.shares : [];
+    if (shares.length) {
+      box.append(el('p', 'debian-preflight-subtitle', '共享文件夹'));
+      const sl = el('ul', 'debian-preflight-list');
+      for (const s of shares) {
+        const code = typeof s?.status === 'string' && Object.hasOwn(SHARE_STATUS_LABELS, s.status) ? s.status : 'unreadable';
+        const status = code === 'ok' ? 'ok' : (code === 'disabled' ? 'ok' : 'warn');
+        sl.append(preflightRow(status, String(s?.name || '（未命名）'), SHARE_STATUS_LABELS[code]));
+      }
+      box.append(sl);
+    }
+    const stamp = [
+      Number.isInteger(res?.build_number) ? `构建 ${res.build_number}` : '',
+      typeof res?.checked_at === 'string' ? `检查于 ${res.checked_at.replace('T', ' ').slice(0, 19)}` : '',
+    ].filter(Boolean).join(' · ');
+    if (stamp) box.append(el('p', 'debian-menu-status muted', stamp));
+  }
+
+  function openPreflightDrawer(title, description, load, paint, extraButtons = []) {
+    const { dialog, form, close } = buildDialogShell(title, description);
+    dialog.className += ' debian-preflight-drawer';
+    const box = el('div', 'debian-preflight');
+    box.setAttribute('aria-live', 'polite');
+    box.append(el('p', 'modal-description', '正在检查（只读，不会改动任何文件）…'));
+    form.append(box);
+    const footer = el('div', 'modal-footer');
+    const closeBtn = el('button', 'button button-secondary', '关闭');
+    closeBtn.type = 'button';
+    closeBtn.addEventListener('click', close);
+    const againBtn = el('button', 'button button-secondary', '重新检查');
+    againBtn.type = 'button';
+    footer.append(closeBtn, againBtn);
+    const extras = extraButtons.map((spec) => {
+      const b = el('button', `button ${spec.danger ? 'button-danger' : 'button-primary'}`, spec.label);
+      b.type = 'button';
+      b.hidden = true;
+      b.addEventListener('click', () => {
+        const res = b.preflightResult;
+        close();
+        spec.onClick(res);
+      });
+      footer.append(b);
+      return { spec, b };
+    });
+    form.append(footer);
+    form.addEventListener('submit', (ev) => ev.preventDefault());
+    let seq = 0;
+    const run = async () => {
+      const mine = ++seq;
+      againBtn.disabled = true;
+      try {
+        const res = await load();
+        if (mine !== seq) return;
+        paint(box, res);
+        for (const { spec, b } of extras) {
+          b.preflightResult = res;
+          b.hidden = !spec.visible(res);
+        }
+      } catch (err) {
+        if (mine !== seq) return;
+        box.replaceChildren(el('p', 'form-error', err?.message || '检查失败'));
+      } finally {
+        if (mine === seq) againBtn.disabled = false;
+      }
+    };
+    againBtn.addEventListener('click', run);
+    dialog.showModal();
+    run();
+    return { dialog, close };
+  }
+
+  function handlePreflight(vm) {
+    openPreflightDrawer(
+      `「${vm.name}」运行前自检`,
+      '只读检查磁盘、引擎、网络组件、共享文件夹和端口等项目，不会启动或修改这台电脑。',
+      () => req(`/api/debian/vms/${encodeURIComponent(vm.name)}/preflight`, 'GET', undefined, { timeoutMs: 60000 }),
+      renderVmPreflight,
+    );
+  }
+
+  // ---------- G04: read-only fault manifest export ----------
+
+  function handleExportUserData(vm) {
+    openModal({
+      title: `导出「${vm.name}」的故障清单`,
+      description: '只读导出：只包含配置元数据、共享文件夹的名称与文件数量、脱敏后的串口日志尾部；不包含任何文件内容、密码或代理节点信息。文件保存到「下载 / GoldVM-Exports」，最多保留最近 20 份。',
+      submitLabel: '导出',
+      onSubmit: async () => {
+        const res = await req(`/api/debian/vms/${encodeURIComponent(vm.name)}/export-user-data`, 'POST', { reveal: true }, { timeoutMs: 60000 });
+        showNotice(res.revealed
+          ? (res.message || '故障清单已导出')
+          : `${res.message || '故障清单已导出'}（文件在「下载」文件夹的 GoldVM-Exports 里）`);
+      },
+    });
+  }
+
+  // ---------- G04: upgrade preflight and golden template rollback ----------
+
+  function upgradeLine(box, label, value, warn = false) {
+    const p = el('p', `debian-card-line${warn ? ' is-warn' : ''}`);
+    p.append(el('span', 'debian-line-label', label), el('span', '', value));
+    box.append(p);
+  }
+
+  function rollbackBlockerText(reason) {
+    return typeof reason === 'string' && Object.hasOwn(ROLLBACK_BLOCKERS, reason) ? ROLLBACK_BLOCKERS[reason] : '上一代模板不可用';
+  }
+
+  function renderUpgradePreflight(box, res) {
+    box.replaceChildren();
+    const gen = typeof res?.current_generation === 'string' ? res.current_generation : '';
+    upgradeLine(box, '当前模板', gen ? `第 ${gen} 代` : (res?.legacy_layout ? '旧版目录布局（不支持回退）' : '尚未准备'));
+    if (Number.isInteger(res?.build_number)) upgradeLine(box, '应用构建', String(res.build_number));
+    if (res?.template_compatible === true) upgradeLine(box, '兼容性', '与本版本兼容');
+    else if (res?.template_compatible === false) upgradeLine(box, '兼容性', '与本版本不兼容，建议重新准备运行环境', true);
+    if (res?.can_rollback) {
+      const t = res.rollback_target || {};
+      const build = Number.isInteger(t.build_number) ? ` · 构建 ${t.build_number}` : '';
+      upgradeLine(box, '可回退到', `${typeof t.generation === 'string' ? `第 ${t.generation} 代` : '上一代模板'}${build}`);
+    } else {
+      upgradeLine(box, '回退', `暂不可用：${rollbackBlockerText(res?.rollback_blocker)}`);
+    }
+    const d = res?.disk || {};
+    if (d.ok === false) upgradeLine(box, '磁盘', d.error_code === 'insufficient_disk_space' ? '可用空间不足' : '检查未完成', true);
+    else if (Number.isFinite(Number(d.available_bytes))) upgradeLine(box, '磁盘', `可用 ${gib(Number(d.available_bytes) / (1024 * 1024))}`, Boolean(d.warning));
+    const running = Array.isArray(res?.running_vms) ? res.running_vms : [];
+    if (running.length) upgradeLine(box, '运行中', `${running.length} 台：${running.slice(0, 8).join('、')}${running.length > 8 ? ' …' : ''}`);
+    if (res?.golden_operation_busy) upgradeLine(box, '任务', '已有准备、构建或回退任务正在进行', true);
+    const warnings = (Array.isArray(res?.warnings) ? res.warnings : []).filter((w) => typeof w === 'string' && Object.hasOwn(UPGRADE_WARNINGS, w));
+    if (warnings.length) {
+      const ul = el('ul', 'debian-preflight-list');
+      for (const w of warnings) ul.append(preflightRow('warn', '提示', UPGRADE_WARNINGS[w]));
+      box.append(ul);
+    } else {
+      box.append(el('p', 'debian-preflight-summary is-ok', '没有发现影响升级或重新准备的问题。'));
+    }
+  }
+
+  function loadUpgradePreflight() {
+    return req('/api/debian/upgrade/preflight', 'GET', undefined, { timeoutMs: 60000 });
+  }
+
+  function handleUpgradePreflight() {
+    openPreflightDrawer(
+      '升级前检查',
+      '只读检查系统模板兼容性、可否回退、磁盘空间和运行中的电脑，不会改动任何文件。',
+      loadUpgradePreflight,
+      renderUpgradePreflight,
+      [{
+        label: '回退到上一代系统模板…',
+        danger: true,
+        visible: (res) => Boolean(res?.can_rollback) && !res?.golden_operation_busy && !res?.build_in_progress,
+        onClick: (res) => confirmRollbackGolden(res),
+      }],
+    );
+  }
+
+  function confirmRollbackGolden(pre) {
+    const t = pre?.rollback_target || {};
+    const target = typeof t.generation === 'string' ? `第 ${t.generation} 代` : '上一代';
+    const build = Number.isInteger(t.build_number) ? `（构建 ${t.build_number}）` : '';
+    const running = Array.isArray(pre?.running_vms) ? pre.running_vms.length : 0;
+    openModal({
+      title: '回退到上一代系统模板？',
+      description: `系统模板将切回${target}${build}。当前这一代会被隔离，之后不会再被回退选中。已经建好的电脑各有独立磁盘，不受影响${running ? `（正在运行的 ${running} 台也不会被打断）` : ''}；之后新建的电脑使用回退后的模板。`,
+      submitLabel: '确认回退',
+      danger: true,
+      onSubmit: async () => {
+        let res;
+        try {
+          res = await req('/api/debian/golden/rollback', 'POST', {}, { timeoutMs: 180000 });
+        } catch (err) {
+          if (err?.details && typeof err.details.reason === 'string') {
+            throw new Error(`未执行回退：${rollbackBlockerText(err.details.reason)}。当前模板保持不变。`);
+          }
+          throw err;
+        }
+        showNotice(res.message || '已回退到上一代系统模板');
+        await refresh(true);
+      },
+    });
+  }
+
+  async function handleRollbackGolden() {
+    let pre = null;
+    try {
+      pre = await loadUpgradePreflight();
+    } catch (err) {
+      showNotice(err?.message || '无法读取升级前检查结果', true);
+      return;
+    }
+    if (pre?.golden_operation_busy || pre?.build_in_progress) {
+      showNotice('已有准备、构建或回退任务正在进行，请稍后再试。', true);
+      return;
+    }
+    if (!pre?.can_rollback) {
+      showNotice(`暂不能回退：${rollbackBlockerText(pre?.rollback_blocker)}`, true);
+      return;
+    }
+    confirmRollbackGolden(pre);
   }
 
   function handleShutdown(vm) {
@@ -2011,6 +2396,47 @@
     return line;
   }
 
+  // Card clipboard summary. clipboard_mode_effective (new launchers) wins over the legacy
+  // on/off clipboard_effective; a tightened mode is already enforced by the host viewer.
+  function clipTextFor(vm) {
+    if (vm.clipboard_applicable === false) return '剪贴板：无桌面后台模式未启用';
+    const mode = clipModeOf(vm);
+    const clipOn = mode !== 'off';
+    const running = vm.state === 'running';
+    const setLabel = CLIPBOARD_SET_LABELS[mode];
+    const effMode = CLIPBOARD_MODES.includes(vm.clipboard_mode_effective) ? vm.clipboard_mode_effective : null;
+    const eff = vm.clipboard_effective;
+    if (running && effMode === null && (eff === null || eff === undefined)) {
+      return `剪贴板：${setLabel}（本次启动状态未知，重启后生效）`;
+    }
+    if (running && effMode !== null && effMode !== mode) {
+      return CLIPBOARD_MODES.indexOf(mode) < CLIPBOARD_MODES.indexOf(effMode)
+        ? `剪贴板：${setLabel}（重新打开桌面即按新模式连接，客机侧重启后生效）`
+        : `剪贴板：${setLabel}（重启后生效）`;
+    }
+    if (running && effMode === null && eff !== clipOn) return `剪贴板：${setLabel}（重启后生效）`;
+    if (running && !clipOn && vm.clipboard_guest_enforced === false) return '剪贴板：已关闭（客机侧未能强制，仅宿主机查看器拦截）';
+    if (running && !clipOn && vm.clipboard_guest_enforced === null) return '剪贴板：已关闭（客机侧强制状态未知，由宿主机查看器拦截）';
+    if (mode === 'host_to_guest') return '剪贴板：仅宿主→客机（可粘贴进客机，客机内容不会回写宿主机）';
+    return clipOn ? '剪贴板：已开启（客机可读写宿主机剪贴板）' : '剪贴板：已关闭';
+  }
+
+  function richWarningLine(vm) {
+    const msg = richWarnings.get(vm.name);
+    if (!msg) return null;
+    const line = el('p', 'debian-card-line is-warn debian-rich-warning');
+    line.setAttribute('role', 'status');
+    line.append(el('span', '', msg));
+    if (clipModeOf(vm) === 'bidirectional' && vm.state !== 'unknown' && vm.state !== 'orphaned') {
+      line.append(btn('改为仅宿主→客机', 'text-button', () => handleAdoptHostToGuest(latestVM(vm)), {
+        disabled: busy || Boolean(pollError),
+        key: vk(vm.name, 'rich-adopt'),
+      }));
+    }
+    line.append(btn('知道了', 'text-button', () => dismissRichWarning(vm), { key: vk(vm.name, 'rich-dismiss') }));
+    return line;
+  }
+
   function sharesLine(vm) {
     const shares = Array.isArray(vm.shares) ? vm.shares : [];
     if (!shares.length) return null;
@@ -2061,6 +2487,8 @@
     const nextEnabled = vm.clipboard_enabled === false;
     return withBusy(async () => {
       const res = await req(`/api/debian/vms/${encodeURIComponent(vm.name)}/clipboard`, 'POST', { enabled: nextEnabled });
+      if (!nextEnabled) richWarnings.delete(vm.name);
+      rememberRichWarning(vm.name, res.rich_clipboard_warning);
       showNotice(res.message || (nextEnabled ? '已开启双向剪贴板（开机自启）' : '已关闭双向剪贴板'));
     }, vm);
   }
@@ -2075,6 +2503,8 @@
       label: clipOn ? '关闭剪贴板同步' : '开启剪贴板同步',
       onClick: () => handleToggleClipboard(latestVM(vm)),
     };
+    const clipModeItem = { label: '剪贴板模式…', onClick: () => openClipboardModeModal(latestVM(vm)) };
+    const preflightItem = { label: '运行前自检', onClick: () => handlePreflight(latestVM(vm)) };
     const inReservation = isStartingReservation(vm);
     const forceItem = {
       label: '强制停止',
@@ -2091,6 +2521,9 @@
         { label: vm.vpn_configured ? '更换代理节点' : '设置代理节点', onClick: () => openBindVPNModal(latestVM(vm)) },
         shareItem,
         clipItem,
+        clipModeItem,
+        preflightItem,
+        { label: '导出故障清单', onClick: () => handleExportUserData(latestVM(vm)) },
         { label: '删除', danger: true, onClick: () => handleDelete(latestVM(vm)) },
       ]));
     } else if (vm.state === 'running') {
@@ -2103,6 +2536,8 @@
       row.append(menuFor(vm, [
         shareItem,
         clipItem,
+        clipModeItem,
+        preflightItem,
         forceItem,
       ]));
     } else if (vm.state === 'starting' || vm.state === 'stopping') {
@@ -2115,12 +2550,13 @@
       row.append(btn('强制停止残留进程', 'button button-danger', () => handleRecover(latestVM(vm)), { disabled: dis, key: k('primary') }));
       row.append(menuFor(vm, [
         { label: '复制错误信息', onClick: () => handleCopyError(latestVM(vm)) },
+        preflightItem,
         shareItem,
       ]));
     } else {
       // 'unknown': the backend refuses start, delete and force-stop in this state.
       row.append(btn('复制错误信息', 'button button-primary', () => handleCopyError(latestVM(vm)), { key: k('primary') }));
-      row.append(menuFor(vm, [shareItem]));
+      row.append(menuFor(vm, [preflightItem, shareItem]));
     }
     return row;
   }
@@ -2133,6 +2569,7 @@
       vm.name, vm.state, Boolean(vm.vnc_ready), Boolean(vm.headless_effective), Boolean(vm.headless_ready), vm.cpu, vm.memory_gib, gib(vm.allocated_mib),
       Boolean(vm.vpn_configured), vm.network?.runtime_mode || null,
       vm.clipboard_enabled !== false, vm.clipboard_applicable !== false, vm.clipboard_effective ?? null, vm.clipboard_guest_enforced ?? null,
+      vm.clipboard_mode ?? null, vm.clipboard_mode_effective ?? null, richWarnings.get(vm.name) || '',
       Boolean(vm.stale_helper_binary),
       shares.map((s) => [s.id || null, s.name, s.path, Boolean(s.read_only), s.enabled !== false, Boolean(s.invalid)]),
       vm.last_error || null,
@@ -2153,21 +2590,10 @@
     head.append(titleWrap, chipFor(vm));
     card.append(head);
 
-    const clipOn = vm.clipboard_enabled !== false;
-    const eff = vm.clipboard_effective;
-    const running = vm.state === 'running';
-    const clipText = vm.clipboard_applicable === false
-      ? '剪贴板：无桌面后台模式未启用'
-      : (running && (eff === null || eff === undefined)
-        ? `剪贴板：${clipOn ? '已设为开启' : '已设为关闭'}（本次启动状态未知，重启后生效）`
-        : running && eff !== clipOn
-          ? `剪贴板：${clipOn ? '已设为开启' : '已设为关闭'}（重启后生效）`
-          : running && !clipOn && vm.clipboard_guest_enforced === false
-            ? '剪贴板：已关闭（客机侧未能强制，仅宿主机查看器拦截）'
-            : running && !clipOn && vm.clipboard_guest_enforced === null
-              ? '剪贴板：已关闭（客机侧强制状态未知，由宿主机查看器拦截）'
-              : (clipOn ? '剪贴板：已开启（客机可读写宿主机剪贴板）' : '剪贴板：已关闭'));
+    const clipText = clipTextFor(vm);
     card.append(el('p', 'debian-card-facts', `${vm.cpu} 核 · ${vm.memory_gib} GiB 内存 · 已用 ${gib(vm.allocated_mib)} · ${clipText}`));
+    const rw = richWarningLine(vm);
+    if (rw) card.append(rw);
     card.append(networkLine(vm));
     const pl = passwordLine(vm);
     if (pl) card.append(pl);
@@ -2313,6 +2739,8 @@
       ['导入已有的系统模板', handleImportGolden],
       ['检查运行环境', handlePrepareTools],
       ['清理下载缓存…', handleClearDownloadCache],
+      ['升级前检查', handleUpgradePreflight],
+      ['回退到上一代系统模板…', handleRollbackGolden],
       ['导出诊断日志', () => window.GoldDiagnostics?.openDialog?.()],
     );
     for (const [label, fn] of items) {

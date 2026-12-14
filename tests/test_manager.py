@@ -1136,6 +1136,31 @@ class FakeController:
         self.calls.append(('debian-clear-cache', value))
         return {'ok': True, 'dry_run': False, 'part_files_count': 1, 'stale_dirs_count': 0, 'total_reclaimable_bytes': 4096, 'cleared_bytes': 4096}
 
+    # PLAN_011 Wave-2 routes.
+    def clipboard_guard_status(self):
+        self.calls.append(('clipboard-guard',))
+        return {'ok': True, 'protected_rich': False, 'categories': [], 'recommended_mode': 'ok', 'probe_status': 'ok', 'snapshot': True}
+
+    def debian_upgrade_preflight(self):
+        self.calls.append(('upgrade-preflight',))
+        return {'ok': True, 'can_rollback': False, 'rollback_blocker': 'no_previous_generation', 'warnings': []}
+
+    def debian_golden_rollback(self, value):
+        self.calls.append(('golden-rollback', value))
+        return {'ok': True, 'generation': 'g1', 'message': 'rolled back'}
+
+    def debian_preflight(self, vm):
+        self.calls.append(('debian-preflight', vm))
+        return {'ok': True, 'vm': vm, 'overall': 'ok', 'checks': []}
+
+    def debian_export_user_data(self, vm, value):
+        self.calls.append(('debian-export', vm, value))
+        return {'ok': True, 'filename': 'GoldVM-UserData-0123abcd-20261213-000000-ab12.json'}
+
+    def tart_preflight(self, vm):
+        self.calls.append(('tart-preflight', vm))
+        return {'ok': True, 'vm': vm, 'engine': 'tart', 'overall': 'ok', 'checks': []}
+
 
 class HTTPSecurityTests(unittest.TestCase):
     @classmethod
@@ -1756,6 +1781,125 @@ class TestPlan005SymlinkAndLegacyCards(unittest.TestCase):
                 (self.state / 'config.json').write_text('{bad json', encoding='utf-8')
                 st_err = ctrl.state()
                 self.assertEqual(sorted(v['name'] for v in st_err['vms']), ['gold', 'gold-backup', 'gold-fresh'])
+
+
+class Plan011ManagerRouteTests(unittest.TestCase):
+    """PLAN_011 Wave-2: build handshake, clipboard guard, upgrade preflight, rollback, export and preflight routes."""
+
+    TOKEN = 'unit-test-token-not-a-secret'
+
+    @classmethod
+    def setUpClass(cls):
+        cls.fake = FakeController()
+        cls.server = m.AppServer(('127.0.0.1', 0), cls.fake, cls.TOKEN, 'unit-test-instance')
+        cls.thread = threading.Thread(target=cls.server.serve_forever, kwargs={'poll_interval': .02}, daemon=True)
+        cls.thread.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+        cls.thread.join(timeout=3)
+
+    def setUp(self):
+        self.fake.calls.clear()
+        self.port = self.server.server_address[1]
+        self.origin = 'http://127.0.0.1:' + str(self.port)
+
+    def request(self, path, method='GET', value=None, auth=True):
+        conn = http.client.HTTPConnection('127.0.0.1', self.port, timeout=3)
+        self.addCleanup(conn.close)
+        body = json.dumps(value).encode() if value is not None else None
+        fields = {'Host': '127.0.0.1:' + str(self.port), 'Connection': 'close'}
+        if auth:
+            fields['Authorization'] = 'Bearer ' + self.TOKEN
+        if method == 'POST':
+            fields.update({'Origin': self.origin, 'Content-Type': 'application/json'})
+        conn.request(method, path, body=body, headers=fields)
+        response = conn.getresponse()
+        raw = response.read()
+        return response.status, json.loads(raw)
+
+    def test_build_number_constants_and_health_handshake(self):
+        import bootstrap
+        self.assertEqual(m.BUILD_NUMBER, bootstrap.BUILD_NUMBER)
+        self.assertEqual(m.VERSION_BUILD_LABEL, f'v{m.VERSION} · 构建 {m.BUILD_NUMBER}')
+        status, result = self.request('/api/health', auth=False)
+        self.assertEqual(status, 200)
+        self.assertEqual(result['build_number'], m.BUILD_NUMBER)
+        self.assertEqual(self.fake.calls, [])
+
+    def test_state_builders_publish_build_fields(self):
+        src = (ROOT / 'manager.py').read_text(encoding='utf-8')
+        start = src.index('    def state(self):')
+        body = src[start:src.index('\n    def ', start + 10)]
+        # Both the Windows and the macOS branch of Controller.state() expose the handshake fields.
+        self.assertEqual(body.count("'version_build_label': VERSION_BUILD_LABEL"), 2)
+        self.assertEqual(body.count("'build_number': BUILD_NUMBER}"), 2)
+
+    def test_clipboard_guard_and_upgrade_preflight_routes_require_auth(self):
+        for path, call in (('/api/clipboard/guard', ('clipboard-guard',)), ('/api/debian/upgrade/preflight', ('upgrade-preflight',))):
+            with self.subTest(path=path):
+                status, result = self.request(path, auth=False)
+                self.assertEqual((status, result['code']), (401, 'unauthorized'))
+                status, result = self.request(path)
+                self.assertEqual(status, 200)
+                self.assertTrue(result['ok'])
+                self.assertEqual(self.fake.calls[-1], call)
+
+    def test_clipboard_guard_status_is_content_free_and_never_raises(self):
+        with patch.object(m.clipboard_guard, 'inspect_host_clipboard', return_value={
+            'protected_rich': True, 'categories': ['excel_spreadsheet', 'not-a-category'], 'probe_status': 'ok',
+            'formats': ['secret clipboard text'],
+        }):
+            res = m.Controller.clipboard_guard_status(SimpleNamespace())
+        self.assertEqual(res['recommended_mode'], 'host_to_guest')
+        self.assertIs(res['snapshot'], True)
+        self.assertNotIn('not-a-category', res['categories'])
+        self.assertNotIn('secret clipboard text', json.dumps(res))
+        with patch.object(m.clipboard_guard, 'inspect_host_clipboard', side_effect=RuntimeError('boom')):
+            res2 = m.Controller.clipboard_guard_status(SimpleNamespace())
+        self.assertEqual((res2['protected_rich'], res2['probe_status'], res2['recommended_mode']), (False, 'unavailable', 'ok'))
+
+    def test_preflight_get_routes_validate_names(self):
+        status, result = self.request('/api/debian/vms/dev-1/preflight')
+        self.assertEqual(status, 200)
+        self.assertEqual(self.fake.calls[-1], ('debian-preflight', 'dev-1'))
+        with patch.object(m.pcompat, 'IS_WINDOWS', False):
+            status, result = self.request('/api/vms/gold/preflight')
+        self.assertEqual(status, 200)
+        self.assertEqual(self.fake.calls[-1], ('tart-preflight', 'gold'))
+        self.fake.calls.clear()
+        for path, code in (
+            ('/api/debian/vms/..%2Fx/preflight', (400, 404)),
+            ('/api/debian/vms/%ff/preflight', (400,)),
+            ('/api/debian/vms/a%20b%00/preflight', (400,)),
+            ('/api/debian/vms/dev-1/preflight/extra', (404,)),
+            ('/api/vms/gold/status', (404,)),
+        ):
+            with self.subTest(path=path):
+                status, result = self.request(path)
+                self.assertIn(status, code)
+                self.assertFalse(result['ok'])
+        self.assertEqual(self.fake.calls, [])
+
+    def test_tart_preflight_route_is_501_on_windows(self):
+        with patch.object(m.pcompat, 'IS_WINDOWS', True):
+            status, result = self.request('/api/vms/gold/preflight')
+        self.assertEqual((status, result['code']), (501, 'unsupported_platform'))
+        self.assertEqual(self.fake.calls, [])
+
+    def test_rollback_and_export_post_routes(self):
+        status, result = self.request('/api/debian/golden/rollback', 'POST', {})
+        self.assertEqual(status, 200)
+        self.assertEqual(self.fake.calls[-1], ('golden-rollback', {}))
+        status, result = self.request('/api/debian/vms/dev-1/export-user-data', 'POST', {'reveal': True})
+        self.assertEqual(status, 200)
+        self.assertEqual(self.fake.calls[-1], ('debian-export', 'dev-1', {'reveal': True}))
+        self.fake.calls.clear()
+        status, result = self.request('/api/debian/vms/bad%00name/export-user-data', 'POST', {})
+        self.assertEqual(status, 400)
+        self.assertEqual(self.fake.calls, [])
 
 
 if __name__ == '__main__':

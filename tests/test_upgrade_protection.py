@@ -188,11 +188,11 @@ class BuildNumberAlignmentTests(unittest.TestCase):
         self.assertTrue(out['ok'])
         self.assertEqual(out['build_number'], 33)
 
-    def test_clipboard_guard_not_yet_packaged(self):
-        # Wave 2 adds clipboard_guard.py to both closures; Wave 1 must not.
+    def test_clipboard_guard_packaged(self):
+        # Wave 2 packages clipboard_guard.py into both macOS and Windows bundles.
         import install_app
-        self.assertNotIn('clipboard_guard.py', install_app.FILES)
-        self.assertNotIn('clipboard_guard.py', build_windows_bundle.WINDOWS_PYTHON_FILES)
+        self.assertIn('clipboard_guard.py', install_app.FILES)
+        self.assertIn('clipboard_guard.py', build_windows_bundle.WINDOWS_PYTHON_FILES)
 
 
 class _Resp:

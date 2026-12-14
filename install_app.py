@@ -20,7 +20,8 @@ FILES=('manager.py','github_star.py','addon_bridge.py','bootstrap.py','runtime_s
        'oneclick.py','offline_volume.py','offline_payload.py',
        'guest_app_artifacts.py','guest_app_pins.py','quarantine_policy.py','error_codes.py',
        'platform_compat.py','diagnostics.py','iso9660_builder.py','vnc_auth.py','qemu_net_relay.py','win_share_server.py','safe_yaml.py',
-       'debian_artifacts.py','debian_policy.py','debian_registry.py','debian_launcher.py','debian_engine.py','debian_builder.py')
+       'debian_artifacts.py','debian_policy.py','debian_registry.py','debian_launcher.py','debian_engine.py','debian_builder.py',
+       'clipboard_guard.py')
 STATIC_FILES=('index.html','style.css','app.js','preinstall.js','preinstall.css','github-star.js','diagnostics.js','addon-bridge.js','addon-bridge.css','debian.js','debian.css')
 SOURCE_FILES=('CleanVMInstaller.swift','CleanVMInstaller.entitlements.plist',
               'GoldDebianVM.swift','NativeApp.swift','GuestInitialization.swift')

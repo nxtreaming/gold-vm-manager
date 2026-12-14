@@ -34,6 +34,14 @@
   const SETUP_COUNTRIES = [['US', 'United States'], ['GB', 'United Kingdom'], ['JP', 'Japan'], ['SG', 'Singapore'], ['DE', 'Germany'], ['CA', 'Canada'], ['AU', 'Australia'], ['FR', 'France'], ['NL', 'Netherlands'], ['HK', 'Hong Kong']];
   const SETUP_TIMEZONES = [['America/Los_Angeles', 'Los Angeles'], ['America/New_York', 'New York'], ['America/Chicago', 'Chicago'], ['America/Toronto', 'Toronto'], ['America/Vancouver', 'Vancouver'], ['Europe/London', 'London'], ['Europe/Berlin', 'Berlin'], ['Europe/Paris', 'Paris'], ['Europe/Amsterdam', 'Amsterdam'], ['Asia/Tokyo', 'Tokyo'], ['Asia/Singapore', 'Singapore'], ['Asia/Hong_Kong', 'Hong Kong'], ['Australia/Sydney', 'Sydney'], ['Australia/Perth', 'Perth'], ['Etc/UTC', 'UTC']];
   const busyVMs = new Set();
+  // Keys of single-flight UI requests (clipboard toggle, preflight) so a second click is ignored.
+  const inFlight = new Set();
+  const PREFLIGHT_LABELS = {
+    vm_state: '运行状态', tart: 'Tart 程序', tart_signature: 'Tart 签名', disk_space: '磁盘空间',
+    vm_files: '虚拟机文件', launcher: '保护启动器', operations: '进行中的操作', clipboard: '剪贴板',
+  };
+  const PREFLIGHT_STATUS = { ok: '通过', warn: '注意', fail: '未通过' };
+  let preflightContext = null;
 
   // Tokens never enter the DOM, URLs after initialization, logs, or error text.
   try { token = sessionStorage.getItem(TOKEN_KEY) || ''; } catch (_) { /* In-memory session still works. */ }
@@ -179,7 +187,9 @@
     $('host-memory').textContent = number(host.memory_gib, ' GiB');
     $('host-disk').textContent = number(host.free_disk_gib, ' GiB');
     $('running-count').textContent = String(state.vms.filter((vm) => VM_IDS.includes(vm.id) && vm.state === 'running').length);
-    $('app-version').textContent = state.app?.version ? `v${state.app.version}` : '';
+    $('app-version').textContent = typeof state.version_build_label === 'string' && state.version_build_label
+      ? state.version_build_label
+      : (state.app?.version ? `v${state.app.version}` : '');
   }
 
   function renderNavigation() {
@@ -282,6 +292,9 @@
       clipBtn.title = vm.state !== 'stopped' ? '请先正常关机后再修改剪贴板共享设置。' : (nextClip ? '开启后客机内程序可读写宿主机剪贴板（下次正常启动生效）。' : '关闭后下次启动将传入 --no-clipboard。');
       maintenance.append(clipBtn);
     }
+    const preflightBtn = actionButton('运行前自检', 'check', 'button button-secondary', () => openTartPreflight(vm.id), !connected, `preflight-${vm.id}`);
+    preflightBtn.title = '只读检查 Tart、磁盘空间、虚拟机文件与保护启动器，不会启动或修改虚拟机。';
+    maintenance.append(preflightBtn);
     if (canGrowDisk(vm)) maintenance.append(actionButton('扩容磁盘…', 'expand', 'button button-secondary', () => openGrowth(vm.id), false, `grow-${vm.id}`));
     if (vm.rebuild_supported) maintenance.append(actionButton('彻底重建…', 'rebuild', 'button button-secondary', () => openBuild(vm.id), locked(vm) || buildActive(), `rebuild-${vm.id}`));
     if (maintenance.childElementCount) panel.append(maintenance);
@@ -476,6 +489,56 @@
       inFlight.delete(`clipboard-${id}`);
       render();
     }
+  }
+
+  // G02: read-only Tart preflight. Server messages are static text; rendered with textContent only.
+  function renderTartPreflight(result) {
+    const box = $('preflight-results');
+    box.replaceChildren();
+    const overall = Object.hasOwn(PREFLIGHT_STATUS, result?.overall) ? result.overall : 'warn';
+    const headline = { ok: '全部通过，可以放心启动。', warn: '有需要留意的项目，一般不影响启动。', fail: '有未通过的项目，直接启动很可能失败。' }[overall];
+    box.append(el('p', `preflight-summary is-${overall}`, headline));
+    const list = el('ul', 'preflight-list');
+    for (const check of (Array.isArray(result?.checks) ? result.checks : [])) {
+      const status = Object.hasOwn(PREFLIGHT_STATUS, check?.status) ? check.status : 'warn';
+      const row = el('li', `preflight-item is-${status}`);
+      const label = typeof check?.id === 'string' && Object.hasOwn(PREFLIGHT_LABELS, check.id) ? PREFLIGHT_LABELS[check.id] : '其他检查';
+      row.append(el('span', `preflight-chip ${status}`, PREFLIGHT_STATUS[status]), el('strong', 'preflight-label', label), el('span', 'preflight-message', typeof check?.message === 'string' ? check.message : ''));
+      list.append(row);
+    }
+    box.append(list);
+    if (Number.isInteger(result?.build_number)) box.append(el('p', 'preflight-meta', `构建 ${result.build_number}`));
+  }
+
+  async function runTartPreflight() {
+    const ctx = preflightContext;
+    if (!ctx) return;
+    const key = `preflight-${ctx.id}`;
+    if (inFlight.has(key)) return;
+    inFlight.add(key);
+    $('preflight-rerun').disabled = true;
+    $('preflight-error').hidden = true;
+    $('preflight-results').replaceChildren(el('p', 'modal-description', '正在检查（只读，不会改动任何文件）…'));
+    try {
+      const result = await api(`/api/vms/${encodeURIComponent(ctx.id)}/preflight`, { timeout: 60000 });
+      if (preflightContext === ctx) renderTartPreflight(result);
+    } catch (error) {
+      if (preflightContext === ctx) {
+        $('preflight-results').replaceChildren();
+        showError('preflight-error', error.message);
+      }
+    } finally {
+      inFlight.delete(key);
+      if (preflightContext === ctx) $('preflight-rerun').disabled = false;
+    }
+  }
+
+  function openTartPreflight(id) {
+    if (!vmById(id)) return;
+    preflightContext = { id };
+    $('preflight-title').textContent = `「${id}」运行前自检`;
+    $('preflight-dialog').showModal();
+    runTartPreflight();
   }
 
   async function runAction(id, action, confirmName, backendAcknowledged = false, firstSetup = false) {
@@ -1210,6 +1273,9 @@
   $('confirm-dialog').addEventListener('cancel', (event) => { if (confirmBusy) event.preventDefault(); });
   $('share-dialog').addEventListener('close', () => { shareContext = null; });
   $('confirm-dialog').addEventListener('close', () => { confirmContext = null; });
+  $('preflight-rerun').addEventListener('click', runTartPreflight);
+  $('preflight-form').addEventListener('submit', (event) => event.preventDefault());
+  $('preflight-dialog').addEventListener('close', () => { preflightContext = null; });
   document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
   projectStarUI = window.GoldProjectStar?.mount({ document, api, toast, autoOpen: false });
   window.GoldAddonBridge?.mount({ document, api, toast, onBound: () => refresh() });

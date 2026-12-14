@@ -46,6 +46,7 @@ WINDOWS_PYTHON_FILES = (
     'vnc_auth.py',
     'qemu_net_relay.py',
     'win_share_server.py',
+    'clipboard_guard.py',
 )
 
 STATIC_FILES = (

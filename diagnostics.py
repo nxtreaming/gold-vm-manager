@@ -1170,6 +1170,22 @@ def _collect_summary_readiness(debian_readiness: dict | None) -> dict[str, bool]
     return clean
 
 
+def current_build_number() -> int | None:
+    """Release build number (G04) from bootstrap.BUILD_NUMBER; None when unavailable or malformed."""
+    try:
+        import bootstrap  # deferred: metadata only, keeps this module free of import side effects
+    except Exception:  # noqa: BLE001
+        return None
+    value = getattr(bootstrap, 'BUILD_NUMBER', None)
+    return value if type(value) is int and 0 < value < 10 ** 9 else None
+
+
+def _clean_build_number(value: object) -> int | None:
+    if value is None:
+        return current_build_number()
+    return value if type(value) is int and 0 < value < 10 ** 9 else None
+
+
 def _build_summary_obj(
     state_dir: Path,
     *,
@@ -1183,6 +1199,7 @@ def _build_summary_obj(
     home_dir: Path | None = None,
     dns_probe: bool = False,
     deadline: float | None = None,
+    build_number: int | None = None,
 ) -> dict:
     """Build sanitized diagnostics summary dictionary from static state and optional DNS probe."""
     h_dir = Path.home() if home_dir is None else Path(home_dir)
@@ -1199,6 +1216,7 @@ def _build_summary_obj(
     return {
         'schema_version': SCHEMA_VERSION,
         'app_version': str(app_version),
+        'build_number': _clean_build_number(build_number),
         'exported_at_utc': _now_utc_iso(),
         'platform': host_platform,
         'os_version': str(os_version or ''),
@@ -1254,8 +1272,10 @@ def _format_summary_copy_text(
         for k in ('engine_ready', 'golden_ready', 'mihomo_ready', 'gvproxy_ready')
         if k in readiness
     ]
+    build_no = summary_obj.get('build_number')
+    build_str = f' build {build_no}' if type(build_no) is int else ''
     lines = [
-        f'GoldVM v{app_ver} ({plat_name} {arch}) | disk_free={disk_str} | sys_proxy={bool(summary_obj.get("system_proxy_configured"))}',
+        f'GoldVM v{app_ver}{build_str} ({plat_name} {arch}) | disk_free={disk_str} | sys_proxy={bool(summary_obj.get("system_proxy_configured"))}',
     ]
     if ready_flags:
         lines.append('Debian: ' + ' '.join(ready_flags))
@@ -1287,6 +1307,7 @@ def collect_redacted_summary_only(
     debian_readiness: dict | None = None,
     home_dir: Path | None = None,
     vm_counts: dict[str, int] | None = None,
+    build_number: int | None = None,
 ) -> dict:
     """Collect lightweight redacted fault summary without DNS probing, Desktop checks, or disk writes."""
     state_dir = Path(state_dir)
@@ -1312,6 +1333,7 @@ def collect_redacted_summary_only(
         home_dir=h_dir,
         dns_probe=False,
         deadline=None,
+        build_number=build_number,
     )
     error_codes = _extract_redacted_error_codes(recent_dl_errors, golden_summary)
     copy_text = _format_summary_copy_text(summary_obj, error_codes=error_codes, vm_counts=vm_counts)
@@ -1319,6 +1341,7 @@ def collect_redacted_summary_only(
         'ok': True,
         'schema_version': SCHEMA_VERSION,
         'app_version': summary_obj['app_version'],
+        'build_number': summary_obj['build_number'],
         'platform': summary_obj['platform'],
         'arch': summary_obj['arch'],
         'disk_free_gib': summary_obj['disk_free_gib'],
@@ -1349,6 +1372,7 @@ def export_diagnostics_bundle(
     home_dir: Path | None = None,
     private_dir_override: Path | None = None,
     dns_probe: bool = True,
+    build_number: int | None = None,
 ) -> tuple[dict, dict]:
     """Assemble redacted diagnostic ZIP in memory and write safely to Desktop or isolated private dir.
 
@@ -1446,6 +1470,7 @@ def export_diagnostics_bundle(
         home_dir=h_dir,
         dns_probe=dns_probe,
         deadline=deadline,
+        build_number=build_number,
     )
     host_platform = summary_obj['platform']
 

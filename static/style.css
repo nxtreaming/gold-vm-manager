@@ -1986,3 +1986,70 @@ button:disabled,
 .diagnostics-summary-actions { display: flex; gap: 6px; }
 .diagnostics-summary-pre { margin: 0; white-space: pre-wrap; word-break: break-word; }
 .debian-action-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+
+/* PLAN_011 Wave-2: read-only preflight results, clipboard snapshot warning bar. */
+.preflight-results,
+.debian-preflight { margin: 10px 0; max-height: 52vh; overflow-y: auto; }
+.preflight-summary,
+.debian-preflight-summary {
+  margin: 0 0 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  font-size: 13.5px;
+  font-weight: 600;
+  background: var(--canvas);
+}
+.preflight-summary.is-ok,
+.debian-preflight-summary.is-ok { color: var(--success); }
+.preflight-summary.is-warn,
+.debian-preflight-summary.is-warn { color: var(--warning); background: var(--warning-soft); }
+.preflight-summary.is-fail,
+.debian-preflight-summary.is-fail { color: var(--danger); background: var(--danger-soft); }
+.preflight-list,
+.debian-preflight-list { list-style: none; margin: 0 0 10px; padding: 0; display: grid; gap: 6px; }
+.preflight-item,
+.debian-preflight-item {
+  display: grid;
+  grid-template-columns: auto minmax(84px, max-content) 1fr;
+  align-items: baseline;
+  gap: 8px;
+  padding: 7px 10px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  font-size: 13px;
+}
+.preflight-item.is-fail,
+.debian-preflight-item.is-fail { border-color: var(--danger-line); }
+.preflight-label,
+.debian-preflight-label { font-weight: 600; white-space: nowrap; }
+.preflight-message,
+.debian-preflight-message { color: var(--muted); overflow-wrap: anywhere; }
+.preflight-chip {
+  display: inline-block;
+  min-width: 44px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  text-align: center;
+  border: 1px solid currentColor;
+}
+.preflight-chip.ok { color: var(--success); }
+.preflight-chip.warn { color: var(--warning); background: var(--warning-soft); }
+.preflight-chip.fail { color: var(--danger); background: var(--danger-soft); }
+.preflight-meta,
+.debian-preflight-subtitle { margin: 6px 0; font-size: 12px; color: var(--muted); }
+.debian-preflight-subtitle { font-weight: 600; color: var(--ink); }
+.debian-rich-warning {
+  flex-wrap: wrap;
+  padding: 8px 10px;
+  border-radius: 9px;
+  background: var(--warning-soft);
+  color: var(--warning);
+}
+@media (max-width: 560px) {
+  .preflight-item,
+  .debian-preflight-item { grid-template-columns: auto 1fr; }
+  .preflight-message,
+  .debian-preflight-message { grid-column: 1 / -1; }
+}

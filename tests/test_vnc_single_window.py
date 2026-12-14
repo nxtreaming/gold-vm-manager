@@ -438,5 +438,78 @@ class TestOpenVncSingleWindowStateMachine(unittest.TestCase):
         self.assertEqual(ctx.exception.code, 'vnc_viewer_busy')
 
 
+class TestPlan011ThreeStateViewerClipboard(unittest.TestCase):
+    """PLAN_011 B1: three-state viewer parser and host_to_guest viewer replacement (appended)."""
+
+    setUp = TestOpenVncSingleWindowStateMachine.setUp
+    tearDown = TestOpenVncSingleWindowStateMachine.tearDown
+
+    def test_parse_mode3_recognises_one_way_pair_and_rejects_ambiguity(self):
+        f = debian_engine._parse_tigervnc_clipboard_mode3
+        self.assertEqual(f(['-Shared', '-PasswordFile', '/dev/stdin', '127.0.0.1::5901']), 'enabled')
+        self.assertEqual(f(['-AcceptClipboard=1', '-SendClipboard=1', '-MaxCutText=1048576']), 'enabled')
+        self.assertEqual(f(['-AcceptClipboard=0', '-SendClipboard=0']), 'disabled')
+        self.assertEqual(f(['-AcceptClipboard=0', '-SendClipboard=1']), 'host_to_guest')
+        self.assertEqual(f(['-AcceptClipboard=0', '-SendClipboard=1', '-MaxCutText=1048576']), 'host_to_guest')
+        self.assertEqual(f(['-AcceptClipboard=0', '-SendClipboard=1', '-PasswordFile', '/tmp/clipboard-cuttext']), 'host_to_guest')
+        for bad in (
+            ['-AcceptClipboard=1', '-SendClipboard=0'],
+            ['-AcceptClipboard=0', '-SendClipboard=1', '-MaxCutText=1', '-MaxCutText=2'],
+            ['-AcceptClipboard=0', '-SendClipboard=1', '-MaxCutText=abc'],
+            ['-AcceptClipboard=0', '-SendClipboard=1', '-MaxCutText='],
+            ['-AcceptClipboard=0', '-SendClipboard=1', '-MaxCutText=12345678901'],
+            ['-AcceptClipboard=0', '-SendClipboard=1', '-SetPrimary=0', '-SendPrimary=1', '-CutTextExtra'],
+            ['-AcceptClipboard=0', '-SendClipboard=1', '-SendClipboard=1'],
+            ['-AcceptClipboard=0'],
+            ['-Shared', '-PasswordFile'],
+        ):
+            self.assertEqual(f(bad), 'unknown', bad)
+        # The two-state parser keeps its historical answer for the one-way pair.
+        self.assertEqual(debian_engine._parse_tigervnc_clipboard_mode(['-AcceptClipboard=0', '-SendClipboard=1']), 'unknown')
+
+    def _open(self, status: dict, existing: list[dict], *, entry_mode: str):
+        import debian_registry as dreg
+        dreg.set_debian_clipboard(self.state_dir, 'vnc-dedup', mode=entry_mode)
+        fake_proc = type('FakeProc', (), {'pid': 77778, 'poll': lambda self: None})()
+        with patch.object(self.ctrl, '_live_state', return_value=('running', status, os.getpid())), \
+                patch.object(self.ctrl, '_verify_gvproxy_listening', return_value=None), \
+                patch.object(debian_engine, '_tigervnc_viewer', return_value=self.viewer), \
+                patch.object(debian_engine, '_find_tigervnc_viewers', return_value=existing), \
+                patch.object(debian_engine, '_tigervnc_has_established_connection', return_value=True), \
+                patch.object(debian_engine, '_focus_and_verify_tigervnc', return_value=True), \
+                patch.object(debian_engine, '_terminate_verified_viewers', return_value=True) as term_mock, \
+                patch.object(debian_engine, '_open_tigervnc', return_value=fake_proc) as launch_mock:
+            res = self.ctrl.action('vnc-dedup', {'action': 'open-vnc'})
+        return res, term_mock, launch_mock
+
+    def test_tightened_config_replaces_bidirectional_viewer_with_host_to_guest(self):
+        status = {'gvproxy_pid': os.getpid(), 'vnc_ready': True, 'clipboard_enabled': True, 'clipboard_mode': 'bidirectional'}
+        existing = [{'pid': 43001, 'comm': str(self.viewer), 'etime_sec': 60, 'args': [], 'clipboard_mode': 'enabled'}]
+        res, term_mock, launch_mock = self._open(status, existing, entry_mode='host_to_guest')
+        self.assertFalse(res['reused'])
+        self.assertEqual(res['clipboard_mode'], 'host_to_guest')
+        self.assertIn('third_party_client_warning', res)
+        term_mock.assert_called_once()
+        self.assertEqual(term_mock.call_args.args[0], [43001])
+        launch_mock.assert_called_once()
+        self.assertEqual(launch_mock.call_args.kwargs, {'clipboard_mode': 'host_to_guest'})
+
+    def test_matching_host_to_guest_viewer_is_reused(self):
+        status = {'gvproxy_pid': os.getpid(), 'vnc_ready': True, 'clipboard_enabled': True, 'clipboard_mode': 'host_to_guest'}
+        existing = [{'pid': 43002, 'comm': str(self.viewer), 'etime_sec': 60, 'args': [], 'clipboard_mode': 'host_to_guest'}]
+        res, term_mock, launch_mock = self._open(status, existing, entry_mode='host_to_guest')
+        self.assertTrue(res['reused'])
+        term_mock.assert_not_called()
+        launch_mock.assert_not_called()
+
+    def test_unknown_viewer_mode_is_never_trusted(self):
+        status = {'gvproxy_pid': os.getpid(), 'vnc_ready': True, 'clipboard_enabled': True, 'clipboard_mode': 'host_to_guest'}
+        existing = [{'pid': 43003, 'comm': str(self.viewer), 'etime_sec': 2, 'args': [], 'clipboard_mode': 'unknown'}]
+        res, term_mock, launch_mock = self._open(status, existing, entry_mode='host_to_guest')
+        self.assertFalse(res['reused'])
+        term_mock.assert_called_once()
+        launch_mock.assert_called_once()
+
+
 if __name__ == '__main__':
     unittest.main()
