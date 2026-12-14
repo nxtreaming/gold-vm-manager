@@ -474,6 +474,57 @@ class VmPreflightTests(_ControllerFixture):
                 _no_rich_clipboard():
             res2 = self.ctrl.preflight_vm(self.VM)
         self.assertEqual(self._checks(res2)['vnc_port']['code'], 'skipped_busy')
+        self.assertEqual(self._checks(res2)['run_lock']['code'], 'skipped_busy')
+
+    def test_qemu_img_info_u_and_codesign_run_outside_lock_plus_h1_copy(self):
+        seen = {'argv': [], 'locks': []}
+
+        class _Res:
+            returncode = 0
+            stdout = json.dumps({'format': 'qcow2'})
+
+        def fake_run(cmd, **_kw):
+            seen['argv'].append(list(cmd))
+            seen['locks'].append(_lock_free_from_other_thread(self.ctrl.lock))
+            return _Res()
+
+        import managed_registry as mreg
+        dreg.vm_dir(self.state_dir, self.vm_id)
+        qcow = dreg.vm_dir(self.state_dir, self.vm_id) / 'disk.qcow2'
+        qcow.write_bytes(b'QFI\xfb')
+        with self.ctrl.lock:
+            reg = dreg.load_debian_registry(self.state_dir)
+            reg['vms'][self.VM]['disk_format'] = 'qcow2'
+            mreg.write_private(dreg.registry_path(self.state_dir), reg)
+
+        with patch.object(artifacts, 'golden_status', return_value=dict(self.GSTATUS)), \
+                patch.object(artifacts, 'locate_qemu_img_binary', return_value=Path('/usr/bin/qemu-img')), \
+                patch.object(debian_engine.subprocess, 'run', side_effect=fake_run), \
+                patch.object(debian_engine, '_probe_loopback_port_free', return_value=True), \
+                patch.object(debian_engine, '_tigervnc_viewer', return_value=None), \
+                _no_rich_clipboard():
+            res = self.ctrl.preflight_vm(self.VM)
+        self.assertTrue(seen['argv'], 'qemu-img must have run')
+        self.assertEqual(seen['argv'][0][1:4], ['info', '-U', '--output=json'])
+        self.assertTrue(all(seen['locks']), f'subprocess.run must execute outside self.lock: {seen}')
+        self.assertEqual(self._checks(res)['disk_image']['code'], 'qcow2_ok')
+        self.assertIn('防止客机回写宿主机', debian_engine.RICH_CLIPBOARD_WARNING_TEXT)
+
+    def test_macos_tightening_clipboard_closes_looser_viewers_and_legacy_effective_mode(self):
+        dreg.set_debian_clipboard(self.state_dir, self.VM, mode='bidirectional')
+        closed = []
+        with patch.object(debian_engine.pcompat, 'IS_WINDOWS', False), \
+                patch.object(self.ctrl, '_live_state', return_value=('running', {'clipboard_enabled': True}, 1234)), \
+                patch.object(debian_engine, '_tigervnc_viewer', return_value=Path('/Applications/TigerVNC Viewer.app')), \
+                patch.object(debian_engine, '_find_tigervnc_viewers', return_value=[
+                    {'pid': 4242, 'clipboard_mode': 'bidirectional', 'etime_sec': 10},
+                ]), \
+                patch.object(debian_engine, '_terminate_verified_viewers', side_effect=lambda pids, *_a, **_k: closed.extend(pids) or True):
+            res = self.ctrl.set_clipboard(self.VM, {'mode': 'host_to_guest'})
+        self.assertEqual(closed, [4242])
+        self.assertEqual(res['viewers_closed'], 1)
+        # L9: legacy launcher only reporting clipboard_enabled=True still reflects bidirectional runtime state.
+        self.assertEqual(res['clipboard_mode_effective'], 'bidirectional')
 
     def test_shares_are_reported_by_status_only_and_symlinks_rejected(self):
         real = self.home / 'work'

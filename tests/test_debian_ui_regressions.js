@@ -726,11 +726,14 @@ const W2_STOPPED = {
   headless_effective: false, network: { mode: 'offline', runtime_mode: null }, shares: [],
 };
 
-test('PLAN_011: static audit keeps the new UI free of innerHTML and closed-source wording', () => {
+test('PLAN_011: static audit keeps the new UI free of HTML injection and inaccurate H1 copy', () => {
   for (const fname of ['debian.js', 'app.js']) {
     const src = fs.readFileSync(path.join(STATIC_DIR, fname), 'utf8');
-    assert.doesNotMatch(src, /innerHTML/, `static/${fname} must not use innerHTML`);
+    assert.doesNotMatch(src, /innerHTML|outerHTML|insertAdjacentHTML|document\.write/, `static/${fname} must not inject raw HTML`);
   }
+  assert.doesNotMatch(INDEX_HTML, /innerHTML|\bon\w+\s*=/);
+  assert.doesNotMatch(DEBIAN_JS, /双向模式下客机可以读取|需要持续保护请使用/);
+  assert.match(DEBIAN_JS, /防止客机回写|可防回写/);
   assert.match(DEBIAN_JS, /check_rich_clipboard:\s*true/);
   assert.match(DEBIAN_JS, /\/export-user-data`, 'POST', \{ reveal: true \}/);
   assert.match(DEBIAN_JS, /'\/api\/debian\/golden\/rollback', 'POST', \{\}/);
@@ -834,6 +837,11 @@ test('PLAN_011: running card explains a tightened mode is enforced by the viewer
   const h = wave2Harness([running]);
   await flushMicrotasks(12);
   assert.match(h.body.textContent, /剪贴板：已设为仅宿主→客机（重新打开桌面即按新模式连接，客机侧重启后生效）/);
+
+  const unenforced = { ...W2_STOPPED, state: 'running', vnc_ready: true, clipboard_mode: 'host_to_guest', clipboard_effective: true, clipboard_mode_effective: 'host_to_guest', clipboard_guest_enforced: false };
+  const h2 = wave2Harness([unenforced]);
+  await flushMicrotasks(12);
+  assert.match(h2.body.textContent, /剪贴板：仅宿主→客机（客机侧未能强制，仅由本 App 的桌面窗口拦截；第三方 VNC 客户端不受保护）/);
 });
 
 test('PLAN_011 G02: 运行前自检 opens a read-only drawer built from GET /preflight with textContent only', async () => {

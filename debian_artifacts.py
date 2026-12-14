@@ -2815,6 +2815,7 @@ def debian_upgrade_preflight(
     *,
     busy_vm_names=(),
     has_build_lock: bool = False,
+    active_build: bool = False,
     source_dir: Path | None = None,
     qemu_img_bin: Path | None = None,
 ) -> dict:
@@ -2914,8 +2915,8 @@ def debian_upgrade_preflight(
                 'retained_generation_bytes': retained_bytes, 'error_code': 'disk_check_failed'}
         _warn('disk_check_failed')
 
-    build_in_progress = False
-    if not has_build_lock:
+    build_in_progress = bool(active_build)
+    if not build_in_progress and not has_build_lock:
         lock_path = debian_root(state_dir) / 'build.lock'
         try:
             build_in_progress = bool(os.path.lexists(lock_path) and pcompat.is_file_locked(lock_path))

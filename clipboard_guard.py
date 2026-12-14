@@ -66,7 +66,8 @@ _CATEGORY_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ('wps_office', (
         'com.kingsoft.',
         'kingsoft',
-        'wps',
+        'wps ',
+        'wps.',
         'et.',
         'wpp.',
     )),
@@ -83,10 +84,17 @@ _CATEGORY_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
         'html format',
         'rich text format',
         'next rich text format',
+        'com.adobe.pdf',
+        'com.apple.iwork.',
+        'public.file-url',
+        'cf_hdrop',
     )),
     ('image_binary', (
         'public.png',
+        'public.jpeg',
         'public.tiff',
+        'png',
+        'jfif',
         'cf_dib',
         'cf_dibv5',
         'cf_bitmap',
@@ -320,6 +328,7 @@ def inspect_host_clipboard() -> dict:
     Returns ``{'protected_rich', 'categories', 'recommended_mode', 'probe_status'}``.
     """
     key = _cache_key()
+    # Keep the probe inside _CACHE_LOCK intentionally so concurrent requests share one probe and avoid stampedes.
     with _CACHE_LOCK:
         now = _now()
         cached = _CACHE.get('entry')

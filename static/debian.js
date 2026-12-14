@@ -1142,7 +1142,7 @@
     if (!warning || typeof warning !== 'object' || warning.code !== 'rich_clipboard_detected') return;
     richWarnings.set(name, typeof warning.message === 'string' && warning.message
       ? warning.message
-      : '当前瞬时快照提示：宿主机剪贴板里有富格式内容。双向模式下客机可以读取这些内容；需要持续保护请使用「仅宿主→客机」。');
+      : '当前瞬时快照提示：宿主机剪贴板里有富格式内容。双向模式下客机可能覆盖宿主机剪贴板，改用「仅宿主→客机」可防回写（若也不希望同步进客机请选「关闭」）。');
   }
 
   function handleOpenDesktop(vm) {
@@ -1168,12 +1168,12 @@
 
   function openClipboardModeModal(vm) {
     const current = clipModeOf(vm);
-    const windowsNote = isWindowsHost()
-      ? '在 Windows 上收紧模式时，本 App 打开的旧桌面窗口会被自动关闭，重新「打开桌面」即按新模式连接。'
-      : '收紧模式后，重新「打开桌面」时宿主机查看器立即按新模式连接。';
+    const platformNote = isWindowsHost()
+      ? '在 Windows 上收紧模式时，本 App 本次打开的旧桌面窗口会被自动关闭；重启本 App 前打开的窗口不受自动关闭保护，请手动关闭后重开。'
+      : '收紧模式时已打开的旧桌面窗口会被自动关闭，重新「打开桌面」即按新模式连接。';
     openModal({
       title: `「${vm.name}」的剪贴板模式`,
-      description: `「仅宿主→客机」：可以把宿主机复制的内容粘贴进这台电脑，但这台电脑里复制的内容不会回写宿主机。「双向」：客机可以读写宿主机剪贴板。运行中的电脑客机侧需重启后生效。${windowsNote}只有本 App 的「打开桌面」遵守这里的模式，第三方 VNC 客户端不受单向剪贴板保护。`,
+      description: `「仅宿主→客机」：宿主机复制的文本会自动同步进这台电脑，但这台电脑里复制的内容不会回写或覆盖宿主机（不希望同步给客机时请选「关闭」）。「双向」：客机可以读写宿主机剪贴板。运行中的电脑客机侧需重启后生效。${platformNote}只有本 App 的「打开桌面」遵守这里的模式，第三方 VNC 客户端不受单向剪贴板保护。`,
       fields: [{
         name: 'mode',
         label: '剪贴板模式',
@@ -2417,7 +2417,12 @@
     if (running && effMode === null && eff !== clipOn) return `剪贴板：${setLabel}（重启后生效）`;
     if (running && !clipOn && vm.clipboard_guest_enforced === false) return '剪贴板：已关闭（客机侧未能强制，仅宿主机查看器拦截）';
     if (running && !clipOn && vm.clipboard_guest_enforced === null) return '剪贴板：已关闭（客机侧强制状态未知，由宿主机查看器拦截）';
-    if (mode === 'host_to_guest') return '剪贴板：仅宿主→客机（可粘贴进客机，客机内容不会回写宿主机）';
+    if (mode === 'host_to_guest') {
+      if (running && vm.clipboard_guest_enforced === false) {
+        return '剪贴板：仅宿主→客机（客机侧未能强制，仅由本 App 的桌面窗口拦截；第三方 VNC 客户端不受保护）';
+      }
+      return '剪贴板：仅宿主→客机（可粘贴进客机，客机内容不会回写宿主机）';
+    }
     return clipOn ? '剪贴板：已开启（客机可读写宿主机剪贴板）' : '剪贴板：已关闭';
   }
 

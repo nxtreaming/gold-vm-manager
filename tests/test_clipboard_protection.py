@@ -101,10 +101,18 @@ class ClipboardClassificationTests(unittest.TestCase):
 
     def test_image_binary_formats(self):
         self.assertClassified(['public.png'], ['image_binary'], True)
+        self.assertClassified(['public.jpeg'], ['image_binary'], True)
         self.assertClassified(['public.tiff'], ['image_binary'], True)
+        self.assertClassified(['PNG', 'JFIF'], ['image_binary'], True)
         self.assertClassified(['CF_DIBV5'], ['image_binary'], True)
         self.assertClassified(['CF_DIB', 'CF_BITMAP'], ['image_binary'], True)
         self.assertClassified(['CF_ENHMETAFILE'], ['image_binary'], True)
+
+    def test_additional_rich_document_formats(self):
+        self.assertClassified(['com.adobe.pdf'], ['rich_document'], True)
+        self.assertClassified(['com.apple.iwork.pages.pasteboard'], ['rich_document'], True)
+        self.assertClassified(['public.file-url'], ['rich_document'], True)
+        self.assertClassified(['CF_HDROP'], ['rich_document'], True)
 
     def test_plain_text_only_and_empty_are_not_protected(self):
         self.assertClassified(['public.utf8-plain-text'], ['plain_text'], False)
@@ -934,6 +942,13 @@ class PreinstallClipboardModeTests(unittest.TestCase):
         with self.assertRaisesRegex(runtime.RuntimePreparationError, '^isolated-clipboard-locked$'):
             runtime.set_clipboard_shared(self.base, True)
         self.assertEqual(runtime.clipboard_mode(self.base), 'off')
+
+    def test_h1_rich_clipboard_copy_accurate_and_tart_no_h2g(self):
+        import debian_engine
+        self.assertIn('防止客机回写宿主机', debian_engine.RICH_CLIPBOARD_WARNING_TEXT)
+        self.assertIn('不希望客机看到时请选「关闭」', debian_engine.RICH_CLIPBOARD_WARNING_TEXT)
+        self.assertNotIn('需要持续保护请使用', debian_engine.RICH_CLIPBOARD_WARNING_TEXT)
+        self.assertNotIn('双向模式下客机可读取', debian_engine.PREFLIGHT_MESSAGES['rich_clipboard_detected'])
 
 
 if __name__ == '__main__':

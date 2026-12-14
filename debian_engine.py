@@ -54,7 +54,8 @@ THIRD_PARTY_VNC_WARNING = (
 )
 RICH_CLIPBOARD_WARNING_TEXT = (
     '当前瞬时快照提示：宿主机剪贴板里有表格、富文本、设计稿或图片等格式内容。'
-    '双向模式下客机可以读取这些内容；需要持续保护请使用「仅宿主→客机」。'
+    '双向模式下，客机里的复制操作可能覆盖这些内容；改用「仅宿主→客机」可防止客机回写宿主机。'
+    '注意：只要桌面窗口连着，宿主机复制的文本在两种模式下都会同步进客机；不希望客机看到时请选「关闭」。'
 )
 
 EXPORT_DIR_NAME = 'GoldVM-Exports'
@@ -116,7 +117,7 @@ PREFLIGHT_MESSAGES: dict[str, str] = {
     'clipboard_off': '剪贴板已关闭',
     'clipboard_host_to_guest': '剪贴板为仅宿主→客机',
     'clipboard_bidirectional': '剪贴板为双向',
-    'rich_clipboard_detected': '宿主机剪贴板当前有富格式内容；双向模式下客机可读取，建议改用「仅宿主→客机」',
+    'rich_clipboard_detected': '宿主机剪贴板当前有富格式内容；双向模式下客机可能覆盖宿主机剪贴板，改用「仅宿主→客机」可防回写（若也不希望同步进客机请选「关闭」）',
     'launcher_ok': '内置启动器支持当前剪贴板模式',
     'launcher_outdated': '内置启动器版本过旧，不支持「仅宿主→客机」剪贴板模式，启动会被拒绝',
     'golden_ok': '系统模板就绪',
@@ -223,7 +224,7 @@ def _effective_clipboard_mode(status: dict | None, entry: dict | None, is_active
         return None
     if eff is False:
         return 'off'
-    return dreg.stricter_clipboard_mode('bidirectional', dreg.resolve_clipboard_mode(entry))
+    return 'bidirectional'
 
 
 def _viewer_target_mode(status: dict | None, entry: dict | None) -> str:
@@ -974,7 +975,8 @@ def _share_inventory(share: dict) -> dict:
     total = 0
     scanned = 0
     try:
-        with os.scandir(path) as entries:
+        def _count_entries(entries, *, dir_fd: int | None = None) -> None:
+            nonlocal count, total, scanned
             for dent in entries:
                 scanned += 1
                 if scanned > MAX_STAT_ENTRIES:
@@ -988,13 +990,32 @@ def _share_inventory(share: dict) -> dict:
                         continue
                     if pcompat.IS_WINDOWS and pcompat.is_reparse_or_symlink(Path(dent.path)):
                         continue
-                    if not os.access(dent.path, os.R_OK):
+                    if dir_fd is not None and os.access in os.supports_dir_fd:
+                        if not os.access(dent.name, os.R_OK, dir_fd=dir_fd):
+                            continue
+                    elif not os.access(dent.path if isinstance(dent.path, str) else str(path / dent.name), os.R_OK):
                         continue
                 except (OSError, ValueError):
                     continue
                 count += 1
                 total += int(dstat.st_size)
-    except OSError:
+
+        if pcompat.IS_WINDOWS:
+            with os.scandir(path) as entries:
+                _count_entries(entries)
+        else:
+            flags = os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0) | getattr(os, 'O_NOFOLLOW', 0)
+            fd = os.open(path, flags)
+            try:
+                fst = os.fstat(fd)
+                if fst.st_dev != info.st_dev or fst.st_ino != info.st_ino or not stat.S_ISDIR(fst.st_mode):
+                    item['status'] = 'symlink_rejected'
+                    return item
+                with os.scandir(fd) as entries:
+                    _count_entries(entries, dir_fd=fd)
+            finally:
+                os.close(fd)
+    except (OSError, ValueError):
         item['status'] = 'unreadable'
     item['regular_files'] = count
     item['total_bytes'] = total
@@ -1073,7 +1094,8 @@ class DebianController:
         """Windows only (H3/N5): close viewers this controller launched for VM `name`.
 
         `keep(mode)` returning True spares a viewer; viewers with an unknown mode are never
-        spared. Popen handles are used directly, so a recycled PID is never signalled.
+        spared. Popen handles are used directly, so a recycled PID is never signalled;
+        `proc.terminate()` issues TerminateProcess on Windows.
         Returns the number of viewers asked to close.
         """
         if not pcompat.IS_WINDOWS:
@@ -1632,6 +1654,7 @@ class DebianController:
                         src_efi,
                         label=str(payload['label']) if payload.get('label') else None,
                         qemu_img_bin=artifacts.locate_qemu_img_binary(self.state_dir, source_dir=self.source_dir) if pcompat.IS_WINDOWS else None,
+                        build_lock_held=True,
                     )
                     if not pcompat.IS_WINDOWS:
                         artifacts.ensure_helper_binary(self.source_dir, artifacts.debian_root(self.state_dir) / 'bin')
@@ -1924,14 +1947,34 @@ class DebianController:
         tightened = _clipboard_rank(new_mode) < _clipboard_rank(previous_mode)
 
         viewers_closed = 0
+        mac_close_failed = False
         if tightened:
-            # Windows has no reliable argv probe for viewers, so close our own looser ones now.
             limit = _clipboard_rank(new_mode)
+            # Windows tracks viewers started by this controller process; restart-prior windows require manual close.
             viewers_closed = self._terminate_tracked_viewers(name, keep=lambda m: _clipboard_rank(m) <= limit)
+            if not pcompat.IS_WINDOWS and is_active and type(entry.get('vnc_port')) is int:
+                viewer = _tigervnc_viewer(self.state_dir, self.source_dir)
+                if viewer is not None:
+                    existing = _find_tigervnc_viewers(viewer, entry['vnc_port'])
+                    if existing:
+                        conflict_pids = []
+                        for v in existing:
+                            raw_m = v.get('clipboard_mode')
+                            v_mode = 'off' if raw_m == 'disabled' else raw_m
+                            if v_mode not in dreg.CLIPBOARD_MODES or _clipboard_rank(v_mode) > limit:
+                                conflict_pids.append(v['pid'])
+                        if conflict_pids:
+                            if _terminate_verified_viewers(
+                                conflict_pids, viewer, entry['vnc_port'],
+                                tracked=self._viewer_procs, tracked_lock=self._viewer_procs_lock,
+                            ):
+                                viewers_closed += len(conflict_pids)
+                            else:
+                                mac_close_failed = True
 
         label = {
             'off': '剪贴板已关闭',
-            'host_to_guest': '剪贴板已设为仅宿主→客机（宿主机可粘贴进客机，客机内容不会回写宿主机）',
+            'host_to_guest': '剪贴板已设为仅宿主→客机（宿主机复制的文本仍会同步进客机，客机内容不会回写宿主机）',
             'bidirectional': '剪贴板已设为双向（客机可读写宿主机剪贴板）',
         }[new_mode]
         if restart_required and tightened:
@@ -1942,6 +1985,8 @@ class DebianController:
             msg = label + '，下次启动自动生效'
         if viewers_closed:
             msg += f'（已自动关闭 {viewers_closed} 个按旧模式连接的桌面窗口）'
+        elif mac_close_failed:
+            msg += '（未能自动关闭按旧模式连接的桌面窗口，请先手动关闭旧窗口再重新打开）'
         self._emit(name, 'clipboard', msg)
         result = {
             'ok': True,
@@ -2016,12 +2061,15 @@ class DebianController:
         return sorted(names)
 
     def upgrade_preflight(self) -> dict:
-        """Read-only upgrade/rebuild readiness (M5, N7, N11). Never takes build.lock."""
+        """Read-only upgrade/rebuild readiness (M5, N7, N11). Never acquires build.lock blocking."""
         with self.lock:
             golden_busy = '__golden__' in self.operations
+        active_build = bool((self.golden_build_status() or {}).get('active'))
         active = self._active_vm_names()
         try:
-            res = artifacts.debian_upgrade_preflight(self.state_dir, busy_vm_names=active, source_dir=self.source_dir)
+            res = artifacts.debian_upgrade_preflight(
+                self.state_dir, busy_vm_names=active, active_build=active_build, source_dir=self.source_dir,
+            )
         except Exception:  # noqa: BLE001 - advisory endpoint, fixed error only
             raise DebianControllerError('升级预检暂时不可用，请稍后重试', 'upgrade_preflight_failed', 500) from None
         res = dict(res)
@@ -2475,10 +2523,23 @@ class DebianController:
             checks.append(_preflight_item('vnc_port', 'warn', 'skipped_busy'))
         else:
             locked = dreg.is_vm_run_locked(vdir)
-            checks.append(_preflight_item('run_lock', 'fail' if locked else 'ok', 'run_lock_held' if locked else 'run_lock_free'))
             port = entry.get('vnc_port')
             free_port = type(port) is int and _probe_loopback_port_free(port)
-            checks.append(_preflight_item('vnc_port', 'ok' if free_port else 'fail', 'port_free' if free_port else 'port_in_use'))
+            # Re-check under self.lock so a concurrent start/stop never surfaces stale failures as blockers (M3).
+            now_busy = False
+            with self.lock:
+                if name in self.operations:
+                    now_busy = True
+                else:
+                    st_now, corrupt_now = self._status_file(vm_id)
+                    if not corrupt_now and isinstance(st_now, dict) and st_now.get('state') in ('starting', 'running', 'stopping'):
+                        now_busy = True
+            if now_busy:
+                checks.append(_preflight_item('run_lock', 'warn', 'skipped_busy'))
+                checks.append(_preflight_item('vnc_port', 'warn', 'skipped_busy'))
+            else:
+                checks.append(_preflight_item('run_lock', 'fail' if locked else 'ok', 'run_lock_held' if locked else 'run_lock_free'))
+                checks.append(_preflight_item('vnc_port', 'ok' if free_port else 'fail', 'port_free' if free_port else 'port_in_use'))
 
         clip_mode = dreg.resolve_clipboard_mode(entry)
         if clip_mode == 'host_to_guest':

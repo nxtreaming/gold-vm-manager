@@ -1833,8 +1833,8 @@ class Controller:
                     'code': 'rich_clipboard_detected',
                     'snapshot': True,
                     'categories': snap['categories'],
-                    'recommended_mode': 'host_to_guest',
-                    'message': '当前瞬时快照提示：宿主机剪贴板里有表格、富文本、设计稿或图片等格式内容，开启共享后客机可以读取。不需要时请关闭剪贴板共享。',
+                    'recommended_mode': 'off',
+                    'message': '当前瞬时快照提示：宿主机剪贴板里有表格、富文本、设计稿或图片等格式内容；开启共享后客机可读写，不需要时请关闭剪贴板共享。',
                 }
         return result
 

@@ -193,6 +193,7 @@ class BuildNumberAlignmentTests(unittest.TestCase):
         import install_app
         self.assertIn('clipboard_guard.py', install_app.FILES)
         self.assertIn('clipboard_guard.py', build_windows_bundle.WINDOWS_PYTHON_FILES)
+        self.assertTrue(build_windows_bundle.verify_windows_closure(ROOT))
 
 
 class _Resp:
@@ -857,6 +858,24 @@ class UpgradePreflightTests(_StateDirCase):
         else:
             self.assertFalse(tools['helper_ready'])
             self.assertIn('helper_missing', res['warnings'])
+
+    def test_l6_quarantined_backing_generation_rejected_at_publish(self):
+        import debian_registry as dreg
+        prev = self.make_gen(fmt='qcow2')
+        bad = self.make_gen(previous=prev, fmt='qcow2')
+        self.set_current(bad, previous_generation=prev)
+        mreg.private_dir(dreg.vms_root(self.state))
+        mreg.write_private(dreg.registry_path(self.state), {'version': 1, 'vms': {}})
+
+        def rollback_during_clone(src, dst, **_kw):
+            Path(dst).write_bytes(b'QFI\xfb' + b'\x00' * 128)
+            self.set_current(prev, previous_generation=None, quarantined_generations=[bad])
+
+        with mock.patch.object(artifacts, 'locate_qemu_img_binary', return_value=Path('/usr/bin/qemu-img')), \
+                mock.patch.object(artifacts, 'qcow2_create_overlay', side_effect=rollback_during_clone):
+            with self.assertRaises(dreg.DebianRegistryError) as ctx:
+                dreg.create_debian_vm(self.state, name='l6-vm', source_dir=ROOT)
+        self.assertEqual(ctx.exception.code, 'golden_generation_missing')
 
 
 if __name__ == '__main__':

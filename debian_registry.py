@@ -428,13 +428,20 @@ def create_debian_vm(
                 bundle = _write_vpn_bundle(stage_dir, claimed_vpn)
                 vpn_summary = bundle['summary']
 
-            # B3: re-verify the pinned qcow2 base generation still exists right before publishing,
-            # so a concurrent generation cleanup can never leave an overlay without its base.
+            # B3: re-verify the pinned qcow2 base generation still exists right before publishing
+            # and has not been quarantined by a concurrent rollback (L6).
             if disk_format == 'qcow2':
                 base_ok = False
                 if backing_gen and artifacts.GEN_ID_RE.fullmatch(backing_gen):
-                    base_disk = artifacts.golden_dir(state_dir) / 'releases' / backing_gen / 'disk.qcow2'
-                    base_ok = base_disk.is_file() and not pcompat.is_reparse_or_symlink(base_disk)
+                    gdir = artifacts.golden_dir(state_dir)
+                    base_disk = gdir / 'releases' / backing_gen / 'disk.qcow2'
+                    cur = artifacts._read_current_pointer(gdir)
+                    quarantined = artifacts._clean_gen_list(cur.get('quarantined_generations')) if cur is not None else []
+                    base_ok = (
+                        backing_gen not in quarantined
+                        and base_disk.is_file()
+                        and not pcompat.is_reparse_or_symlink(base_disk)
+                    )
                 if not base_ok:
                     raise DebianRegistryError(
                         'golden_generation_missing',
