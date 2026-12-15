@@ -63,6 +63,7 @@ ALLOWED_STAGES = frozenset((
     'tls_warm_retry',
     'success',
     'cancelled',
+    'warning',
     'error',
 ))
 
@@ -127,8 +128,8 @@ _CLI_FLAG_SECRET_RE = re.compile(
 )
 _CURL_USER_FLAG_RE = re.compile(r'''(?i)(?<![\w-])(-u[ \t]+)[^\s:]+:[^\s"'`]+''')
 
-_ORDER_ID_RE = re.compile(r'GVM(?:US|CN)\d{13}[0-9A-Fa-f]{8,}')
-_LICENSE_ID_RE = re.compile(r'GVM-MB-[0-9A-Fa-f]{16,}')
+_ORDER_ID_RE = re.compile(r'GVM(?:US|CN)\d{13}[0-9A-Fa-f]{8,}', re.IGNORECASE)
+_LICENSE_ID_RE = re.compile(r'GVM-MB-[0-9A-Fa-f]{16,}', re.IGNORECASE)
 _KNOWN_SECRET_PREFIX_RE = re.compile(
     r'\b(?:sk-ant-[A-Za-z0-9_-]{12,}|sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9_]{16,}|AIza[0-9A-Za-z_-]{20,}|glpat-[A-Za-z0-9_-]{16,}|npm_[A-Za-z0-9]{20,}|hf_[A-Za-z0-9]{20,})\b'
 )

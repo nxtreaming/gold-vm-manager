@@ -83,7 +83,7 @@ EMAIL_RE = re.compile(r'^[^\x00-\x20\x7f@]+@[^\x00-\x20\x7f@]+\.[^\x00-\x20\x7f@
 ACCESS_TOKEN_RE = re.compile(r'^[A-Za-z0-9._~+/=-]{16,512}$')
 CHECKOUT_PATH_RE = re.compile(r'^/checkout/[A-Za-z0-9_]+/[A-Za-z0-9_]+$')
 DOWNLOAD_PATH_RE = re.compile(r'\A/api/files/[0-9]+\.[0-9]+\.[0-9]+/(?:tarball|sig)\Z')
-DOWNLOAD_QUERY_SAFE_RE = re.compile(r'\A[A-Za-z0-9._~%&=/+:,\-@!*()$]*\Z')
+DOWNLOAD_QUERY_SAFE_RE = re.compile(r'\A[A-Za-z0-9._~%&=/+-]*\Z')
 TOP_DIR_RE = re.compile(r'\Agoldvmmanager-mailbox-v([0-9]+\.[0-9]+\.[0-9]+)\Z')
 SEMVER_RE = re.compile(r'\A([0-9]+)\.([0-9]+)\.([0-9]+)\Z')
 HWM_STATE_FILE = 'addon_install_hwm.json'
@@ -490,6 +490,7 @@ def safe_extract_and_check(
     dest_dir,
     min_version=MIN_RELEASE_VERSION,
     strict_greater=False,
+    strict_greater_than=None,
     expected_version=None,
 ):
     """Single-parser streaming safe tar.gz extraction & pre-exec anti-rollback gate."""
@@ -520,6 +521,7 @@ def safe_extract_and_check(
     if pcompat.IS_WINDOWS and parse_semver(eff_min_ver) < parse_semver(MIN_RELEASE_VERSION_WINDOWS):
         eff_min_ver = MIN_RELEASE_VERSION_WINDOWS
     min_sv = parse_semver(eff_min_ver)
+    strict_gt_sv = parse_semver(strict_greater_than) if strict_greater_than is not None else None
     expected_sv = parse_semver(expected_version) if expected_version is not None else None
 
     top = None
@@ -564,6 +566,8 @@ def safe_extract_and_check(
                             if pcompat.IS_WINDOWS and top_sv < parse_semver(MIN_RELEASE_VERSION_WINDOWS):
                                 raise AddonError('windows_min_version_required', f'Windows 端需要 v{MIN_RELEASE_VERSION_WINDOWS} 及以上版本的扩展包', 409)
                             raise AddonError('rollback_rejected', '拒绝安装低于最低允许版本的历史包', 409)
+                        if strict_gt_sv is not None and top_sv <= strict_gt_sv:
+                            raise AddonError('rollback_rejected', '升级包版本必须严格高于当前已安装版本', 409)
                     elif parts[0] != top:
                         raise AddonError('unsafe_archive', '归档顶层目录结构不合法', 502)
 
@@ -1364,11 +1368,8 @@ class AddonUpgradeService:
         if ep.is_file() or os.path.lexists(str(ep)):
             return True
         if pcompat.IS_WINDOWS:
-            try:
-                ptr = self._install_root() / WIN_POINTER_CURRENT
-                if os.path.lexists(str(ptr)):
-                    return True
-            except AddonError:
+            ptr = self._install_root() / WIN_POINTER_FILENAME
+            if os.path.lexists(str(ptr)):
                 return True
         return False
 
@@ -1415,6 +1416,8 @@ class AddonUpgradeService:
                         else:
                             installed = True
                             entry_info = cand_info
+                            if cand_info.get('version'):
+                                self._seed_hwm(cand_info['version'])
                 except Exception:
                     installed = False
             result = (installed, entry_info)
@@ -1820,8 +1823,9 @@ class AddonUpgradeService:
         if not self._install_lock.acquire(blocking=False):
             self._finish_flow(flow_id, 'failed', error_code='install_in_progress')
             return
-        tmp = tempfile.mkdtemp(prefix='gvm-addon-inst-')
+        tmp = None
         try:
+            tmp = tempfile.mkdtemp(prefix='gvm-addon-inst-')
             pcompat.harden_private_path(Path(tmp), is_dir=True)
             lic_tmp = None
             if not use_existing_license:
@@ -1861,11 +1865,6 @@ class AddonUpgradeService:
                 min_ver = installed_ver
             if hwm_ver and parse_semver(hwm_ver) > parse_semver(min_ver):
                 min_ver = hwm_ver
-            strict_greater = False
-            if strict_greater_than:
-                if parse_semver(strict_greater_than) >= parse_semver(min_ver):
-                    min_ver = strict_greater_than
-                strict_greater = True
 
             if prepared_download is not None:
                 dl = prepared_download
@@ -1909,7 +1908,7 @@ class AddonUpgradeService:
                 tar_path,
                 extract_dir,
                 min_version=min_ver,
-                strict_greater=strict_greater,
+                strict_greater_than=strict_greater_than,
                 expected_version=expected_version,
             )
 
@@ -1962,6 +1961,9 @@ class AddonUpgradeService:
             if cur_oid is None:
                 self._clear_pending_order()
         except AddonError as exc:
+            if exc.code == 'update_version_mismatch':
+                with self.lock:
+                    self._last_update_check = None
             if exc.code == 'install_cancelled':
                 self._finish_flow(flow_id, 'cancelled', error_code=None)
             else:
@@ -1969,7 +1971,8 @@ class AddonUpgradeService:
         except Exception:
             self._finish_flow(flow_id, 'failed', error_code='internal_install_error')
         finally:
-            _rmtree_safe(tmp)
+            if tmp:
+                _rmtree_safe(tmp)
             self._install_lock.release()
 
     def configure_hosts(self, hosts):
@@ -2345,10 +2348,14 @@ class AddonUpgradeService:
                     break
         return vm_key, cand
 
-    def _check_lexical_ancestors_no_reparse(self, path_obj):
-        """Walk every lexical component from home_dir down to path_obj refusing any symlink/reparse."""
+    def _check_lexical_ancestors_no_reparse(self, path_obj, *, require_exists=False):
+        """Walk every lexical component from home_dir down to path_obj refusing any symlink/reparse or dot-segment."""
+        raw_str = str(path_obj)
+        raw_segs = [s for s in re.split(r'[\\/]+', raw_str) if s]
+        if any(seg in ('.', '..') for seg in raw_segs):
+            raise AddonError('invalid_bind_response', '信箱目录路径不可包含相对跳级段', 502)
         home_abs = Path(os.path.abspath(str(self.home_dir)))
-        target_abs = Path(os.path.abspath(str(path_obj)))
+        target_abs = Path(os.path.abspath(raw_str))
         try:
             rel_parts = target_abs.relative_to(home_abs).parts
         except ValueError:
@@ -2361,7 +2368,10 @@ class AddonUpgradeService:
         cur = home_abs
         for part in rel_parts:
             cur = cur / part
-            if os.path.lexists(str(cur)) and pcompat.is_reparse_or_symlink(cur):
+            exists = os.path.lexists(str(cur))
+            if require_exists and not exists:
+                raise AddonError('invalid_bind_response', '信箱目录或其祖先目录尚未实际创建', 502)
+            if exists and pcompat.is_reparse_or_symlink(cur):
                 raise AddonError('invalid_bind_response', '信箱目录或祖先路径不能为符号链接或重解析点', 502)
 
     def _validate_bind_dirs(self, dry, live=None):
@@ -2390,9 +2400,7 @@ class AddonUpgradeService:
             raise AddonError('invalid_bind_response', '信箱目录必须为同级 in / out 兄弟目录结构', 502)
         first_seg = in_parts[len(home_parts)]
         if (first_seg.startswith('.')
-                or first_seg == 'onedrive'
-                or first_seg.startswith('onedrive ')
-                or first_seg.startswith('onedrive-')
+                or first_seg.startswith('onedrive')
                 or first_seg in _BIND_FORBIDDEN_HOME_ROOTS):
             raise AddonError('invalid_bind_response', '拒绝将系统敏感目录或云同步目录作为信箱目录', 502)
         if live is not None:
@@ -2400,8 +2408,10 @@ class AddonUpgradeService:
             l_out = live.get('out_dir')
             if l_in != in_dir or l_out != out_dir:
                 raise AddonError('invalid_bind_response', '信箱预检与初始化目录不一致', 502)
-            self._check_lexical_ancestors_no_reparse(Path(l_in))
-            self._check_lexical_ancestors_no_reparse(Path(l_out))
+            self._check_lexical_ancestors_no_reparse(Path(l_in), require_exists=True)
+            self._check_lexical_ancestors_no_reparse(Path(l_out), require_exists=True)
+            if not os.path.isdir(l_in) or not os.path.isdir(l_out):
+                raise AddonError('invalid_bind_response', '初始化后信箱目录未就绪', 502)
         return os.path.normpath(in_dir), os.path.normpath(out_dir)
 
     def _mint_conflict_token(self, vm_key, snapshot_digest, reason):

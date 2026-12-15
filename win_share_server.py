@@ -41,7 +41,7 @@ _DANGEROUS_WRITE_EXTS = frozenset({
     '.searchconnector-ms', '.settingcontent-ms', '.website',
 })
 _CLSID_DIR_RE = re.compile(
-    r'\.\{[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\}[. ]*$'
+    r'\.\{[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\}[. ]*\Z'
 )
 
 
@@ -90,8 +90,17 @@ def _apply_motw(target: Path) -> None:
     if not pcompat.IS_WINDOWS:
         return
     try:
+        st_before = target.lstat()
+    except OSError:
+        st_before = None
+    try:
         with open(f'{target}:Zone.Identifier', 'wb') as zf:
             zf.write(b'[ZoneTransfer]\r\nZoneId=3\r\n')
+        if st_before is not None:
+            try:
+                os.utime(target, ns=(st_before.st_atime_ns, st_before.st_mtime_ns))
+            except OSError:
+                pass
     except OSError:
         pass
 
@@ -318,8 +327,8 @@ class _ShareWebDAVHandler(BaseHTTPRequestHandler):
             except OSError:
                 valid_entries = []
             if truncated:
-                diag.record_download_event(component='win_share_server', stage='error', error_code='propfind_truncated')
-            valid_entries.sort(key=lambda item: item[0])
+                diag.record_download_event(component='win_share_server', stage='warning', error_code='propfind_truncated')
+            valid_entries.sort(key=lambda item: (os.path.normcase(item[0]), item[0]))
             for name, child, cst in valid_entries:
                 try:
                     child_href = base_href + urllib.parse.quote(name)

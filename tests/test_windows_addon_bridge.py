@@ -267,10 +267,11 @@ class AddonBridgeWindowsCrossPlatformTests(unittest.TestCase):
 
     def test_compute_alias_candidate_sanitizes_windows_reserved_vm_names(self):
         with tempfile.TemporaryDirectory() as td:
+            store = {}
             svc = addon_bridge.AddonUpgradeService(
-                lambda _n, default=None: default if default is not None else {},
-                lambda _n, _v: None,
-                lambda _n: None,
+                lambda n, default=None: store.get(n, default),
+                lambda n, v: store.__setitem__(n, v),
+                lambda n: store.pop(n, None),
                 home_dir=td,
             )
             with mock.patch.object(pcompat, 'IS_WINDOWS', True):
@@ -282,10 +283,11 @@ class AddonBridgeWindowsCrossPlatformTests(unittest.TestCase):
 
     def test_status_returns_supported_and_platform(self):
         with tempfile.TemporaryDirectory() as td:
+            store = {}
             svc = addon_bridge.AddonUpgradeService(
-                lambda _n, default=None: default if default is not None else {},
-                lambda _n, _v: None,
-                lambda _n: None,
+                lambda n, default=None: store.get(n, default),
+                lambda n, v: store.__setitem__(n, v),
+                lambda n: store.pop(n, None),
                 home_dir=td,
             )
             st = svc.status()
@@ -446,10 +448,11 @@ class WindowsLiveAddonBridgeTests(unittest.TestCase):
             pcompat.harden_private_path(root, is_dir=True)
             pcompat.harden_private_path(ep.parent, is_dir=True)
             pcompat.harden_private_path(ep, is_dir=False)
+            store = {}
             svc = addon_bridge.AddonUpgradeService(
-                lambda _n, default=None: default if default is not None else {},
-                lambda _n, _v: None,
-                lambda _n: None,
+                lambda n, default=None: store.get(n, default),
+                lambda n, v: store.__setitem__(n, v),
+                lambda n: store.pop(n, None),
                 home_dir=td,
             )
             with self.assertRaises(addon_bridge.AddonError) as ctx:
@@ -521,10 +524,11 @@ class WindowsLiveAddonBridgeTests(unittest.TestCase):
                 else:
                     Path(dest).write_text('-----BEGIN SSH SIGNATURE-----\nfake\n-----END SSH SIGNATURE-----\n', encoding='ascii')
 
+            store = {}
             svc = addon_bridge.AddonUpgradeService(
-                lambda _n, default=None: default if default is not None else {},
-                lambda _n, _v: None,
-                lambda _n: None,
+                lambda n, default=None: store.get(n, default),
+                lambda n, v: store.__setitem__(n, v),
+                lambda n: store.pop(n, None),
                 home_dir=fake_home,
                 http_json=fake_http_json,
                 http_download=fake_http_dl,
@@ -536,6 +540,7 @@ class WindowsLiveAddonBridgeTests(unittest.TestCase):
                 license_obj={'payload': '{}', 'signature': '-----BEGIN SSH SIGNATURE-----'},
             )
             self.assertEqual(svc._flow['status'], 'installed', svc._flow)
+            self.assertEqual(store.get(addon_bridge.HWM_STATE_FILE, {}).get('min_installed_version'), '1.0.9')
             st = svc.status()
             self.assertTrue(st['installed'], st)
             self.assertEqual(st['version'], '1.0.9')

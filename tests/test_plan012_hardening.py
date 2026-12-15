@@ -110,7 +110,7 @@ class TestPlan012AddonBridgeHardening(unittest.TestCase):
     # --- G-7: validate_download_url safe query & diag host ---
     def test_validate_download_url_allows_signed_and_t1_rejects_unsafe(self):
         for good in (
-            'https://goldvmmanager.com/api/files/1.0.9/tarball?lid=GVM-MB-TEST0001&exp=2026-12-14T23:00:00Z&sig=aa+b/c=',
+            'https://goldvmmanager.com/api/files/1.0.9/tarball?lid=GVM-MB-TEST0001&exp=1799999999&sig=aa+b/c=',
             'https://goldvmmanager.com/api/files/1.0.9/sig?t=1',
             'https://goldvmmanager.com/api/files/1.0.9/tarball',
         ):
@@ -279,23 +279,189 @@ class TestPlan012AddonBridgeHardening(unittest.TestCase):
         self.assertEqual(svc._flow['error_code'], 'update_version_mismatch')
         self.assertEqual(entry_called, [])
 
+    # --- P1-1: Windows G-1 marker & HWM regression tests (runnable on macOS/Linux CI too!) ---
+    def test_hwm_windows_first_install_and_corrupt_pointer_recovery(self):
+        with mock.patch.object(pcompat, 'IS_WINDOWS', True), \
+                mock.patch.object(pcompat, 'verify_windows_owner', return_value=True), \
+                mock.patch.object(pcompat, 'harden_private_path', return_value=None), \
+                mock.patch.object(pcompat, 'open_nofollow', side_effect=lambda p, f, m=0o600: os.open(str(p), f, m)):
+            svc = self._make_svc()
+            # (1) Empty Windows home -> _has_existing_install_marker() MUST return False (not NameError!)
+            self.assertFalse(svc._has_existing_install_marker())
+
+            # (2) Corrupt current-release.txt exists -> marker is True; without HWM -> installed_version_unknown
+            inst_root = self.home_dir / 'AppData' / 'Local' / 'GoldVMManager-Mailbox'
+            inst_root.mkdir(parents=True, exist_ok=True)
+            (inst_root / addon_bridge.WIN_POINTER_FILENAME).write_bytes(b'../evil\n')
+            self.assertTrue(svc._has_existing_install_marker())
+
+            svc._flow = {'flow_id': 'f_win_unknown', 'status': 'installing', 'step': 'downloading'}
+            svc._execute_verified_install(
+                'f_win_unknown',
+                license_obj={'payload': '{}', 'signature': 'sig'},
+                prepared_download={
+                    'download_url': 'https://goldvmmanager.com/api/files/1.0.10/tarball?lid=GVM-MB-0123456789abcdef&exp=1799999999&sig=AbCdEf0123_-',
+                    'signature_url': 'https://goldvmmanager.com/api/files/1.0.10/sig?lid=GVM-MB-0123456789abcdef&exp=1799999999&sig=AbCdEf0123_-',
+                },
+            )
+            self.assertEqual(svc._flow['status'], 'failed')
+            self.assertEqual(svc._flow['error_code'], 'installed_version_unknown')
+
+            # (3) With HWM = 1.0.10 -> rejects 1.0.9 rollback; allows >= 1.0.10 self-heal (and proceeds past marker gate)
+            svc._seed_hwm('1.0.10')
+            tar_109 = _make_release_tarball(self.tmp / 'v109.tar.gz', '1.0.9')
+            svc._http_download = lambda url, dest, **_kw: (
+                shutil.copyfile(tar_109, dest) if '/tarball' in url else Path(dest).write_text('sig', encoding='ascii')
+            )
+            svc._flow = {'flow_id': 'f_win_hwm_rb', 'status': 'installing', 'step': 'downloading'}
+            svc._execute_verified_install(
+                'f_win_hwm_rb',
+                license_obj={'payload': '{}', 'signature': 'sig'},
+                prepared_download={
+                    'download_url': 'https://goldvmmanager.com/api/files/1.0.9/tarball?t=1',
+                    'signature_url': 'https://goldvmmanager.com/api/files/1.0.9/sig?t=1',
+                },
+            )
+            self.assertEqual(svc._flow['status'], 'failed')
+            self.assertEqual(svc._flow['error_code'], 'rollback_rejected')
+
+    # --- P2-2 / P2-4 / P2-5: apply_update positive, invalid_version, mismatch clears check, HWM >= vs strict > ---
+    def test_apply_update_positive_clears_check_and_mismatch_invalidates(self):
+        with mock.patch.object(pcompat, 'IS_WINDOWS', False):
+            tar_110 = _make_release_tarball(self.tmp / 'v110.tar.gz', '1.1.0')
+            svc = self._make_svc(tar_source=tar_110)
+            # P2-2: installed = 1.0.9, HWM = 1.1.0 -> upgrading to 1.1.0 MUST be allowed (>= HWM and > installed)
+            svc._seed_hwm('1.1.0')
+
+            # P2-5 negative: target with trailing newline rejected with invalid_version
+            with self.assertRaises(addon_bridge.AddonError) as ctx_nl:
+                svc.apply_update('1.1.0\n')
+            self.assertEqual(ctx_nl.exception.code, 'invalid_version')
+
+            # Simulate check_update -> 1.1.0
+            def fake_run(args, entry_path=None, timeout=60):
+                if args[0] == 'check-update':
+                    return 0, {'ok': True, 'update_available': True, 'within_update_window': True, 'installed_version': '1.0.9', 'latest_version': '1.1.0'}
+                if args[0] == 'prepare-update':
+                    return 0, {
+                        'ok': True,
+                        'download_url': 'https://goldvmmanager.com/api/files/1.1.0/tarball?lid=GVM-MB-0123456789abcdef&exp=1799999999&sig=AbCdEf0123_-',
+                        'signature_url': 'https://goldvmmanager.com/api/files/1.1.0/sig?lid=GVM-MB-0123456789abcdef&exp=1799999999&sig=AbCdEf0123_-',
+                    }
+                if args[0] == 'install':
+                    return 0, {'ok': True, 'version': '1.1.0'}
+                return 0, {'ok': True, 'version': '1.0.9'}
+
+            svc._run_entry = fake_run
+            svc._installed_version = lambda: '1.0.9'
+            svc.check_update()
+            self.assertIsNotNone(svc._last_update_check)
+
+            # Positive upgrade executes and clears _last_update_check
+            svc._flow = {'flow_id': 'f_up_ok', 'status': 'installing', 'step': 'downloading'}
+            svc._execute_verified_install(
+                'f_up_ok',
+                use_existing_license=True,
+                prepared_download={
+                    'download_url': 'https://goldvmmanager.com/api/files/1.1.0/tarball?lid=GVM-MB-0123456789abcdef&exp=1799999999&sig=AbCdEf0123_-',
+                    'signature_url': 'https://goldvmmanager.com/api/files/1.1.0/sig?lid=GVM-MB-0123456789abcdef&exp=1799999999&sig=AbCdEf0123_-',
+                },
+                strict_greater_than='1.0.9',
+                expected_version='1.1.0',
+            )
+            self.assertEqual(svc._flow['status'], 'installed', svc._flow)
+            self.assertIsNone(svc._last_update_check)
+
+            # P2-4: update_version_mismatch also invalidates _last_update_check
+            svc.check_update()
+            self.assertIsNotNone(svc._last_update_check)
+            tar_120 = _make_release_tarball(self.tmp / 'v120.tar.gz', '1.2.0')
+            svc._http_download = lambda url, dest, **_kw: (
+                shutil.copyfile(tar_120, dest) if '/tarball' in url else Path(dest).write_text('sig', encoding='ascii')
+            )
+            svc._flow = {'flow_id': 'f_up_mm', 'status': 'installing', 'step': 'downloading'}
+            svc._execute_verified_install(
+                'f_up_mm',
+                use_existing_license=True,
+                prepared_download={
+                    'download_url': 'https://goldvmmanager.com/api/files/1.2.0/tarball?t=1',
+                    'signature_url': 'https://goldvmmanager.com/api/files/1.2.0/sig?t=1',
+                },
+                strict_greater_than='1.0.9',
+                expected_version='1.1.0',
+            )
+            self.assertEqual(svc._flow['error_code'], 'update_version_mismatch')
+            self.assertIsNone(svc._last_update_check)
+
+    # --- N2: Real worker.js signed download URL query format smoke check ---
+    def test_validate_download_url_matches_live_worker_query_format(self):
+        live_url = (
+            'https://goldvmmanager.com/api/files/1.0.10/tarball'
+            '?lid=GVM-MB-0123456789abcdef0123456789abcdef&exp=1799999999&sig=AbCdEf0123456789_-zZ'
+        )
+        self.assertEqual(
+            addon_bridge.validate_download_url(live_url, 'https://goldvmmanager.com'),
+            live_url,
+        )
+        # Disallowed characters outside PLAN G-7 charset MUST fail
+        for bad_q in ('?lid=1&sig=a:b', '?lid=1&sig=a,b', '?lid=1&sig=a$b'):
+            with self.assertRaises(addon_bridge.AddonError):
+                addon_bridge.validate_download_url(
+                    'https://goldvmmanager.com/api/files/1.0.10/tarball' + bad_q,
+                    'https://goldvmmanager.com',
+                )
+
     # --- G-3: _validate_bind_dirs depth, sibling structure, sensitive roots, lexical ancestor symlink ---
     def test_validate_bind_dirs_positive_and_negative(self):
         svc = self._make_svc()
-        # Positive: dry-run (not yet existing) and live
+        # Positive: dry-run (not yet existing) and live (must actually exist on disk!)
         good_in = self.home_dir / 'mailboxes' / 'vm1' / 'in'
         good_out = self.home_dir / 'mailboxes' / 'vm1' / 'out'
         res = svc._validate_bind_dirs({'in_dir': str(good_in), 'out_dir': str(good_out)})
         self.assertEqual(res, (os.path.normpath(str(good_in)), os.path.normpath(str(good_out))))
 
-        # Negative: sensitive roots (AppData, Documents, Applications, .ssh, OneDrive - Org, 3D Objects)
-        for root_name in ('AppData', 'Documents', 'Applications', '.ssh', 'OneDrive', 'OneDrive - Acme Corp', '3D Objects'):
+        # P2-8: live-stage check MUST fail if directories were not actually created
+        with self.assertRaises(addon_bridge.AddonError) as ctx_live_missing:
+            svc._validate_bind_dirs(
+                {'in_dir': str(good_in), 'out_dir': str(good_out)},
+                live={'in_dir': str(good_in), 'out_dir': str(good_out)},
+            )
+        self.assertEqual(ctx_live_missing.exception.code, 'invalid_bind_response')
+
+        # Once created, live-stage check succeeds
+        good_in.mkdir(parents=True)
+        good_out.mkdir(parents=True)
+        res_live = svc._validate_bind_dirs(
+            {'in_dir': str(good_in), 'out_dir': str(good_out)},
+            live={'in_dir': str(good_in), 'out_dir': str(good_out)},
+        )
+        self.assertEqual(res_live, (os.path.normpath(str(good_in)), os.path.normpath(str(good_out))))
+
+        # Negative: sensitive roots including OneDrive_Acme (P2-6)
+        for root_name in ('AppData', 'Documents', 'Applications', '.ssh', 'OneDrive', 'OneDrive - Acme Corp', 'OneDrive_Acme', '3D Objects'):
             bad_in = self.home_dir / root_name / 'vm1' / 'in'
             bad_out = self.home_dir / root_name / 'vm1' / 'out'
             with self.subTest(root_name=root_name):
                 with self.assertRaises(addon_bridge.AddonError) as ctx:
                     svc._validate_bind_dirs({'in_dir': str(bad_in), 'out_dir': str(bad_out)})
                 self.assertEqual(ctx.exception.code, 'invalid_bind_response')
+
+        # P2-7: lexical '..' / '.' segments rejected before abspath folding
+        with self.assertRaises(addon_bridge.AddonError) as ctx_dotdot:
+            svc._validate_bind_dirs({
+                'in_dir': str(self.home_dir) + '/link/../mailboxes/vm1/in',
+                'out_dir': str(self.home_dir) + '/link/../mailboxes/vm1/out',
+            })
+        self.assertEqual(ctx_dotdot.exception.code, 'invalid_bind_response')
+
+        # P2-8: Windows UNC path rejected
+        with mock.patch.object(pcompat, 'IS_WINDOWS', True):
+            with self.assertRaises(addon_bridge.AddonError) as ctx_unc:
+                svc._validate_bind_dirs({
+                    'in_dir': r'\\evil\share\vm1\in',
+                    'out_dir': r'\\evil\share\vm1\out',
+                })
+            self.assertEqual(ctx_unc.exception.code, 'invalid_bind_response')
 
         # Negative: wrong leaf names or non-sibling
         with self.assertRaises(addon_bridge.AddonError):
@@ -382,6 +548,14 @@ class TestPlan012WinShareServerAndDiagnostics(unittest.TestCase):
             self.assertTrue(wss._is_dangerous_write_name(bad_dir), bad_dir)
         st_clsid, _ = self._req('MKCOL', '/work/foo.%7B645FF040-5081-101B-9F08-00AA002F954E%7D')
         self.assertEqual(st_clsid, 403)
+        # P2-10: MOVE onto CLSID directory name MUST also return 403
+        st_mv_dir_src, _ = self._req('MKCOL', '/work/plain_dir')
+        self.assertEqual(st_mv_dir_src, 201)
+        st_mv_clsid, _ = self._req(
+            'MOVE', '/work/plain_dir',
+            headers={'Destination': '/work/plain.%7B645FF040-5081-101B-9F08-00AA002F954E%7D'},
+        )
+        self.assertEqual(st_mv_clsid, 403)
 
     # --- G-8: Bounded PROPFIND with 4N scan cap ---
     def test_propfind_bounded_scan_and_sorted_output(self):
@@ -405,6 +579,8 @@ class TestPlan012WinShareServerAndDiagnostics(unittest.TestCase):
             ('GVMUS1234567890123ABCDEF01a9', '[REDACTED_ORDER_ID]', 'ABCDEF01a9'),
             ('id_GVM-MB-0123456789abcdef', '[REDACTED_LICENSE_ID]', '0123456789abcdef'),
             ('xGVM-MB-0123456789abcdef99z', '[REDACTED_LICENSE_ID]', '0123456789abcdef99'),
+            ('gvmus1234567890123abcdef12', '[REDACTED_ORDER_ID]', '1234567890123abcdef12'),
+            ('gvm-mb-0123456789abcdef', '[REDACTED_LICENSE_ID]', '0123456789abcdef'),
         ]
         for raw, token, secret in cases:
             with self.subTest(raw=raw):
