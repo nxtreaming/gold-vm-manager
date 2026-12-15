@@ -68,11 +68,11 @@ Debian 桌面使用 TigerVNC。首次使用请将 TigerVNC.app 安装到“应�
    打开 **Gold VM Manager（macOS `v1.7.9+` / Windows `v1.7.19+`）** → 点击左侧栏 **「✨ 升级信箱版」**（不需要时可点右侧 `×` 一键隐藏，随时可恢复）→ 完成付款后自动检测状态并执行 Ed25519 验签安装 → 在界面内勾选写入 AI 总控 Skill，并一键为已有 Debian / macOS 虚拟机挂载只读 `agent-in` 与读写 `agent-out`（Windows 端仅支持 Debian 虚拟机；也支持导入本地 `.gvmlic` 或凭订单号 + 邮箱一键找回）。
 2. **方式 2 · 图形化一键安装器 `.dmg` / `.exe`（新手小白免敲命令）：**
    在 [goldvmmanager.com](https://goldvmmanager.com) 获取许可证后，按系统下载图形安装向导（校验和见 [`SHA256SUMS.txt`](https://goldvmmanager.com/SHA256SUMS.txt)）：
-   - **macOS (Apple Silicon)**：原生 Swift 向导 [`GoldVMManager-Mailbox-Installer-v1.0.9-arm64.dmg`](https://goldvmmanager.com/downloads/installer/GoldVMManager-Mailbox-Installer-v1.0.9-arm64.dmg)（Preview 未公证版，首次打开右键选「打开」；自动检测 Xcode CLT 并按固定 SHA-256 补装开源底座 `v1.7.19`）；
-   - **Windows 10/11 x64**：原生 Win32 向导 [`GoldVMManager-Mailbox-Installer-v1.0.9-win64.exe`](https://goldvmmanager.com/downloads/installer/GoldVMManager-Mailbox-Installer-v1.0.9-win64.exe)（Preview 未 EV 签名版，SmartScreen 拦截点「更多信息 → 仍要运行」；自动按固定 SHA-256 补装开源底座 `v1.7.19`）。
+   - **macOS (Apple Silicon)**：原生 Swift 向导 [`GoldVMManager-Mailbox-Installer-v1.0.10-arm64.dmg`](https://goldvmmanager.com/downloads/installer/GoldVMManager-Mailbox-Installer-v1.0.10-arm64.dmg)（Preview 未公证版，首次打开右键选「打开」；自动检测 Xcode CLT 并按固定 SHA-256 补装开源底座 `v1.7.20`）；
+   - **Windows 10/11 x64**：原生 Win32 向导 [`GoldVMManager-Mailbox-Installer-v1.0.10-win64.exe`](https://goldvmmanager.com/downloads/installer/GoldVMManager-Mailbox-Installer-v1.0.10-win64.exe)（Preview 未 EV 签名版，SmartScreen 拦截点「更多信息 → 仍要运行」；自动按固定 SHA-256 补装开源底座 `v1.7.20`）。
    双端向导均支持导入 `.gvmlic` 或凭订单号找回并完成安装，且内置「导出诊断日志」脱敏排错入口。
 3. **方式 3 · 一条命令全包安装（开发者 / 支持两步离线验签审计）：**
-   未安装开源底座时会自动从官方镜像下载并强校验 SHA-256 补装 `Gold VM 管理器 v1.7.19`（macOS `.dmg` / Windows `win64-setup.exe`），并完成 `v1.0.9` 信箱版双公钥 Ed25519 验签安装（支持双端运行前自检、客机启动早期连崩自动回切、按任务/问答显式指定 `--model`，以及解绑/删机自动释放客机槽位）：
+   未安装开源底座时会自动从官方镜像下载并强校验 SHA-256 补装 `Gold VM 管理器 v1.7.20`（macOS `.dmg` / Windows `win64-setup.exe`），并完成 `v1.0.10` 信箱版双公钥 Ed25519 验签安装（支持双端运行前自检、客机启动早期连崩自动回切、按任务/问答显式指定 `--model`，以及解绑/删机自动释放客机槽位）：
 
    ```bash
    # macOS (Apple Silicon)
