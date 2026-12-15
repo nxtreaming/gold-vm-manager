@@ -2383,7 +2383,7 @@ class AddonUpgradeService:
         out_p = Path(out_dir)
         if not in_p.is_absolute() or not out_p.is_absolute():
             raise AddonError('invalid_bind_response', '扩展返回的信箱目录不是绝对路径', 502)
-        if pcompat.IS_WINDOWS and (not pcompat.is_local_drive_path(in_p) or not pcompat.is_local_drive_path(out_p)):
+        if pcompat.IS_WINDOWS and (not pcompat.is_local_drive_path(in_dir) or not pcompat.is_local_drive_path(out_dir)):
             raise AddonError('invalid_bind_response', 'Windows 信箱目录必须位于本地磁盘驱动器', 502)
         self._check_lexical_ancestors_no_reparse(in_p)
         self._check_lexical_ancestors_no_reparse(out_p)
