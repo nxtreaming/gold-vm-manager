@@ -26,7 +26,11 @@
   </picture>
 </a>
 
-![v1.7.5 实机演示：打开 linux-1 的 Debian 桌面，在终端输入 nihao，按空格得到“你好”](docs/media/debian-desktop-v1.7.5.gif)
+### 🎬 2 分钟实机演示：Astra 6.3 安全并发跑 5 路 Claude Code（Mac & Windows）
+
+[![干货分享 Astra 6.3 安全的并发跑 5 路 Claude Code（点击观看 02:11 实机视频）](docs/media/video-cover-5way-16x9.webp)](https://www.bilibili.com/video/BV1qVUNzUEWk/)
+
+**[📺 在 B 站观看（02:11 · 国内免代理）](https://www.bilibili.com/video/BV1qVUNzUEWk/)** · **[▶️ 在 YouTube 观看（02:11）](https://www.youtube.com/watch?v=3Mir8scy-XA)** · [查看旧版 Debian 桌面输入法 GIF 演示](docs/media/debian-desktop-v1.7.5.gif)
 
 ## Debian 桌面快速开始
 

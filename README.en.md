@@ -26,7 +26,11 @@ Give Claude Desktop and Claude Code their own Debian desktop on an Apple Silicon
   </picture>
 </a>
 
-![v1.7.5 in action: open the linux-1 Debian desktop, type nihao in the terminal and press Space to enter 你好](docs/media/debian-desktop-v1.7.5.gif)
+### 🎬 2-Minute Live Demo: 5-Way Parallel Claude Code with Astra 6.3 (Mac & Windows)
+
+[![2-Minute Live Demo: 5-Way Parallel Claude Code with Astra 6.3 (Watch 02:11 Video)](docs/media/video-cover-5way-16x9.webp)](https://www.youtube.com/watch?v=3Mir8scy-XA)
+
+**[▶️ Watch on YouTube (02:11)](https://www.youtube.com/watch?v=3Mir8scy-XA)** · **[📺 Watch on Bilibili (02:11 · CN Direct)](https://www.bilibili.com/video/BV1qVUNzUEWk/)** · [View earlier Debian Pinyin GIF demo](docs/media/debian-desktop-v1.7.5.gif)
 
 ## Quick start with a Debian desktop
 
