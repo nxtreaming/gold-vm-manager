@@ -52,7 +52,7 @@ else:
     oneclick = None
 
 APP = 'gold-vm-manager'
-VERSION = '1.7.20'
+VERSION = '1.7.21'
 # Monotonic release build number shared with bootstrap/install_app/installer/csproj (G04).
 BUILD_NUMBER = bootstrap.BUILD_NUMBER
 VERSION_BUILD_LABEL = f'v{VERSION} · 构建 {BUILD_NUMBER}'

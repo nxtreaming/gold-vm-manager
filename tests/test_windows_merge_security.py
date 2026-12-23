@@ -119,9 +119,9 @@ class PolicyBaselineAndInvariantsTests(unittest.TestCase):
     def test_build_number_four_way_consistency(self):
         # PLAN_011 §2.1 / M1: bootstrap == install_app CFBundleVersion == installer.iss == csproj FileVersion.
         info = build_windows_bundle.verify_version_and_policy_invariants(ROOT)
-        self.assertEqual(bootstrap.BUILD_NUMBER, 36)
+        self.assertEqual(bootstrap.BUILD_NUMBER, 37)
         self.assertIs(type(bootstrap.BUILD_NUMBER), int)
-        self.assertGreater(bootstrap.BUILD_NUMBER, 35)
+        self.assertGreater(bootstrap.BUILD_NUMBER, 36)
         self.assertEqual(info['build_number'], bootstrap.BUILD_NUMBER)
         self.assertEqual(len(info['build_numbers']), 4)
         self.assertEqual(set(info['build_numbers'].values()), {str(bootstrap.BUILD_NUMBER)})
@@ -141,11 +141,11 @@ class PolicyBaselineAndInvariantsTests(unittest.TestCase):
     def test_build_number_drift_is_rejected(self):
         orig_read_text = Path.read_text
         drifts = {
-            'windows/installer.iss': ('#define MyAppBuildNumber "36"', '#define MyAppBuildNumber "37"'),
-            'windows/GoldVMManager/GoldVMManager.csproj': ('<FileVersion>1.7.20.36</FileVersion>',
-                                                           '<FileVersion>1.7.20.34</FileVersion>'),
-            'install_app.py': ("'CFBundleVersion':'36'", "'CFBundleVersion':'35'"),
-            'bootstrap.py': ('BUILD_NUMBER = 36', 'BUILD_NUMBER = 35'),
+            'windows/installer.iss': ('#define MyAppBuildNumber "37"', '#define MyAppBuildNumber "38"'),
+            'windows/GoldVMManager/GoldVMManager.csproj': ('<FileVersion>1.7.21.37</FileVersion>',
+                                                           '<FileVersion>1.7.21.35</FileVersion>'),
+            'install_app.py': ("'CFBundleVersion':'37'", "'CFBundleVersion':'36'"),
+            'bootstrap.py': ('BUILD_NUMBER = 37', 'BUILD_NUMBER = 36'),
         }
         for rel, (old, new) in drifts.items():
             fname = Path(rel).name
