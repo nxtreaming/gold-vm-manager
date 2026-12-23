@@ -1,9 +1,10 @@
 """Transactional backup, rollback, recovery, summary validation, and serial parsing for
-in-place Debian Claude upgrades (PLAN_013 v1.5).
+in-place Debian Claude upgrades (PLAN_013 v1.5 + Code Review Round 1 hardening).
 
 All disk mutations occur strictly under the VM's exclusive `run.lock` while no VM or
-`qemu-img` child process is alive. Transaction state (`claude-upgrade-transaction.json`)
-is completely separate from runtime `status.json` and historical `last-claude-upgrade.json`.
+`qemu-img` / `cp -c` child process is alive. Transaction state
+(`claude-upgrade-transaction.json`) is completely separate from runtime `status.json`
+and historical `last-claude-upgrade.json`.
 """
 from __future__ import annotations
 
@@ -19,11 +20,11 @@ import subprocess
 import time
 from typing import Callable
 
-import managed_registry as registry
 import platform_compat as pcompat
 
 TX_FILENAME = 'claude-upgrade-transaction.json'
 SUMMARY_FILENAME = 'last-claude-upgrade.json'
+DISK_TOOL_FILENAME = 'disk-tool.json'
 
 VALID_TARGETS = ('all', 'desktop', 'cli')
 GUEST_PHASES = (
@@ -62,6 +63,14 @@ VALID_TX_STATES = (
     'rollback_pending',
     'cleanup_pending',
     'recovery_required',
+)
+VALID_RECOVERY_FROM_STATES = (
+    'preparing_backup',
+    'backup_verified',
+    'guest_running',
+    'commit_pending',
+    'rollback_pending',
+    'cleanup_pending',
 )
 VALID_ERROR_CODES = frozenset({
     'wrong_state',
@@ -184,15 +193,33 @@ def _is_strict_int(val: object) -> bool:
     return type(val) is int
 
 
+def _lstat_or_none(path: Path) -> os.stat_result | None:
+    """Return os.lstat(path), returning None ONLY on FileNotFoundError (CR-M08 fail-closed)."""
+    try:
+        return os.lstat(path)
+    except FileNotFoundError:
+        return None
+
+
+def _expected_backup_id(tx_id: str, backup_kind: str) -> str:
+    return f'gvm-upg-{tx_id}' if backup_kind == 'qcow2_internal' else f'disk.raw.upgrade-{tx_id}'
+
+
 def _read_bounded_private_json(path: Path, *, max_bytes: int) -> tuple[object | None, bool]:
     """Read a bounded regular non-symlink JSON file. Returns (doc, corrupt_or_unsafe).
 
-    Returns (None, False) if the file does not exist.
-    Returns (None, True) if symlink/reparse, oversized, unreadable, or invalid JSON.
+    Returns (None, False) ONLY if the file definitively does not exist (FileNotFoundError).
+    Returns (None, True) on symlink/reparse, permission/stat error, oversized, or invalid JSON.
     """
     path = Path(path)
-    if pcompat.is_reparse_or_symlink(path):
+    try:
+        if pcompat.is_reparse_or_symlink(path):
+            return None, True
+        st_pre = _lstat_or_none(path)
+    except OSError:
         return None, True
+    if st_pre is None:
+        return None, False
     try:
         fd = pcompat.open_nofollow(path, os.O_RDONLY)
     except FileNotFoundError:
@@ -239,7 +266,7 @@ def _validate_component(comp: object) -> dict | None:
 
 
 def validate_summary(doc: object) -> dict | None:
-    """Strictly validate last-claude-upgrade.json per PLAN_013 §5.3 cross-field rules."""
+    """Strictly validate last-claude-upgrade.json per PLAN_013 §5.3 + CR-L01 cross-field rules."""
     if type(doc) is not dict or set(doc) != _SUMMARY_KEYS:
         return None
     if not _is_strict_int(doc.get('version')) or doc['version'] != 1:
@@ -274,11 +301,13 @@ def validate_summary(doc: object) -> dict | None:
     if dt_start is None or dt_finish is None or dt_start > dt_finish:
         return None
 
-    # Cross-field target vs skipped rules.
+    # Cross-field target vs skipped rules (CR-L01: targeted component can NEVER be skipped).
     d_st, c_st = desktop['status'], cli['status']
-    if target == 'desktop' and c_st != 'skipped':
+    if target == 'desktop' and (c_st != 'skipped' or d_st == 'skipped'):
         return None
-    if target == 'cli' and d_st != 'skipped':
+    if target == 'cli' and (d_st != 'skipped' or c_st == 'skipped'):
+        return None
+    if target == 'all' and d_st == 'skipped' and c_st == 'skipped':
         return None
 
     # Cross-field overall_status, component status, error_code, and disk_outcome rules.
@@ -291,10 +320,6 @@ def validate_summary(doc: object) -> dict | None:
         if disk_outcome != 'committed' or error_code is not None:
             return None
         if target == 'all' and (d_st == 'skipped' or c_st == 'skipped'):
-            return None
-        if target == 'desktop' and d_st == 'skipped':
-            return None
-        if target == 'cli' and c_st == 'skipped':
             return None
         if d_st == 'failed' or c_st == 'failed':
             return None
@@ -340,8 +365,26 @@ def validate_summary(doc: object) -> dict | None:
     }
 
 
-def validate_transaction(doc: object) -> dict | None:
-    """Validate claude-upgrade-transaction.json strictly."""
+def _is_valid_windows_file_id(fid: object) -> bool:
+    return (
+        type(fid) is list
+        and len(fid) == 3
+        and all(_is_strict_int(x) and x >= 0 for x in fid)
+        and (fid[1] > 0 or fid[2] > 0)
+    )
+
+
+def validate_transaction(
+    doc: object,
+    *,
+    expected_vm_id: str | None = None,
+    expected_disk_name: str | None = None,
+    expected_disk_format: str | None = None,
+    expected_backup_kind: str | None = None,
+    expected_backing_generation: str | None = None,
+    check_backing_generation: bool = False,
+) -> dict | None:
+    """Validate claude-upgrade-transaction.json with full cross-field invariants (CR-H04)."""
     if type(doc) is not dict or set(doc) != _TX_KEYS:
         return None
     if not _is_strict_int(doc.get('version')) or doc['version'] != 1:
@@ -367,16 +410,11 @@ def validate_transaction(doc: object) -> dict | None:
     if not _is_strict_int(doc.get('disk_size_bytes')) or doc['disk_size_bytes'] <= 0:
         return None
     orig_inode = doc.get('orig_disk_inode')
-    if orig_inode is not None and (not _is_strict_int(orig_inode) or orig_inode < 0):
+    if orig_inode is not None and (not _is_strict_int(orig_inode) or orig_inode <= 0):
         return None
     orig_file_id = doc.get('orig_disk_file_id')
-    if orig_file_id is not None:
-        if (
-            type(orig_file_id) is not list
-            or len(orig_file_id) != 3
-            or not all(_is_strict_int(x) and x >= 0 for x in orig_file_id)
-        ):
-            return None
+    if orig_file_id is not None and not _is_valid_windows_file_id(orig_file_id):
+        return None
     backing_gen = doc.get('backing_generation')
     if backing_gen is not None and (type(backing_gen) is not str or not backing_gen or len(backing_gen) > 128):
         return None
@@ -386,8 +424,28 @@ def validate_transaction(doc: object) -> dict | None:
     backup_id = doc.get('backup_id')
     if type(backup_id) is not str or not BACKUP_ID_RE.fullmatch(backup_id):
         return None
+    # Deterministic backup_id binding to tx_id + backup_kind (CR-H04).
+    if backup_id != _expected_backup_id(tx_id, backup_kind):
+        return None
+
+    # Platform / strategy / disk identity cross-checks (CR-H04).
+    if backup_kind == 'apfs_cow':
+        if disk_format != 'raw' or disk_path_name != 'disk.raw':
+            return None
+        if orig_inode is None or orig_file_id is not None:
+            return None
+        if doc.get('snapshot_id') is not None:
+            return None
+    else:  # qcow2_internal
+        if disk_format != 'qcow2' or disk_path_name != 'disk.qcow2':
+            return None
+        if orig_file_id is None or orig_inode is not None:
+            return None
+        if doc.get('backup_inode') is not None:
+            return None
+
     backup_inode = doc.get('backup_inode')
-    if backup_inode is not None and (not _is_strict_int(backup_inode) or backup_inode < 0):
+    if backup_inode is not None and (not _is_strict_int(backup_inode) or backup_inode <= 0):
         return None
     snapshot_id = doc.get('snapshot_id')
     if snapshot_id is not None and (type(snapshot_id) is not str or not snapshot_id or len(snapshot_id) > 64):
@@ -399,18 +457,92 @@ def validate_transaction(doc: object) -> dict | None:
     if outcome_decision is not None and outcome_decision not in ('commit', 'rollback'):
         return None
     recovery_from = doc.get('recovery_from_state')
-    if recovery_from is not None and recovery_from not in VALID_TX_STATES:
-        return None
+    if state == 'recovery_required':
+        if type(recovery_from) is not str or recovery_from not in VALID_RECOVERY_FROM_STATES:
+            return None
+    else:
+        if recovery_from is not None:
+            return None
+
     pending_summary = doc.get('pending_summary')
     if pending_summary is not None:
         pending_summary = validate_summary(pending_summary)
         if pending_summary is None:
             return None
-    if _parse_iso_utc(doc.get('started_at')) is None or _parse_iso_utc(doc.get('updated_at')) is None:
+        if (
+            pending_summary['result_id'] != result_id
+            or pending_summary['target'] != target
+            or pending_summary['started_at'] != doc.get('started_at')
+        ):
+            return None
+
+    dt_started = _parse_iso_utc(doc.get('started_at'))
+    dt_updated = _parse_iso_utc(doc.get('updated_at'))
+    if dt_started is None or dt_updated is None or dt_started > dt_updated:
         return None
     last_error = doc.get('last_error')
     if last_error is not None and (type(last_error) is not str or last_error not in VALID_ERROR_CODES):
         return None
+
+    # State-machine cross-field matrix (CR-H04).
+    eff_state = recovery_from if state == 'recovery_required' else state
+    has_backup_identity = (
+        (backup_inode is not None and backup_inode != orig_inode)
+        if backup_kind == 'apfs_cow'
+        else (snapshot_id is not None)
+    )
+
+    if eff_state == 'preparing_backup':
+        if outcome_decision is not None or pending_summary is not None:
+            return None
+    elif eff_state in ('backup_verified', 'guest_running'):
+        if not has_backup_identity:
+            return None
+        if state != 'recovery_required':
+            if outcome_decision is not None or pending_summary is not None:
+                return None
+        else:
+            if outcome_decision not in (None, 'rollback'):
+                return None
+            if pending_summary is not None and pending_summary['disk_outcome'] not in ('recovery_required', 'rollback_failed'):
+                return None
+    elif eff_state == 'commit_pending':
+        if not has_backup_identity:
+            return None
+        if outcome_decision != 'commit':
+            return None
+        if pending_summary is None or pending_summary['disk_outcome'] != 'committed':
+            return None
+    elif eff_state == 'rollback_pending':
+        if not has_backup_identity:
+            return None
+        if outcome_decision != 'rollback':
+            return None
+        if pending_summary is None or pending_summary['disk_outcome'] not in ('rolled_back', 'rollback_failed', 'recovery_required'):
+            return None
+    elif eff_state == 'cleanup_pending':
+        if not has_backup_identity:
+            return None
+        if outcome_decision not in ('commit', 'rollback'):
+            return None
+        expected_disk_outcome = 'committed' if outcome_decision == 'commit' else 'rolled_back'
+        if pending_summary is None or pending_summary['disk_outcome'] != expected_disk_outcome:
+            return None
+    else:
+        return None
+
+    # Optional runtime VM / disk / platform binding checks (CR-H04).
+    if expected_vm_id is not None and vm_id != expected_vm_id:
+        return None
+    if expected_disk_name is not None and disk_path_name != expected_disk_name:
+        return None
+    if expected_disk_format is not None and disk_format != expected_disk_format:
+        return None
+    if expected_backup_kind is not None and backup_kind != expected_backup_kind:
+        return None
+    if check_backing_generation and backing_gen != expected_backing_generation:
+        return None
+
     validated = dict(doc)
     validated['pending_summary'] = pending_summary
     return validated
@@ -424,17 +556,42 @@ def summary_path(vdir: Path) -> Path:
     return Path(vdir) / SUMMARY_FILENAME
 
 
-def inspect_transaction(vdir: Path) -> tuple[bool, dict | None, bool]:
-    """Return (exists, validated_tx, corrupt). Never raises on corrupt/missing file."""
+def disk_tool_path(vdir: Path) -> Path:
+    return Path(vdir) / DISK_TOOL_FILENAME
+
+
+def inspect_transaction(
+    vdir: Path,
+    *,
+    expected_vm_id: str | None = None,
+    expected_disk_name: str | None = None,
+    expected_disk_format: str | None = None,
+    expected_backup_kind: str | None = None,
+    expected_backing_generation: str | None = None,
+    check_backing_generation: bool = False,
+) -> tuple[bool, dict | None, bool]:
+    """Return (exists, validated_tx, corrupt). Fail-closed on any stat/permission/schema error (CR-M08)."""
     path = tx_path(vdir)
-    if pcompat.is_reparse_or_symlink(path):
+    try:
+        if pcompat.is_reparse_or_symlink(path):
+            return True, None, True
+        st = _lstat_or_none(path)
+    except OSError:
         return True, None, True
-    if not os.path.lexists(path):
+    if st is None:
         return False, None, False
     raw, bad = _read_bounded_private_json(path, max_bytes=MAX_TX_BYTES)
     if bad or raw is None:
         return True, None, True
-    tx = validate_transaction(raw)
+    tx = validate_transaction(
+        raw,
+        expected_vm_id=expected_vm_id,
+        expected_disk_name=expected_disk_name,
+        expected_disk_format=expected_disk_format,
+        expected_backup_kind=expected_backup_kind,
+        expected_backing_generation=expected_backing_generation,
+        check_backing_generation=check_backing_generation,
+    )
     if tx is None:
         return True, None, True
     return True, tx, False
@@ -473,21 +630,41 @@ def write_last_summary(vdir: Path, summary: dict) -> None:
     pcompat.write_durable_json(summary_path(vdir), validated)
 
 
-def recovery_mode_for_tx(tx: dict | None, corrupt: bool) -> str:
-    """Derive UI recovery mode from transaction state & outcome_decision (P2-02)."""
-    if corrupt or tx is None:
-        return 'rollback_or_recover'
-    state = tx.get('state')
+def effective_tx_state(tx: dict) -> tuple[str, str | None]:
+    """Unified effective state calculation shared by recovery mode derivation and executor (CR-M03)."""
+    state = str(tx.get('state') or '')
+    if state == 'recovery_required':
+        eff = str(tx.get('recovery_from_state') or '')
+    else:
+        eff = state
     decision = tx.get('outcome_decision')
-    if state in ('commit_pending', 'cleanup_pending') and decision == 'commit':
+    return eff, (str(decision) if isinstance(decision, str) else None)
+
+
+def recovery_mode_for_tx(tx: dict | None, corrupt: bool) -> str:
+    """Derive UI recovery mode from validated transaction state & outcome_decision (CR-M03)."""
+    if corrupt or tx is None:
+        return 'manual_inspection'
+    eff_state, decision = effective_tx_state(tx)
+    state = tx.get('state')
+    if eff_state == 'commit_pending' or (eff_state == 'cleanup_pending' and decision == 'commit'):
+        if state == 'recovery_required' and tx.get('last_error') == 'recovery_required':
+            return 'manual_inspection_commit'
         return 'cleanup_commit'
-    if state == 'cleanup_pending' and decision == 'rollback':
+    if eff_state == 'cleanup_pending' and decision == 'rollback':
         return 'cleanup_rollback'
+    if (
+        eff_state == 'preparing_backup'
+        and tx.get('backup_kind') == 'qcow2_internal'
+        and not tx.get('snapshot_id')
+        and state == 'recovery_required'
+    ):
+        return 'manual_inspection'
     return 'rollback_or_recover'
 
 
 # ---------------------------------------------------------------------------
-# Bounded streaming serial parser (PLAN_013 §2.5, closing P0-03 & P1-04)
+# Bounded streaming serial parser (PLAN_013 §2.5, closing P0-03, P1-04 & CR-H02)
 # ---------------------------------------------------------------------------
 
 def _is_clean_ascii_line(line: str) -> bool:
@@ -506,16 +683,18 @@ def _validate_guest_result_semantics(target: str, parsed: dict) -> bool:
     err = parsed['error_code']
 
     if target == 'desktop':
-        if c_st != 'skipped':
+        if c_st != 'skipped' or d_st == 'skipped':
             return False
         if health not in ('ok', 'dirty_preexisting', 'broken'):
             return False
     elif target == 'cli':
-        if d_st != 'skipped':
+        if d_st != 'skipped' or c_st == 'skipped':
             return False
         if health != 'not_applicable':
             return False
     else:  # 'all'
+        if d_st == 'skipped' and c_st == 'skipped':
+            return False
         if health not in ('ok', 'dirty_preexisting', 'broken'):
             return False
 
@@ -571,22 +750,32 @@ class UpgradeSerialParser:
         target: str,
         *,
         is_windows: bool | None = None,
+        expected_file_id: dict | None = None,
     ) -> None:
         if target not in VALID_TARGETS:
             raise ValueError(f'Unsupported upgrade target: {target!r}')
         self.upgrade_nonce = upgrade_nonce
         self.target = target
         self.is_windows = pcompat.IS_WINDOWS if is_windows is None else bool(is_windows)
+        self.expected_file_id: dict | None = dict(expected_file_id) if isinstance(expected_file_id, dict) else None
         self.offset: int = 0
+        self.dev: int | None = None
         self.inode: int | None = None
+        self.win_file_id: list[int] | None = (
+            list(expected_file_id['file_id'])
+            if isinstance(expected_file_id, dict) and expected_file_id.get('file_id')
+            else None
+        )
         self.residual: bytearray = bytearray()
         self.discarding_overlong: bool = False
         self.current_phase: str | None = None
         self._phase_index: int = -1
         self.saw_any_protocol_line: bool = False
+        self.secrets_consumed: bool = False
         self.result: dict | None = None
         self.protocol_error: str | None = None
         self.truncated: bool = False
+        self.drain_finished: bool = False
 
     def _set_error(self, code: str) -> None:
         if code == 'serial_truncated':
@@ -602,13 +791,20 @@ class UpgradeSerialParser:
         try:
             text = raw_line.decode('ascii', errors='strict')
         except UnicodeDecodeError:
-            # Non-ASCII kernel/systemd output is ignored unless it claims our protocol prefix.
-            if raw_line.startswith((b'GVM_UPGRADE_PHASE|', b'GVM_UPGRADE_RESULT|')):
+            if raw_line.startswith((b'GVM_UPGRADE_PHASE|', b'GVM_UPGRADE_RESULT|', b'GVM_SECRETS_CONSUMED|')):
                 self._set_error('serial_protocol_error')
             return
 
         if not self.is_windows and MACOS_CAP_NOTICE in text:
             self._set_error('serial_truncated')
+            return
+
+        if text.startswith('GVM_SECRETS_CONSUMED|'):
+            if not _is_clean_ascii_line(text):
+                return
+            parts = text.split('|')
+            if len(parts) == 2 and parts[1] == self.upgrade_nonce:
+                self.secrets_consumed = True
             return
 
         if text.startswith('GVM_UPGRADE_PHASE|'):
@@ -659,7 +855,6 @@ class UpgradeSerialParser:
                 return
             self.saw_any_protocol_line = True
             if self.result is not None:
-                # Duplicate or conflicting result line always vetoes commit.
                 self._set_error('serial_protocol_error')
                 return
             if (
@@ -734,8 +929,53 @@ class UpgradeSerialParser:
                 self._process_line(line)
             pos = nl + 1
 
+    def _verify_fd_identity_and_size(self, fd: int, serial_log: Path) -> int | None:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            self._set_error('serial_protocol_error')
+            return None
+        if not self.is_windows and (st.st_nlink != 1):
+            self._set_error('serial_protocol_error')
+            return None
+        if self.expected_file_id is not None and not self.is_windows:
+            exp_dev = self.expected_file_id.get('dev')
+            exp_ino = self.expected_file_id.get('ino')
+            if exp_dev is not None and int(st.st_dev) != int(exp_dev):
+                self._set_error('serial_protocol_error')
+                return None
+            if exp_ino is not None and int(st.st_ino) != int(exp_ino):
+                self._set_error('serial_protocol_error')
+                return None
+        if self.inode is None:
+            self.dev = int(st.st_dev)
+            self.inode = int(st.st_ino)
+        elif int(st.st_ino) != self.inode or (self.dev is not None and int(st.st_dev) != self.dev):
+            self._set_error('serial_protocol_error')
+            return None
+        if self.is_windows and pcompat.IS_WINDOWS:
+            try:
+                cur_fid = pcompat.get_windows_file_id(serial_log)
+            except (OSError, ValueError):
+                self._set_error('serial_protocol_error')
+                return None
+            if self.win_file_id is None:
+                self.win_file_id = list(cur_fid) if cur_fid else None
+            elif cur_fid != self.win_file_id:
+                self._set_error('serial_protocol_error')
+                return None
+        if st.st_size < self.offset:
+            self._set_error('serial_truncated')
+            return None
+        if self.is_windows:
+            if st.st_size > WINDOWS_SERIAL_CAP_BYTES:
+                self._set_error('serial_truncated')
+        else:
+            if st.st_size >= MACOS_SERIAL_CAP_BYTES - MACOS_SERIAL_CAP_MARGIN:
+                self._set_error('serial_truncated')
+        return int(st.st_size)
+
     def poll_file(self, serial_log: Path) -> bool:
-        """Incrementally read serial_log; return True if phase or result changed."""
+        """Incrementally read serial_log; return True if phase, result, or error changed."""
         prev_phase = self.current_phase
         prev_result = self.result
         prev_err = self.protocol_error
@@ -743,33 +983,21 @@ class UpgradeSerialParser:
             flags = os.O_RDONLY | getattr(os, 'O_BINARY', 0)
             fd = pcompat.open_nofollow(serial_log, flags)
         except FileNotFoundError:
+            # If the serial log vanished AFTER we already observed it, veto commit (CR-H02).
+            if self.inode is not None or self.offset > 0 or self.saw_any_protocol_line:
+                self._set_error('serial_protocol_error')
+                return self.protocol_error != prev_err
             return False
         except (OSError, ValueError):
             self._set_error('serial_protocol_error')
             return self.protocol_error != prev_err
         try:
-            st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode):
-                self._set_error('serial_protocol_error')
+            st_size = self._verify_fd_identity_and_size(fd, serial_log)
+            if st_size is None:
                 return self.protocol_error != prev_err
-            if self.inode is None:
-                self.inode = st.st_ino
-            elif st.st_ino != self.inode:
-                self._set_error('serial_protocol_error')
-                return self.protocol_error != prev_err
-            if st.st_size < self.offset:
-                self._set_error('serial_truncated')
-                return self.protocol_error != prev_err
-            if self.is_windows:
-                if st.st_size > WINDOWS_SERIAL_CAP_BYTES:
-                    self._set_error('serial_truncated')
-            else:
-                if st.st_size >= MACOS_SERIAL_CAP_BYTES - MACOS_SERIAL_CAP_MARGIN:
-                    self._set_error('serial_truncated')
-            if st.st_size > self.offset:
+            if st_size > self.offset:
                 os.lseek(fd, self.offset, os.SEEK_SET)
-                remaining = st.st_size - self.offset
-                # Drain up to 1 MiB per poll to guarantee catching up on exit drain.
+                remaining = st_size - self.offset
                 to_read = min(remaining, 1024 * 1024)
                 read_so_far = 0
                 while read_so_far < to_read:
@@ -787,16 +1015,120 @@ class UpgradeSerialParser:
             or self.protocol_error != prev_err
         )
 
+    def drain_to_eof(self, serial_log: Path) -> bool:
+        """Deterministically drain serial_log all the way to EOF after child exit (CR-H02).
+
+        Returns True ONLY when the file exists, preserves identity, fits under platform cap,
+        is fully consumed to `offset == st_size`, and has no trailing incomplete protocol line.
+        """
+        cap_bytes = WINDOWS_SERIAL_CAP_BYTES if self.is_windows else MACOS_SERIAL_CAP_BYTES
+        try:
+            flags = os.O_RDONLY | getattr(os, 'O_BINARY', 0)
+            fd = pcompat.open_nofollow(serial_log, flags)
+        except FileNotFoundError:
+            self._set_error('serial_protocol_error')
+            return False
+        except (OSError, ValueError):
+            self._set_error('serial_protocol_error')
+            return False
+        try:
+            st_size = self._verify_fd_identity_and_size(fd, serial_log)
+            if st_size is None:
+                return False
+            if self.truncated or st_size > cap_bytes:
+                self._set_error('serial_truncated')
+                return False
+            os.lseek(fd, self.offset, os.SEEK_SET)
+            while self.offset < st_size:
+                to_read = min(65536, st_size - self.offset)
+                chunk = os.read(fd, to_read)
+                if not chunk:
+                    # Unexpected EOF before st_size -> fail closed!
+                    self._set_error('serial_truncated')
+                    return False
+                self.offset += len(chunk)
+                self.feed_bytes(chunk)
+            # Re-check file size after reaching EOF to ensure no concurrent growth or shrink.
+            st_after = os.fstat(fd)
+            if int(st_after.st_size) != self.offset or int(st_after.st_ino) != self.inode:
+                self._set_error('serial_truncated')
+                return False
+        finally:
+            os.close(fd)
+
+        # Finalize any trailing non-newline fragment at EOF (CR-H02).
+        if self.discarding_overlong:
+            self.discarding_overlong = False
+        if self.residual:
+            tail = bytes(self.residual)
+            self.residual.clear()
+            if tail.startswith((b'GVM_UPGRADE_PHASE|', b'GVM_UPGRADE_RESULT|', b'GVM_SECRETS_CONSUMED|')):
+                # Unterminated protocol line at EOF is a truncation/protocol error.
+                self._set_error('serial_protocol_error')
+            elif tail.startswith((b'GVM_UPGRADE', b'GVM_SECRETS')):
+                self._set_error('serial_protocol_error')
+            elif not self.is_windows and MACOS_CAP_NOTICE.encode('ascii') in tail:
+                self._set_error('serial_truncated')
+
+        if self.truncated or self.protocol_error is not None:
+            return False
+        self.drain_finished = True
+        return True
+
 
 # ---------------------------------------------------------------------------
-# Subprocess helper with guaranteed termination & reaping (INV-C / T-24)
+# Subprocess helper with guaranteed termination, reaping & lease (INV-C / CR-M06)
 # ---------------------------------------------------------------------------
+
+def _pid_is_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if pcompat.IS_WINDOWS:
+        try:
+            return bool(pcompat.pid_exists(pid))
+        except Exception:
+            return True  # fail-closed
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return True
+
+
+def check_no_live_disk_tool(vdir: Path) -> None:
+    """Verify no orphaned disk tool (cp -c / qemu-img) is still active for this VM (CR-M06)."""
+    lease = disk_tool_path(vdir)
+    try:
+        st = _lstat_or_none(lease)
+    except OSError as exc:
+        raise UpgradeTxError('recovery_required', '无法检查磁盘工具运行状态，已锁定磁盘操作', 409) from exc
+    if st is None:
+        return
+    raw, bad = _read_bounded_private_json(lease, max_bytes=8192)
+    if bad or not isinstance(raw, dict):
+        raise UpgradeTxError('recovery_required', '磁盘工具状态文件损坏，无法确认磁盘工具已退出', 409)
+    pid = raw.get('pid')
+    if not _is_strict_int(pid) or pid <= 0:
+        raise UpgradeTxError('recovery_required', '磁盘工具状态记录异常，无法确认已退出', 409)
+    if _pid_is_alive(pid):
+        raise UpgradeTxError('recovery_required', '磁盘备份/快照工具进程仍在运行，已锁定磁盘操作', 409)
+    try:
+        lease.unlink(missing_ok=True)
+        pcompat.flush_windows_directory(Path(vdir))
+    except OSError:
+        pass
+
 
 def _run_tool_bounded(
     argv: list[str],
     *,
     timeout: float,
     error_code: str = 'backup_failed',
+    vdir: Path | None = None,
 ) -> subprocess.CompletedProcess[str]:
     proc = subprocess.Popen(
         argv,
@@ -807,9 +1139,26 @@ def _run_tool_bounded(
         env=pcompat.clean_subprocess_env(),
         **pcompat.popen_hidden_kwargs(),
     )
+    lease = disk_tool_path(vdir) if vdir is not None else None
+    if lease is not None:
+        try:
+            pcompat.write_durable_json(lease, {
+                'pid': int(proc.pid),
+                'exe': Path(argv[0]).name if argv else '',
+                'started_at': now_iso(),
+            })
+        except Exception:
+            pass
     try:
         stdout, stderr = proc.communicate(timeout=timeout)
-        return subprocess.CompletedProcess(argv, proc.returncode, stdout, stderr)
+        res = subprocess.CompletedProcess(argv, proc.returncode, stdout, stderr)
+        if lease is not None and proc.poll() is not None:
+            try:
+                lease.unlink(missing_ok=True)
+                pcompat.flush_windows_directory(Path(vdir))
+            except OSError:
+                pass
+        return res
     except subprocess.TimeoutExpired:
         try:
             proc.kill()
@@ -817,36 +1166,96 @@ def _run_tool_bounded(
             pass
         try:
             proc.communicate(timeout=10.0)
-        except subprocess.TimeoutExpired:
+        except Exception:
             pass
         if proc.poll() is None:
             raise UpgradeTxError('recovery_required', '磁盘工具进程超时且无法确认退出，已锁定磁盘操作', 500) from None
+        if lease is not None:
+            try:
+                lease.unlink(missing_ok=True)
+                pcompat.flush_windows_directory(Path(vdir))
+            except OSError:
+                pass
         raise UpgradeTxError(error_code, f'磁盘备份/快照工具执行超时（{int(timeout)}s）', 500) from None
+    except BaseException:
+        # CR-M06: ANY exception during communicate() MUST kill and reap child before propagating!
+        if proc.poll() is None:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            try:
+                proc.communicate(timeout=10.0)
+            except Exception:
+                pass
+        if proc.poll() is None:
+            raise UpgradeTxError('recovery_required', '磁盘工具异常中断且无法确认退出，已锁定磁盘操作', 500) from None
+        if lease is not None:
+            try:
+                lease.unlink(missing_ok=True)
+                pcompat.flush_windows_directory(Path(vdir))
+            except OSError:
+                pass
+        raise
 
 
-def _list_qcow2_snapshots(qemu_img_bin: Path, disk_path: Path) -> list[dict]:
-    """Return snapshots from `qemu-img info --output=json` (strict JSON, no -U)."""
+def _list_qcow2_snapshots(qemu_img_bin: Path, disk_path: Path, *, vdir: Path | None = None) -> list[dict]:
+    """Return snapshots from `qemu-img info --output=json` strictly failing closed on malformed entries (CR-H06)."""
     res = _run_tool_bounded(
         [str(qemu_img_bin), 'info', '--output=json', str(disk_path)],
         timeout=30.0,
         error_code='backup_failed',
+        vdir=vdir,
     )
     if res.returncode != 0:
-        raise UpgradeTxError('backup_failed', '无法读取 qcow2 快照信息', 500)
+        raise UpgradeTxError('recovery_required', '无法读取 qcow2 快照信息', 500)
     try:
         info = json.loads(res.stdout or 'null')
     except ValueError as exc:
-        raise UpgradeTxError('backup_failed', 'qcow2 信息 JSON 解析失败', 500) from exc
+        raise UpgradeTxError('recovery_required', 'qcow2 信息 JSON 解析失败', 500) from exc
     if not isinstance(info, dict) or info.get('format') != 'qcow2':
         raise UpgradeTxError('unsupported_disk_format', '目标镜像不是有效的 qcow2 格式', 409)
-    snaps = info.get('snapshots')
-    if not isinstance(snaps, list):
+    if 'snapshots' not in info or info['snapshots'] is None:
         return []
+    snaps = info['snapshots']
+    if not isinstance(snaps, list):
+        raise UpgradeTxError('recovery_required', 'qcow2 快照列表格式异常，已拒绝自动操作', 500)
     out: list[dict] = []
     for item in snaps:
-        if isinstance(item, dict) and isinstance(item.get('name'), str) and isinstance(item.get('id'), str):
-            out.append({'id': item['id'], 'name': item['name']})
+        if (
+            not isinstance(item, dict)
+            or not isinstance(item.get('name'), str)
+            or not item['name']
+            or not isinstance(item.get('id'), str)
+            or not item['id']
+        ):
+            raise UpgradeTxError('recovery_required', 'qcow2 快照条目字段缺失或损坏，已拒绝自动操作', 500)
+        out.append({'id': item['id'], 'name': item['name']})
     return out
+
+
+def _check_qcow2_integrity(qemu_img_bin: Path, disk_path: Path, *, vdir: Path | None = None) -> bool:
+    """Run read-only `qemu-img check --output=json` to confirm image integrity after failed snapshot creation."""
+    try:
+        res = _run_tool_bounded(
+            [str(qemu_img_bin), 'check', '--output=json', str(disk_path)],
+            timeout=BACKUP_TIMEOUT_SECONDS,
+            error_code='recovery_required',
+            vdir=vdir,
+        )
+    except UpgradeTxError:
+        return False
+    if res.returncode != 0:
+        return False
+    try:
+        doc = json.loads(res.stdout or '{}')
+    except ValueError:
+        return False
+    if not isinstance(doc, dict):
+        return False
+    if int(doc.get('corruptions', 0) or 0) != 0:
+        return False
+    return True
 
 
 def _verify_regular_disk(disk_path: Path) -> os.stat_result:
@@ -859,6 +1268,28 @@ def _verify_regular_disk(disk_path: Path) -> os.stat_result:
     if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size <= 0:
         raise UpgradeTxError('backup_failed', '虚拟机磁盘文件类型或硬链接数异常，已拒绝升级', 409)
     return st
+
+
+def _require_windows_chain_check(
+    verify_backing_chain_fn: Callable[[], object] | None,
+    *,
+    expected_backing_generation: str | None = None,
+) -> tuple[bool, str | None]:
+    """Enforce mandatory Windows backing chain verification (CR-H05)."""
+    if verify_backing_chain_fn is None:
+        return False, 'backing_chain_verifier_missing'
+    try:
+        res = verify_backing_chain_fn()
+    except Exception:
+        return False, 'backing_chain_invalid'
+    if (
+        expected_backing_generation is not None
+        and isinstance(res, str)
+        and res
+        and res != expected_backing_generation
+    ):
+        return False, 'backing_generation_mismatch'
+    return True, None
 
 
 # ---------------------------------------------------------------------------
@@ -883,6 +1314,7 @@ def create_verified_backup(
     then verifies the backup and advances to `backup_verified`. Fails closed on any error.
     """
     use_win = pcompat.IS_WINDOWS if is_windows is None else bool(is_windows)
+    check_no_live_disk_tool(vdir)
     exists, existing_tx, corrupt = inspect_transaction(vdir)
     if exists or corrupt or existing_tx is not None:
         raise UpgradeTxError('recovery_required', '检测到上次 Claude 升级未完成，请先执行恢复操作', 409)
@@ -896,24 +1328,32 @@ def create_verified_backup(
 
     disk_st = _verify_regular_disk(disk_path)
     if use_win:
-        if disk_format != 'qcow2':
+        if disk_format != 'qcow2' or disk_path.name != 'disk.qcow2':
             raise UpgradeTxError('unsupported_disk_format', '当前 Windows 磁盘格式不是 qcow2，不支持安全快照原地升级', 409)
         if qemu_img_bin is None:
             raise UpgradeTxError('backup_failed', '缺少 qemu-img，无法创建升级前快照', 409)
-        if verify_backing_chain_fn is not None:
-            verify_backing_chain_fn()
+        ok_chain, chain_err = _require_windows_chain_check(
+            verify_backing_chain_fn,
+            expected_backing_generation=backing_generation,
+        )
+        if not ok_chain:
+            raise UpgradeTxError('backup_failed', f'Windows 磁盘 backing chain 校验未通过（{chain_err}）', 409)
         orig_file_id = pcompat.get_windows_file_id(disk_path)
+        if not _is_valid_windows_file_id(orig_file_id):
+            raise UpgradeTxError('backup_failed', '无法获取稳定的 Windows 磁盘 FileID', 500)
         orig_inode = None
     else:
-        if disk_format != 'raw':
+        if disk_format != 'raw' or disk_path.name != 'disk.raw':
             raise UpgradeTxError('unsupported_disk_format', '当前磁盘格式不支持 APFS 写时复制备份', 409)
         orig_inode = int(disk_st.st_ino)
+        if orig_inode <= 0:
+            raise UpgradeTxError('backup_failed', '无法获取有效的磁盘 inode', 500)
         orig_file_id = None
 
     tx_id = secrets.token_hex(8)
     result_id = secrets.token_hex(6)
     backup_kind = 'qcow2_internal' if use_win else 'apfs_cow'
-    backup_id = f'gvm-upg-{tx_id}' if use_win else f'disk.raw.upgrade-{tx_id}'
+    backup_id = _expected_backup_id(tx_id, backup_kind)
     started = now_iso()
 
     tx: dict = {
@@ -945,7 +1385,12 @@ def create_verified_backup(
 
     if not use_win:
         backup_path = vdir / backup_id
-        if os.path.lexists(backup_path) or pcompat.is_reparse_or_symlink(backup_path):
+        try:
+            pre_bak = _lstat_or_none(backup_path)
+        except OSError as exc:
+            delete_transaction(vdir)
+            raise UpgradeTxError('backup_failed', '无法检查备份目标路径状态', 500) from exc
+        if pre_bak is not None or pcompat.is_reparse_or_symlink(backup_path):
             delete_transaction(vdir)
             raise UpgradeTxError('backup_failed', '升级备份目标路径已存在或异常', 500)
         try:
@@ -953,6 +1398,7 @@ def create_verified_backup(
                 ['/bin/cp', '-c', str(disk_path), str(backup_path)],
                 timeout=BACKUP_TIMEOUT_SECONDS,
                 error_code='backup_failed',
+                vdir=vdir,
             )
             if res.returncode != 0:
                 raise UpgradeTxError('backup_failed', 'APFS 写时复制磁盘备份失败，已中止升级', 500)
@@ -971,22 +1417,45 @@ def create_verified_backup(
             tx['updated_at'] = now_iso()
             write_transaction(vdir, tx)
             return tx
-        except BaseException:
+        except BaseException as exc:
+            # CR-M06: If tool exit could NOT be confirmed (recovery_required), keep tx & backup locked!
+            if isinstance(exc, UpgradeTxError) and exc.code == 'recovery_required':
+                try:
+                    tx['state'] = 'recovery_required'
+                    tx['recovery_from_state'] = 'preparing_backup'
+                    tx['last_error'] = 'recovery_required'
+                    tx['updated_at'] = now_iso()
+                    write_transaction(vdir, tx)
+                except Exception:
+                    pass
+                raise
+            # Otherwise tool is confirmed exited; verify disk intact before cleaning partial clone & tx.
             try:
-                if os.path.lexists(backup_path) and not pcompat.is_reparse_or_symlink(backup_path):
-                    backup_path.unlink(missing_ok=True)
-                    pcompat.sync_directory(vdir)
-            except OSError:
-                pass
-            try:
-                delete_transaction(vdir)
+                dst_now = _lstat_or_none(disk_path)
+                bak_now = _lstat_or_none(backup_path)
+                if (
+                    dst_now is not None
+                    and stat.S_ISREG(dst_now.st_mode)
+                    and int(dst_now.st_ino) == orig_inode
+                ):
+                    if bak_now is not None and not pcompat.is_reparse_or_symlink(backup_path):
+                        if stat.S_ISREG(bak_now.st_mode) and int(bak_now.st_ino) != orig_inode:
+                            backup_path.unlink(missing_ok=True)
+                            pcompat.sync_directory(vdir)
+                    delete_transaction(vdir)
             except Exception:
                 pass
             raise
 
     # Windows qcow2 internal snapshot path
     assert qemu_img_bin is not None
-    existing_snaps = _list_qcow2_snapshots(qemu_img_bin, disk_path)
+    try:
+        existing_snaps = _list_qcow2_snapshots(qemu_img_bin, disk_path, vdir=vdir)
+    except UpgradeTxError:
+        # Before snapshot creation has started, lock if image unreadable or malformed?
+        # Keep safe: delete_transaction only if disk hasn't been touched yet.
+        delete_transaction(vdir)
+        raise
     if any(s['name'] == backup_id for s in existing_snaps):
         delete_transaction(vdir)
         raise UpgradeTxError('backup_failed', '镜像中已存在同名快照，已安全中止升级', 409)
@@ -998,10 +1467,19 @@ def create_verified_backup(
             [str(qemu_img_bin), 'snapshot', '-c', backup_id, str(disk_path)],
             timeout=BACKUP_TIMEOUT_SECONDS,
             error_code='backup_failed',
+            vdir=vdir,
         )
         if res.returncode != 0:
-            # Verify whether snapshot was actually created before deciding cleanup vs recovery_required.
-            after_snaps = _list_qcow2_snapshots(qemu_img_bin, disk_path)
+            # CR-H06: Strictly re-enumerate snapshots, verify FileID, backing chain, and image integrity!
+            try:
+                after_snaps = _list_qcow2_snapshots(qemu_img_bin, disk_path, vdir=vdir)
+            except UpgradeTxError:
+                tx['state'] = 'recovery_required'
+                tx['recovery_from_state'] = 'preparing_backup'
+                tx['last_error'] = 'recovery_required'
+                tx['updated_at'] = now_iso()
+                write_transaction(vdir, tx)
+                raise UpgradeTxError('recovery_required', '创建快照失败且无法枚举镜像快照，已锁定等待恢复', 500) from None
             if any(s['name'] == backup_id for s in after_snaps):
                 tx['state'] = 'recovery_required'
                 tx['recovery_from_state'] = 'preparing_backup'
@@ -1009,10 +1487,23 @@ def create_verified_backup(
                 tx['updated_at'] = now_iso()
                 write_transaction(vdir, tx)
                 raise UpgradeTxError('recovery_required', '创建快照异常但镜像中残留未验证快照，已锁定等待恢复', 500)
+            cur_fid = pcompat.get_windows_file_id(disk_path)
+            ok_chain, _ = _require_windows_chain_check(
+                verify_backing_chain_fn,
+                expected_backing_generation=backing_generation,
+            )
+            ok_img = _check_qcow2_integrity(qemu_img_bin, disk_path, vdir=vdir)
+            if cur_fid != orig_file_id or not ok_chain or not ok_img:
+                tx['state'] = 'recovery_required'
+                tx['recovery_from_state'] = 'preparing_backup'
+                tx['last_error'] = 'recovery_required'
+                tx['updated_at'] = now_iso()
+                write_transaction(vdir, tx)
+                raise UpgradeTxError('recovery_required', '创建快照失败后镜像完整性复核未通过，已保留事务等待恢复', 500)
             delete_transaction(vdir)
             raise UpgradeTxError('backup_failed', '创建 qcow2 升级前快照失败，已中止升级', 500)
 
-        after_snaps = _list_qcow2_snapshots(qemu_img_bin, disk_path)
+        after_snaps = _list_qcow2_snapshots(qemu_img_bin, disk_path, vdir=vdir)
         matched = [s for s in after_snaps if s['name'] == backup_id]
         if len(matched) != 1:
             tx['state'] = 'recovery_required'
@@ -1022,10 +1513,28 @@ def create_verified_backup(
             write_transaction(vdir, tx)
             raise UpgradeTxError('recovery_required', '创建快照后枚举校验失败，已保留事务等待恢复', 500)
 
-        if verify_backing_chain_fn is not None:
-            verify_backing_chain_fn()
+        snap_id = matched[0]['id']
+        if len([s for s in after_snaps if s['id'] == snap_id]) != 1:
+            tx['state'] = 'recovery_required'
+            tx['recovery_from_state'] = 'preparing_backup'
+            tx['last_error'] = 'backup_failed'
+            tx['updated_at'] = now_iso()
+            write_transaction(vdir, tx)
+            raise UpgradeTxError('recovery_required', '创建快照后 ID 唯一性校验失败，已保留事务等待恢复', 500)
 
-        tx['snapshot_id'] = matched[0]['id']
+        ok_chain, _ = _require_windows_chain_check(
+            verify_backing_chain_fn,
+            expected_backing_generation=backing_generation,
+        )
+        if not ok_chain:
+            tx['state'] = 'recovery_required'
+            tx['recovery_from_state'] = 'preparing_backup'
+            tx['last_error'] = 'recovery_required'
+            tx['updated_at'] = now_iso()
+            write_transaction(vdir, tx)
+            raise UpgradeTxError('recovery_required', '创建快照后 backing chain 校验未通过，已保留事务等待恢复', 500)
+
+        tx['snapshot_id'] = snap_id
         tx['state'] = 'backup_verified'
         tx['updated_at'] = now_iso()
         write_transaction(vdir, tx)
@@ -1062,29 +1571,39 @@ def _verify_windows_disk_and_snapshot(
     disk_path: Path,
     qemu_img_bin: Path,
     verify_backing_chain_fn: Callable[[], object] | None,
+    *,
+    vdir: Path | None = None,
 ) -> tuple[bool, str | None]:
-    """Verify Windows disk FileID, backing chain, and exact snapshot_id match."""
-    if tx.get('orig_disk_file_id') is not None:
-        try:
-            cur_id = pcompat.get_windows_file_id(disk_path)
-        except (OSError, ValueError):
-            return False, 'disk_identity_unreadable'
-        if cur_id != tx['orig_disk_file_id']:
-            return False, 'disk_identity_mismatch'
-    if verify_backing_chain_fn is not None:
-        try:
-            verify_backing_chain_fn()
-        except Exception:
-            return False, 'backing_chain_invalid'
+    """Verify Windows disk FileID (mandatory), backing chain (mandatory), and unique name+id snapshot match."""
+    expected_fid = tx.get('orig_disk_file_id')
+    if not _is_valid_windows_file_id(expected_fid):
+        return False, 'disk_identity_missing'
+    try:
+        cur_id = pcompat.get_windows_file_id(disk_path)
+    except (OSError, ValueError):
+        return False, 'disk_identity_unreadable'
+    if cur_id != expected_fid:
+        return False, 'disk_identity_mismatch'
+
+    ok_chain, chain_err = _require_windows_chain_check(
+        verify_backing_chain_fn,
+        expected_backing_generation=tx.get('backing_generation'),
+    )
+    if not ok_chain:
+        return False, chain_err or 'backing_chain_invalid'
+
     expected_snap_id = tx.get('snapshot_id')
-    if not expected_snap_id:
+    if not isinstance(expected_snap_id, str) or not expected_snap_id:
         return False, 'snapshot_id_missing'
     try:
-        snaps = _list_qcow2_snapshots(qemu_img_bin, disk_path)
+        snaps = _list_qcow2_snapshots(qemu_img_bin, disk_path, vdir=vdir)
     except UpgradeTxError:
         return False, 'snapshot_list_failed'
-    matched = [s for s in snaps if s['name'] == tx['backup_id'] and s['id'] == expected_snap_id]
-    if len(matched) != 1:
+
+    # CR-H06: Require BOTH unique name AND unique id, and exact 1:1 identity!
+    same_name = [s for s in snaps if s['name'] == tx['backup_id']]
+    same_id = [s for s in snaps if s['id'] == expected_snap_id]
+    if len(same_name) != 1 or len(same_id) != 1 or same_name[0] != same_id[0]:
         return False, 'snapshot_mismatch'
     return True, None
 
@@ -1100,40 +1619,62 @@ def _cleanup_backup_for_commit(
 ) -> tuple[bool, str | None]:
     """Delete verified backup after commit decision is persisted. Returns (ok, err_code)."""
     if not is_windows:
-        backup_path = vdir / tx['backup_id']
-        if not os.path.lexists(backup_path):
-            return True, None
-        if pcompat.is_reparse_or_symlink(backup_path):
+        expected_bak_ino = tx.get('backup_inode')
+        expected_orig_ino = tx.get('orig_disk_inode')
+        if not _is_strict_int(expected_bak_ino) or expected_bak_ino <= 0:
+            return False, 'recovery_required'
+        if not _is_strict_int(expected_orig_ino) or expected_orig_ino <= 0:
             return False, 'recovery_required'
         try:
-            bst = os.lstat(backup_path)
-            if not stat.S_ISREG(bst.st_mode) or bst.st_nlink != 1:
+            dst = _lstat_or_none(disk_path)
+        except OSError:
+            return False, 'recovery_required'
+        if dst is None or not stat.S_ISREG(dst.st_mode) or dst.st_nlink != 1 or int(dst.st_ino) != expected_orig_ino:
+            return False, 'recovery_required'
+        backup_path = vdir / tx['backup_id']
+        try:
+            if pcompat.is_reparse_or_symlink(backup_path):
                 return False, 'recovery_required'
-            if tx.get('backup_inode') is not None and int(bst.st_ino) != tx['backup_inode']:
-                return False, 'recovery_required'
+            bst = _lstat_or_none(backup_path)
+        except OSError:
+            return False, 'recovery_required'
+        if bst is None:
+            return True, None
+        if not stat.S_ISREG(bst.st_mode) or bst.st_nlink != 1 or int(bst.st_ino) != expected_bak_ino:
+            return False, 'recovery_required'
+        try:
             backup_path.unlink()
             pcompat.sync_directory(vdir)
             return True, None
         except OSError:
             return False, 'backup_cleanup_failed'
 
+    # Windows qcow2 internal snapshot cleanup (CR-H05 & CR-H06)
     if qemu_img_bin is None:
         return False, 'backup_cleanup_failed'
-    # Check if snapshot already deleted (idempotent replay) after verifying disk identity.
-    if tx.get('orig_disk_file_id') is not None:
-        try:
-            if pcompat.get_windows_file_id(disk_path) != tx['orig_disk_file_id']:
-                return False, 'recovery_required'
-        except (OSError, ValueError):
-            return False, 'recovery_required'
+    expected_fid = tx.get('orig_disk_file_id')
+    if not _is_valid_windows_file_id(expected_fid):
+        return False, 'recovery_required'
     try:
-        snaps = _list_qcow2_snapshots(qemu_img_bin, disk_path)
-    except UpgradeTxError:
-        return False, 'backup_cleanup_failed'
+        if pcompat.get_windows_file_id(disk_path) != expected_fid:
+            return False, 'recovery_required'
+    except (OSError, ValueError):
+        return False, 'recovery_required'
+    ok_chain, _ = _require_windows_chain_check(
+        verify_backing_chain_fn,
+        expected_backing_generation=tx.get('backing_generation'),
+    )
+    if not ok_chain:
+        return False, 'recovery_required'
+    try:
+        snaps = _list_qcow2_snapshots(qemu_img_bin, disk_path, vdir=vdir)
+    except UpgradeTxError as exc:
+        return False, exc.code
     same_name = [s for s in snaps if s['name'] == tx['backup_id']]
     if not same_name:
+        # CR-H05: FileID + backing chain ALREADY verified above before allowing idempotent success!
         return True, None
-    ok_id, _reason = _verify_windows_disk_and_snapshot(tx, disk_path, qemu_img_bin, verify_backing_chain_fn)
+    ok_id, _reason = _verify_windows_disk_and_snapshot(tx, disk_path, qemu_img_bin, verify_backing_chain_fn, vdir=vdir)
     if not ok_id:
         return False, 'recovery_required'
     try:
@@ -1141,14 +1682,73 @@ def _cleanup_backup_for_commit(
             [str(qemu_img_bin), 'snapshot', '-d', tx['backup_id'], str(disk_path)],
             timeout=BACKUP_TIMEOUT_SECONDS,
             error_code='backup_cleanup_failed',
+            vdir=vdir,
         )
         if res.returncode != 0:
             return False, 'backup_cleanup_failed'
-        if verify_backing_chain_fn is not None:
-            verify_backing_chain_fn()
+        # CR-H05: Re-verify snapshot is truly gone AND backing chain remains intact!
+        after_snaps = _list_qcow2_snapshots(qemu_img_bin, disk_path, vdir=vdir)
+        if any(s['name'] == tx['backup_id'] for s in after_snaps):
+            return False, 'backup_cleanup_failed'
+        ok_chain_after, _ = _require_windows_chain_check(
+            verify_backing_chain_fn,
+            expected_backing_generation=tx.get('backing_generation'),
+        )
+        if not ok_chain_after:
+            return False, 'recovery_required'
         return True, None
     except UpgradeTxError as exc:
         return False, exc.code
+
+
+def _verify_and_cleanup_after_rollback(
+    vdir: Path,
+    tx: dict,
+    disk_path: Path,
+    *,
+    qemu_img_bin: Path | None,
+    verify_backing_chain_fn: Callable[[], object] | None,
+    is_windows: bool,
+) -> tuple[bool, str | None]:
+    """Verify rolled-back disk identity and finish snapshot cleanup on cleanup_pending(rollback) (CR-M07)."""
+    if not is_windows:
+        expected_bak_ino = tx.get('backup_inode')
+        expected_size = tx['disk_size_bytes']
+        if not _is_strict_int(expected_bak_ino) or expected_bak_ino <= 0:
+            return False, 'recovery_required'
+        backup_path = vdir / tx['backup_id']
+        try:
+            if pcompat.is_reparse_or_symlink(backup_path) or pcompat.is_reparse_or_symlink(disk_path):
+                return False, 'recovery_required'
+            bak_st = _lstat_or_none(backup_path)
+            dst = _lstat_or_none(disk_path)
+        except OSError:
+            return False, 'recovery_required'
+        # After macOS os.replace(backup, disk.raw), backup path must be gone AND disk.raw must have backup_inode!
+        if bak_st is not None or dst is None:
+            return False, 'recovery_required'
+        if (
+            not stat.S_ISREG(dst.st_mode)
+            or dst.st_nlink != 1
+            or int(dst.st_ino) != expected_bak_ino
+            or dst.st_size != expected_size
+        ):
+            return False, 'recovery_required'
+        try:
+            pcompat.sync_directory(vdir)
+        except OSError:
+            return False, 'backup_cleanup_failed'
+        return True, None
+
+    # Windows: disk already rolled back via `snapshot -a`; verify FileID + chain + delete snapshot + re-verify!
+    return _cleanup_backup_for_commit(
+        vdir,
+        tx,
+        disk_path,
+        qemu_img_bin=qemu_img_bin,
+        verify_backing_chain_fn=verify_backing_chain_fn,
+        is_windows=True,
+    )
 
 
 def _execute_disk_rollback(
@@ -1172,16 +1772,21 @@ def _execute_disk_rollback(
         expected_bak_ino = tx.get('backup_inode')
         expected_orig_ino = tx.get('orig_disk_inode')
         expected_size = tx['disk_size_bytes']
-        if expected_bak_ino is None:
+        if not _is_strict_int(expected_bak_ino) or expected_bak_ino <= 0:
+            return 'rollback_failed', 'rollback_failed'
+        if not _is_strict_int(expected_orig_ino) or expected_orig_ino <= 0:
             return 'rollback_failed', 'rollback_failed'
 
-        if os.path.lexists(backup_path):
+        try:
             if pcompat.is_reparse_or_symlink(backup_path) or pcompat.is_reparse_or_symlink(disk_path):
                 return 'rollback_failed', 'rollback_failed'
-            try:
-                bst = os.lstat(backup_path)
-                dst = os.lstat(disk_path)
-            except OSError:
+            bst = _lstat_or_none(backup_path)
+            dst = _lstat_or_none(disk_path)
+        except OSError:
+            return 'rollback_failed', 'rollback_failed'
+
+        if bst is not None:
+            if dst is None:
                 return 'rollback_failed', 'rollback_failed'
             if (
                 not stat.S_ISREG(bst.st_mode)
@@ -1190,7 +1795,7 @@ def _execute_disk_rollback(
                 or bst.st_size != expected_size
                 or not stat.S_ISREG(dst.st_mode)
                 or dst.st_nlink != 1
-                or (expected_orig_ino is not None and int(dst.st_ino) != expected_orig_ino)
+                or int(dst.st_ino) != expected_orig_ino
             ):
                 return 'rollback_failed', 'rollback_failed'
             try:
@@ -1201,11 +1806,7 @@ def _execute_disk_rollback(
                 return 'rollback_failed', 'rollback_failed'
 
         # Backup missing: check macOS backup_inode idempotent replay proof (T-17)!
-        if pcompat.is_reparse_or_symlink(disk_path):
-            return 'rollback_failed', 'rollback_failed'
-        try:
-            dst = os.lstat(disk_path)
-        except OSError:
+        if dst is None:
             return 'rollback_failed', 'rollback_failed'
         if (
             stat.S_ISREG(dst.st_mode)
@@ -1223,7 +1824,7 @@ def _execute_disk_rollback(
     # Windows qcow2 internal snapshot rollback
     if qemu_img_bin is None:
         return 'rollback_failed', 'rollback_failed'
-    ok_id, _reason = _verify_windows_disk_and_snapshot(tx, disk_path, qemu_img_bin, verify_backing_chain_fn)
+    ok_id, _reason = _verify_windows_disk_and_snapshot(tx, disk_path, qemu_img_bin, verify_backing_chain_fn, vdir=vdir)
     if not ok_id:
         return 'rollback_failed', 'rollback_failed'
     try:
@@ -1231,10 +1832,11 @@ def _execute_disk_rollback(
             [str(qemu_img_bin), 'snapshot', '-a', tx['backup_id'], str(disk_path)],
             timeout=ROLLBACK_TIMEOUT_SECONDS,
             error_code='rollback_failed',
+            vdir=vdir,
         )
         if res.returncode != 0:
             return 'rollback_failed', 'rollback_failed'
-        ok_after, _ = _verify_windows_disk_and_snapshot(tx, disk_path, qemu_img_bin, verify_backing_chain_fn)
+        ok_after, _ = _verify_windows_disk_and_snapshot(tx, disk_path, qemu_img_bin, verify_backing_chain_fn, vdir=vdir)
         if not ok_after:
             return 'rollback_failed', 'rollback_failed'
     except UpgradeTxError:
@@ -1244,6 +1846,7 @@ def _execute_disk_rollback(
     tx_clean = dict(tx)
     tx_clean['state'] = 'cleanup_pending'
     tx_clean['outcome_decision'] = 'rollback'
+    tx_clean['recovery_from_state'] = None
     tx_clean['updated_at'] = now_iso()
     try:
         write_transaction(vdir, tx_clean)
@@ -1264,7 +1867,7 @@ def _execute_disk_rollback(
 
 
 # ---------------------------------------------------------------------------
-# Commit / rollback decision engine (PLAN_013 §3.4 & §3.5)
+# Commit / rollback decision engine (PLAN_013 §3.4 & §3.5 + CR-H01 / CR-H12)
 # ---------------------------------------------------------------------------
 
 def _build_summary_doc(
@@ -1305,6 +1908,14 @@ def _default_failed_components(target: str, parsed: dict | None) -> tuple[dict, 
             'before': parsed['cli_before'],
             'after': parsed['cli_after'],
         }
+        # CR-L01: Ensure targeted component is never 'skipped' in failure summaries.
+        if target == 'desktop' and d['status'] == 'skipped':
+            d['status'] = 'failed'
+        if target == 'cli' and c['status'] == 'skipped':
+            c['status'] = 'failed'
+        if target == 'all' and d['status'] == 'skipped' and c['status'] == 'skipped':
+            d['status'] = 'failed'
+            c['status'] = 'failed'
         return d, c
     d = {'status': 'skipped' if target == 'cli' else 'failed', 'before': None, 'after': None}
     c = {'status': 'skipped' if target == 'desktop' else 'failed', 'before': None, 'after': None}
@@ -1329,7 +1940,8 @@ def evaluate_commit_decision(
 
     Strictly enforces the unified commit_allowed predicate and priority rules P1..P4.
     """
-    any_timeout = bool(upgrade_timeout or boot_timeout or shutdown_timeout)
+    guest_timed_out = bool(parsed_result is not None and parsed_result.get('error_code') == 'upgrade_timeout')
+    any_timeout = bool(upgrade_timeout or boot_timeout or shutdown_timeout or guest_timed_out)
     valid_unique = parsed_result is not None and serial_error is None
     semantically_consistent = valid_unique and _validate_guest_result_semantics(target, parsed_result)
     expected_health = 'not_applicable' if target == 'cli' else 'ok'
@@ -1355,7 +1967,7 @@ def evaluate_commit_decision(
             err = 'upgrade_interrupted'
         elif shutdown_timeout:
             err = 'shutdown_timeout'
-        elif upgrade_timeout or boot_timeout:
+        elif upgrade_timeout or boot_timeout or guest_timed_out:
             err = 'upgrade_timeout'
         elif serial_error:
             err = serial_error
@@ -1383,6 +1995,176 @@ def evaluate_commit_decision(
     return 'rollback', 'failed', parsed_result.get('error_code') or 'desktop_upgrade_failed'
 
 
+def _complete_commit_after_persist(
+    *,
+    vdir: Path,
+    tx_commit: dict,
+    disk_path: Path,
+    qemu_img_bin: Path | None,
+    verify_backing_chain_fn: Callable[[], object] | None,
+    is_windows: bool,
+) -> tuple[dict, bool]:
+    """Irreversible post-commit cleanup & summary write (CR-H01). Never rolls back!"""
+    summary = tx_commit['pending_summary']
+    assert summary is not None
+    try:
+        ok_clean, clean_err = _cleanup_backup_for_commit(
+            vdir,
+            tx_commit,
+            disk_path,
+            qemu_img_bin=qemu_img_bin,
+            verify_backing_chain_fn=verify_backing_chain_fn,
+            is_windows=is_windows,
+        )
+    except Exception:
+        ok_clean, clean_err = False, 'backup_cleanup_failed'
+
+    if not ok_clean:
+        tx_pend = dict(tx_commit)
+        if clean_err == 'recovery_required':
+            tx_pend['state'] = 'recovery_required'
+            tx_pend['recovery_from_state'] = 'commit_pending'
+            tx_pend['last_error'] = 'recovery_required'
+        else:
+            tx_pend['state'] = 'cleanup_pending'
+            tx_pend['recovery_from_state'] = None
+            tx_pend['last_error'] = clean_err or 'backup_cleanup_failed'
+        tx_pend['outcome_decision'] = 'commit'
+        tx_pend['updated_at'] = now_iso()
+        try:
+            write_transaction(vdir, tx_pend)
+        except Exception:
+            pass
+        return summary, False
+
+    try:
+        write_last_summary(vdir, summary)
+    except Exception:
+        tx_pend = dict(tx_commit)
+        tx_pend['state'] = 'cleanup_pending'
+        tx_pend['recovery_from_state'] = None
+        tx_pend['outcome_decision'] = 'commit'
+        tx_pend['last_error'] = 'backup_cleanup_failed'
+        tx_pend['updated_at'] = now_iso()
+        try:
+            write_transaction(vdir, tx_pend)
+        except Exception:
+            pass
+        return summary, False
+
+    try:
+        delete_transaction(vdir)
+    except Exception:
+        tx_pend = dict(tx_commit)
+        tx_pend['state'] = 'cleanup_pending'
+        tx_pend['recovery_from_state'] = None
+        tx_pend['outcome_decision'] = 'commit'
+        tx_pend['last_error'] = 'backup_cleanup_failed'
+        tx_pend['updated_at'] = now_iso()
+        try:
+            write_transaction(vdir, tx_pend)
+        except Exception:
+            pass
+        return summary, False
+    return summary, True
+
+
+def _complete_rollback_after_persist(
+    *,
+    vdir: Path,
+    tx_rb: dict,
+    disk_path: Path,
+    qemu_img_bin: Path | None,
+    verify_backing_chain_fn: Callable[[], object] | None,
+    is_windows: bool,
+    on_phase_change: Callable[[str], None] | None = None,
+) -> tuple[dict, bool]:
+    """Execute disk rollback after rollback_pending is persisted."""
+    summary_rb = tx_rb['pending_summary']
+    assert summary_rb is not None
+    if on_phase_change is not None:
+        try:
+            on_phase_change('rolling_back')
+        except Exception:
+            pass
+    rb_outcome, rb_err = _execute_disk_rollback(
+        vdir,
+        tx_rb,
+        disk_path,
+        qemu_img_bin=qemu_img_bin,
+        verify_backing_chain_fn=verify_backing_chain_fn,
+        is_windows=is_windows,
+    )
+    if rb_outcome == 'rolled_back':
+        try:
+            write_last_summary(vdir, summary_rb)
+        except Exception:
+            tx_pend = dict(tx_rb)
+            tx_pend['state'] = 'cleanup_pending'
+            tx_pend['recovery_from_state'] = None
+            tx_pend['outcome_decision'] = 'rollback'
+            tx_pend['last_error'] = 'backup_cleanup_failed'
+            tx_pend['updated_at'] = now_iso()
+            try:
+                write_transaction(vdir, tx_pend)
+            except Exception:
+                pass
+            return summary_rb, False
+        try:
+            delete_transaction(vdir)
+        except Exception:
+            tx_pend = dict(tx_rb)
+            tx_pend['state'] = 'cleanup_pending'
+            tx_pend['recovery_from_state'] = None
+            tx_pend['outcome_decision'] = 'rollback'
+            tx_pend['last_error'] = 'backup_cleanup_failed'
+            tx_pend['updated_at'] = now_iso()
+            try:
+                write_transaction(vdir, tx_pend)
+            except Exception:
+                pass
+            return summary_rb, False
+        return summary_rb, True
+
+    if rb_outcome == 'cleanup_pending':
+        tx_pend = dict(tx_rb)
+        tx_pend['state'] = 'cleanup_pending'
+        tx_pend['recovery_from_state'] = None
+        tx_pend['outcome_decision'] = 'rollback'
+        tx_pend['last_error'] = rb_err or 'backup_cleanup_failed'
+        tx_pend['updated_at'] = now_iso()
+        try:
+            write_transaction(vdir, tx_pend)
+        except Exception:
+            pass
+        return summary_rb, False
+
+    summary_fail = _build_summary_doc(
+        tx_rb,
+        overall_status='failed',
+        disk_outcome='rollback_failed',
+        desktop=summary_rb['desktop'],
+        cli=summary_rb['cli'],
+        error_code='rollback_failed',
+    )
+    tx_rec = dict(tx_rb)
+    tx_rec['state'] = 'recovery_required'
+    tx_rec['recovery_from_state'] = 'rollback_pending'
+    tx_rec['outcome_decision'] = 'rollback'
+    tx_rec['pending_summary'] = summary_fail
+    tx_rec['last_error'] = 'rollback_failed'
+    tx_rec['updated_at'] = now_iso()
+    try:
+        write_transaction(vdir, tx_rec)
+    except Exception:
+        pass
+    try:
+        write_last_summary(vdir, summary_fail)
+    except Exception:
+        pass
+    return summary_fail, False
+
+
 def finalize_upgrade_transaction(
     *,
     vdir: Path,
@@ -1402,13 +2184,77 @@ def finalize_upgrade_transaction(
     qemu_img_bin: Path | None = None,
     verify_backing_chain_fn: Callable[[], object] | None = None,
     is_windows: bool | None = None,
+    on_phase_change: Callable[[str], None] | None = None,
 ) -> tuple[dict, bool]:
     """Commit or roll back an upgrade transaction after VM exit.
 
     Returns (summary_doc, tx_fully_cleared).
-    NEVER mutates disk if child_exited is False (INV-C).
+    - NEVER mutates disk if child_exited is False (INV-C).
+    - CR-H01: Always re-reads on-disk transaction first; once `commit_pending` or
+      `cleanup_pending(commit)` is persisted, NEVER overwrites it with `rollback_pending`!
     """
     use_win = pcompat.IS_WINDOWS if is_windows is None else bool(is_windows)
+    expected_kind = 'qcow2_internal' if use_win else 'apfs_cow'
+    exists, disk_tx, corrupt = inspect_transaction(
+        vdir,
+        expected_vm_id=tx.get('vm_id'),
+        expected_disk_name=disk_path.name,
+        expected_backup_kind=expected_kind,
+    )
+    if corrupt:
+        raise UpgradeTxError('recovery_required', '升级事务记录损坏，已保留现场并禁止磁盘操作', 500)
+    if not exists or disk_tx is None:
+        # Transaction already completed & deleted cleanly; return last summary if available.
+        last = read_last_summary(vdir)
+        if last is not None:
+            return last, True
+        raise UpgradeTxError('recovery_required', '升级事务文件意外缺失，已保留现场', 500)
+
+    # Use authoritative persisted tx state rather than potentially stale caller memory (CR-H01)!
+    tx = disk_tx
+    eff_state, eff_decision = effective_tx_state(tx)
+    if eff_state == 'commit_pending' or (eff_state == 'cleanup_pending' and eff_decision == 'commit'):
+        if tx['state'] == 'recovery_required':
+            return tx['pending_summary'], False
+        return _complete_commit_after_persist(
+            vdir=vdir,
+            tx_commit=tx,
+            disk_path=disk_path,
+            qemu_img_bin=qemu_img_bin,
+            verify_backing_chain_fn=verify_backing_chain_fn,
+            is_windows=use_win,
+        )
+    if eff_state == 'cleanup_pending' and eff_decision == 'rollback':
+        ok_clean, _ = _verify_and_cleanup_after_rollback(
+            vdir,
+            tx,
+            disk_path,
+            qemu_img_bin=qemu_img_bin,
+            verify_backing_chain_fn=verify_backing_chain_fn,
+            is_windows=use_win,
+        )
+        summary = tx['pending_summary']
+        if not ok_clean:
+            return summary, False
+        try:
+            write_last_summary(vdir, summary)
+            delete_transaction(vdir)
+            return summary, True
+        except Exception:
+            return summary, False
+    if eff_state == 'rollback_pending':
+        if not child_exited:
+            return tx['pending_summary'], False
+        return _complete_rollback_after_persist(
+            vdir=vdir,
+            tx_rb=tx,
+            disk_path=disk_path,
+            qemu_img_bin=qemu_img_bin,
+            verify_backing_chain_fn=verify_backing_chain_fn,
+            is_windows=use_win,
+            on_phase_change=on_phase_change,
+        )
+
     target = tx['target']
 
     if not child_exited:
@@ -1423,7 +2269,7 @@ def finalize_upgrade_transaction(
         )
         tx_rec = dict(tx)
         tx_rec['state'] = 'recovery_required'
-        tx_rec['recovery_from_state'] = tx.get('state', 'guest_running')
+        tx_rec['recovery_from_state'] = eff_state if eff_state in VALID_RECOVERY_FROM_STATES else 'guest_running'
         tx_rec['outcome_decision'] = 'rollback'
         tx_rec['pending_summary'] = summary
         tx_rec['last_error'] = 'recovery_required'
@@ -1461,41 +2307,20 @@ def finalize_upgrade_transaction(
         )
         tx_commit = dict(tx)
         tx_commit['state'] = 'commit_pending'
+        tx_commit['recovery_from_state'] = None
         tx_commit['outcome_decision'] = 'commit'
         tx_commit['pending_summary'] = summary
         tx_commit['last_error'] = None
         tx_commit['updated_at'] = now_iso()
         write_transaction(vdir, tx_commit)
-
-        ok_clean, clean_err = _cleanup_backup_for_commit(
-            vdir,
-            tx_commit,
-            disk_path,
+        return _complete_commit_after_persist(
+            vdir=vdir,
+            tx_commit=tx_commit,
+            disk_path=disk_path,
             qemu_img_bin=qemu_img_bin,
             verify_backing_chain_fn=verify_backing_chain_fn,
             is_windows=use_win,
         )
-        if not ok_clean:
-            tx_pend = dict(tx_commit)
-            tx_pend['state'] = 'recovery_required' if clean_err == 'recovery_required' else 'cleanup_pending'
-            tx_pend['recovery_from_state'] = 'commit_pending'
-            tx_pend['last_error'] = clean_err or 'backup_cleanup_failed'
-            tx_pend['updated_at'] = now_iso()
-            write_transaction(vdir, tx_pend)
-            return summary, False
-
-        try:
-            write_last_summary(vdir, summary)
-        except Exception:
-            tx_pend = dict(tx_commit)
-            tx_pend['state'] = 'cleanup_pending'
-            tx_pend['last_error'] = 'backup_cleanup_failed'
-            tx_pend['updated_at'] = now_iso()
-            write_transaction(vdir, tx_pend)
-            return summary, False
-
-        delete_transaction(vdir)
-        return summary, True
 
     # Rollback path
     summary_rb = _build_summary_doc(
@@ -1508,104 +2333,158 @@ def finalize_upgrade_transaction(
     )
     tx_rb = dict(tx)
     tx_rb['state'] = 'rollback_pending'
+    tx_rb['recovery_from_state'] = None
     tx_rb['outcome_decision'] = 'rollback'
     tx_rb['pending_summary'] = summary_rb
     tx_rb['last_error'] = err_code or 'upgrade_interrupted'
     tx_rb['updated_at'] = now_iso()
     write_transaction(vdir, tx_rb)
-
-    rb_outcome, rb_err = _execute_disk_rollback(
-        vdir,
-        tx_rb,
-        disk_path,
+    return _complete_rollback_after_persist(
+        vdir=vdir,
+        tx_rb=tx_rb,
+        disk_path=disk_path,
         qemu_img_bin=qemu_img_bin,
         verify_backing_chain_fn=verify_backing_chain_fn,
         is_windows=use_win,
+        on_phase_change=on_phase_change,
     )
-    if rb_outcome == 'rolled_back':
+
+
+def finalize_after_exception(
+    *,
+    vdir: Path,
+    vm_id: str,
+    disk_path: Path,
+    child_exited: bool,
+    qemu_img_bin: Path | None = None,
+    verify_backing_chain_fn: Callable[[], object] | None = None,
+    is_windows: bool | None = None,
+    on_phase_change: Callable[[str], None] | None = None,
+) -> tuple[dict | None, bool]:
+    """Safe exception-path finalizer (CR-H01).
+
+    Re-reads on-disk transaction and NEVER reverses a persisted commit decision into rollback!
+    """
+    use_win = pcompat.IS_WINDOWS if is_windows is None else bool(is_windows)
+    expected_kind = 'qcow2_internal' if use_win else 'apfs_cow'
+    exists, disk_tx, corrupt = inspect_transaction(
+        vdir,
+        expected_vm_id=vm_id,
+        expected_disk_name=disk_path.name,
+        expected_backup_kind=expected_kind,
+    )
+    if not exists:
+        return read_last_summary(vdir), True
+    if corrupt or disk_tx is None:
+        return None, False
+    eff_state, eff_decision = effective_tx_state(disk_tx)
+    if eff_state == 'preparing_backup':
+        # Leave intact for explicit recovery / fail-closed verification.
+        return None, False
+    if eff_state == 'commit_pending' or (eff_state == 'cleanup_pending' and eff_decision == 'commit'):
+        if disk_tx['state'] == 'recovery_required':
+            return disk_tx.get('pending_summary'), False
+        return _complete_commit_after_persist(
+            vdir=vdir,
+            tx_commit=disk_tx,
+            disk_path=disk_path,
+            qemu_img_bin=qemu_img_bin,
+            verify_backing_chain_fn=verify_backing_chain_fn,
+            is_windows=use_win,
+        )
+    if eff_state == 'cleanup_pending' and eff_decision == 'rollback':
+        ok_clean, _ = _verify_and_cleanup_after_rollback(
+            vdir,
+            disk_tx,
+            disk_path,
+            qemu_img_bin=qemu_img_bin,
+            verify_backing_chain_fn=verify_backing_chain_fn,
+            is_windows=use_win,
+        )
+        summary = disk_tx.get('pending_summary')
+        if not ok_clean:
+            return summary, False
         try:
-            write_last_summary(vdir, summary_rb)
+            if summary is not None:
+                write_last_summary(vdir, summary)
+            delete_transaction(vdir)
+            return summary, True
         except Exception:
-            tx_pend = dict(tx_rb)
-            tx_pend['state'] = 'cleanup_pending'
-            tx_pend['outcome_decision'] = 'rollback'
-            tx_pend['last_error'] = 'backup_cleanup_failed'
-            tx_pend['updated_at'] = now_iso()
-            write_transaction(vdir, tx_pend)
-            return summary_rb, False
-        delete_transaction(vdir)
-        return summary_rb, True
-
-    if rb_outcome == 'cleanup_pending':
-        tx_pend = dict(tx_rb)
-        tx_pend['state'] = 'cleanup_pending'
-        tx_pend['outcome_decision'] = 'rollback'
-        tx_pend['last_error'] = rb_err or 'backup_cleanup_failed'
-        tx_pend['updated_at'] = now_iso()
-        write_transaction(vdir, tx_pend)
-        return summary_rb, False
-
-    # Rollback failed -> preserve recovery point and lock into recovery_required!
-    summary_fail = _build_summary_doc(
-        tx,
-        overall_status='failed',
-        disk_outcome='rollback_failed',
-        desktop=d_comp,
-        cli=c_comp,
-        error_code='rollback_failed',
+            return summary, False
+    return finalize_upgrade_transaction(
+        vdir=vdir,
+        tx=disk_tx,
+        disk_path=disk_path,
+        child_exited=child_exited,
+        parsed_result=None,
+        child_exit_code=None,
+        clean_shutdown_confirmed=False,
+        serial_drain_completed=False,
+        force_stop=True,
+        upgrade_timeout=False,
+        boot_timeout=False,
+        shutdown_timeout=False,
+        backend_error='launcher_exception',
+        serial_error=None,
+        qemu_img_bin=qemu_img_bin,
+        verify_backing_chain_fn=verify_backing_chain_fn,
+        is_windows=use_win,
+        on_phase_change=on_phase_change,
     )
-    tx_rec = dict(tx_rb)
-    tx_rec['state'] = 'recovery_required'
-    tx_rec['recovery_from_state'] = 'rollback_pending'
-    tx_rec['pending_summary'] = summary_fail
-    tx_rec['last_error'] = 'rollback_failed'
-    tx_rec['updated_at'] = now_iso()
-    write_transaction(vdir, tx_rec)
-    try:
-        write_last_summary(vdir, summary_fail)
-    except Exception:
-        pass
-    return summary_fail, False
 
 
 def recover_transaction(
     *,
     vdir: Path,
     disk_path: Path,
+    expected_vm_id: str | None = None,
+    expected_disk_format: str | None = None,
+    expected_backing_generation: str | None = None,
+    check_backing_generation: bool = False,
     qemu_img_bin: Path | None = None,
     verify_backing_chain_fn: Callable[[], object] | None = None,
     is_windows: bool | None = None,
 ) -> dict:
     """Idempotently recover an unresolved upgrade transaction under control.lock + run.lock."""
     use_win = pcompat.IS_WINDOWS if is_windows is None else bool(is_windows)
-    exists, tx, corrupt = inspect_transaction(vdir)
+    expected_kind = 'qcow2_internal' if use_win else 'apfs_cow'
+    check_no_live_disk_tool(vdir)
+    exists, tx, corrupt = inspect_transaction(
+        vdir,
+        expected_vm_id=expected_vm_id,
+        expected_disk_name=disk_path.name,
+        expected_disk_format=expected_disk_format,
+        expected_backup_kind=expected_kind,
+        expected_backing_generation=expected_backing_generation,
+        check_backing_generation=check_backing_generation,
+    )
     if not exists:
         raise UpgradeTxError('wrong_state', '当前虚拟机没有待恢复的升级事务', 409)
     if corrupt or tx is None:
         raise UpgradeTxError(
             'recovery_required',
-            '升级事务记录文件已损坏，无法自动验证恢复点归属；已保留原盘与备份以防误删',
+            '升级事务记录文件已损坏或与当前虚拟机不匹配，无法自动验证恢复点归属；已保留原盘与备份以防误删',
             409,
         )
 
-    eff_state = tx['state']
-    if eff_state == 'recovery_required':
-        eff_state = tx.get('recovery_from_state') or 'rollback_pending'
-    decision = tx.get('outcome_decision')
+    eff_state, decision = effective_tx_state(tx)
 
     # Case 1: preparing_backup interrupted before backup verification completed.
     if eff_state == 'preparing_backup':
         if not use_win:
             backup_path = vdir / tx['backup_id']
             try:
-                dst = os.lstat(disk_path)
+                dst = _lstat_or_none(disk_path)
+                bak = _lstat_or_none(backup_path)
             except OSError as exc:
                 raise UpgradeTxError('recovery_required', '无法核验原盘身份，已拒绝自动清理', 409) from exc
-            if tx.get('orig_disk_inode') is not None and int(dst.st_ino) != tx['orig_disk_inode']:
+            if dst is None or not stat.S_ISREG(dst.st_mode) or int(dst.st_ino) != tx['orig_disk_inode']:
                 raise UpgradeTxError('recovery_required', '原盘身份与事务记录不匹配，已保留现场', 409)
-            if os.path.lexists(backup_path):
-                if pcompat.is_reparse_or_symlink(backup_path):
-                    raise UpgradeTxError('recovery_required', '备份路径为符号链接，已拒绝清理', 409)
+            if bak is not None:
+                if pcompat.is_reparse_or_symlink(backup_path) or not stat.S_ISREG(bak.st_mode):
+                    raise UpgradeTxError('recovery_required', '备份路径异常，已拒绝清理', 409)
+                if int(bak.st_ino) == tx['orig_disk_inode']:
+                    raise UpgradeTxError('recovery_required', '备份文件与原盘 inode 相同，已拒绝清理', 409)
                 backup_path.unlink()
                 pcompat.sync_directory(vdir)
             delete_transaction(vdir)
@@ -1614,17 +2493,22 @@ def recover_transaction(
         # Windows preparing_backup: NEVER auto-delete same-named snapshot if snapshot_id is None!
         if qemu_img_bin is None:
             raise UpgradeTxError('recovery_required', '缺少 qemu-img，无法核验快照状态', 409)
-        if tx.get('orig_disk_file_id') is not None:
-            try:
-                if pcompat.get_windows_file_id(disk_path) != tx['orig_disk_file_id']:
-                    raise UpgradeTxError('recovery_required', '原盘身份与事务记录不匹配，已保留现场', 409)
-            except (OSError, ValueError) as exc:
-                raise UpgradeTxError('recovery_required', '无法读取原盘身份，已保留现场', 409) from exc
-        if verify_backing_chain_fn is not None:
-            verify_backing_chain_fn()
-        snaps = _list_qcow2_snapshots(qemu_img_bin, disk_path)
+        try:
+            if pcompat.get_windows_file_id(disk_path) != tx['orig_disk_file_id']:
+                raise UpgradeTxError('recovery_required', '原盘身份与事务记录不匹配，已保留现场', 409)
+        except (OSError, ValueError) as exc:
+            raise UpgradeTxError('recovery_required', '无法读取原盘身份，已保留现场', 409) from exc
+        ok_chain, _ = _require_windows_chain_check(
+            verify_backing_chain_fn,
+            expected_backing_generation=tx.get('backing_generation'),
+        )
+        if not ok_chain:
+            raise UpgradeTxError('recovery_required', 'backing chain 校验未通过，已保持锁定', 409)
+        snaps = _list_qcow2_snapshots(qemu_img_bin, disk_path, vdir=vdir)
         same_name = [s for s in snaps if s['name'] == tx['backup_id']]
         if not same_name:
+            if not _check_qcow2_integrity(qemu_img_bin, disk_path, vdir=vdir):
+                raise UpgradeTxError('recovery_required', '镜像完整性核验未通过，已保持锁定', 409)
             delete_transaction(vdir)
             return {'ok': True, 'mode': 'cleanup_preparing', 'message': '已确认无残留快照并清除中断事务'}
         if not tx.get('snapshot_id'):
@@ -1659,18 +2543,17 @@ def recover_transaction(
         if not ok_clean:
             raise UpgradeTxError(
                 clean_err or 'backup_cleanup_failed',
-                '临时备份清理失败，已保留已提交的新版磁盘，请稍后重试清理',
+                '临时备份校验或清理失败，已保留已提交的新版磁盘（绝不回滚），请核查后重试',
                 409,
             )
-        summary = tx.get('pending_summary')
-        if summary is not None:
-            write_last_summary(vdir, summary)
+        summary = tx['pending_summary']
+        write_last_summary(vdir, summary)
         delete_transaction(vdir)
         return {'ok': True, 'mode': 'cleanup_commit', 'message': '已清理升级临时备份，现在可以正常启动虚拟机'}
 
-    # Case 3: cleanup_pending(rollback) -> disk already rolled back, only clean snapshot & write summary!
+    # Case 3: cleanup_pending(rollback) -> re-verify rolled-back disk identity & clean snapshot (CR-M07)!
     if eff_state == 'cleanup_pending' and decision == 'rollback':
-        ok_clean, clean_err = _cleanup_backup_for_commit(
+        ok_clean, clean_err = _verify_and_cleanup_after_rollback(
             vdir,
             tx,
             disk_path,
@@ -1681,14 +2564,13 @@ def recover_transaction(
         if not ok_clean:
             raise UpgradeTxError(
                 clean_err or 'backup_cleanup_failed',
-                '残留回滚快照清理失败，磁盘已处于恢复状态，请稍后重试清理',
+                '回滚后磁盘身份核验或残留快照清理失败，已保持锁定等待核查',
                 409,
             )
-        summary = tx.get('pending_summary')
-        if summary is not None:
-            write_last_summary(vdir, summary)
+        summary = tx['pending_summary']
+        write_last_summary(vdir, summary)
         delete_transaction(vdir)
-        return {'ok': True, 'mode': 'cleanup_rollback', 'message': '已清理残留备份，虚拟机已恢复至升级前状态'}
+        return {'ok': True, 'mode': 'cleanup_rollback', 'message': '已核验回滚磁盘并清理残留备份，虚拟机已恢复至升级前状态'}
 
     # Case 4: backup_verified / guest_running / rollback_pending -> execute idempotent disk rollback!
     d_comp, c_comp = _default_failed_components(tx['target'], None)
@@ -1704,6 +2586,7 @@ def recover_transaction(
         )
     tx_rb = dict(tx)
     tx_rb['state'] = 'rollback_pending'
+    tx_rb['recovery_from_state'] = None
     tx_rb['outcome_decision'] = 'rollback'
     tx_rb['pending_summary'] = summary_rb
     tx_rb['updated_at'] = now_iso()
@@ -1724,6 +2607,7 @@ def recover_transaction(
     if rb_outcome == 'cleanup_pending':
         tx_pend = dict(tx_rb)
         tx_pend['state'] = 'cleanup_pending'
+        tx_pend['recovery_from_state'] = None
         tx_pend['outcome_decision'] = 'rollback'
         tx_pend['last_error'] = rb_err or 'backup_cleanup_failed'
         tx_pend['updated_at'] = now_iso()
@@ -1734,9 +2618,19 @@ def recover_transaction(
             409,
         )
 
+    summary_fail = _build_summary_doc(
+        tx_rb,
+        overall_status='failed',
+        disk_outcome='rollback_failed',
+        desktop=summary_rb['desktop'],
+        cli=summary_rb['cli'],
+        error_code='rollback_failed',
+    )
     tx_rec = dict(tx_rb)
     tx_rec['state'] = 'recovery_required'
     tx_rec['recovery_from_state'] = 'rollback_pending'
+    tx_rec['outcome_decision'] = 'rollback'
+    tx_rec['pending_summary'] = summary_fail
     tx_rec['last_error'] = 'rollback_failed'
     tx_rec['updated_at'] = now_iso()
     write_transaction(vdir, tx_rec)

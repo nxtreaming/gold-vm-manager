@@ -129,20 +129,65 @@ func parseArgs() -> Options {
     return opts
 }
 
-final class VMDelegate: NSObject, VZVirtualMachineDelegate {
-    private let onBeforeCleanExit: () -> Void
+final class SerialDrainTracker {
+    private let lock = NSLock()
+    private var _eofReached = false
+    private var _ioError = false
+    private var _fsyncError = false
+    private var _readError = false
 
-    init(onBeforeCleanExit: @escaping () -> Void = {}) {
+    func markEOF() {
+        lock.lock()
+        _eofReached = true
+        lock.unlock()
+    }
+    func markIOError() {
+        lock.lock()
+        _ioError = true
+        lock.unlock()
+    }
+    func markFsyncError() {
+        lock.lock()
+        _fsyncError = true
+        lock.unlock()
+    }
+    func markReadError() {
+        lock.lock()
+        _readError = true
+        lock.unlock()
+    }
+    func isClean() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return _eofReached && !_ioError && !_fsyncError && !_readError
+    }
+}
+
+final class VMDelegate: NSObject, VZVirtualMachineDelegate {
+    private let onBeforeCleanExit: () -> Bool
+    private let isForceStopped: () -> Bool
+
+    init(onBeforeCleanExit: @escaping () -> Bool = { true },
+         isForceStopped: @escaping () -> Bool = { false }) {
         self.onBeforeCleanExit = onBeforeCleanExit
+        self.isForceStopped = isForceStopped
     }
 
     func guestDidStop(_ virtualMachine: VZVirtualMachine) {
-        onBeforeCleanExit()
+        let serialOK = onBeforeCleanExit()
+        if isForceStopped() {
+            fputs("[GoldDebianVM] Guest stopped after force-stop request; exiting non-zero.\n", stderr)
+            exit(143)
+        }
+        if !serialOK {
+            fputs("[GoldDebianVM] Serial drain/fsync failed or timed out; refusing clean exit.\n", stderr)
+            exit(2)
+        }
         fputs("[GoldDebianVM] Guest stopped cleanly.\n", stderr)
         exit(0)
     }
     func virtualMachine(_ virtualMachine: VZVirtualMachine, didStopWithError error: Error) {
-        onBeforeCleanExit()
+        _ = onBeforeCleanExit()
         fputs("[GoldDebianVM] Stopped with error: \(error.localizedDescription)\n", stderr)
         exit(1)
     }
@@ -244,12 +289,15 @@ do {
     let serialMaxBytes = 8 * 1024 * 1024
     let serialOutputPipe: Pipe?
     let serialDrainGroup: DispatchGroup?
+    let serialDrainTracker: SerialDrainTracker?
     let writeFH: FileHandle
     if !opts.serialLogPath.isEmpty {
         let outPipe = Pipe()
         let drainGroup = DispatchGroup()
+        let tracker = SerialDrainTracker()
         serialOutputPipe = outPipe
         serialDrainGroup = drainGroup
+        serialDrainTracker = tracker
         writeFH = outPipe.fileHandleForWriting
         let logFD = Darwin.open(opts.serialLogPath, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0o600)
         guard logFD >= 0 else {
@@ -282,7 +330,9 @@ do {
             }
 
             defer {
-                _ = Darwin.fsync(logFD)
+                if Darwin.fsync(logFD) != 0 {
+                    tracker.markFsyncError()
+                }
                 Darwin.close(logFD)
                 try? pipeReadHandle.close()
                 drainGroup.leave()
@@ -302,6 +352,7 @@ do {
                             if ok {
                                 written += toWrite
                             } else {
+                                tracker.markIOError()
                                 capReached = true
                             }
                         }
@@ -309,7 +360,9 @@ do {
                             capReached = true
                             capNotice.withUnsafeBytes { raw in
                                 if let base = raw.baseAddress, raw.count > 0 {
-                                    _ = writeAll(base, count: raw.count)
+                                    if !writeAll(base, count: raw.count) {
+                                        tracker.markIOError()
+                                    }
                                 }
                             }
                         }
@@ -317,10 +370,12 @@ do {
                     // After hitting the 8 MiB cap, always keep draining and discarding pipe data
                     // so the 64 KiB pipe buffer never fills and blocks guest /dev/hvc0 writes.
                 } else if n == 0 {
+                    tracker.markEOF()
                     break
                 } else if errno == EINTR {
                     continue
                 } else {
+                    tracker.markReadError()
                     break
                 }
             }
@@ -328,14 +383,21 @@ do {
     } else {
         serialOutputPipe = nil
         serialDrainGroup = nil
+        serialDrainTracker = nil
         writeFH = FileHandle.standardOutput
     }
-    func flushSerialBeforeExit() {
-        guard let outPipe = serialOutputPipe, let drainGroup = serialDrainGroup else {
-            return
+    func flushSerialBeforeExit() -> Bool {
+        guard let outPipe = serialOutputPipe,
+              let drainGroup = serialDrainGroup,
+              let tracker = serialDrainTracker else {
+            return true
         }
         try? outPipe.fileHandleForWriting.close()
-        _ = drainGroup.wait(timeout: .now() + .seconds(2))
+        let waitRes = drainGroup.wait(timeout: .now() + .seconds(5))
+        guard waitRes == .success else {
+            return false
+        }
+        return tracker.isClean()
     }
     serial.attachment = VZFileHandleSerialPortAttachment(fileHandleForReading: readPipe.fileHandleForReading,
                                                          fileHandleForWriting: writeFH)
@@ -345,11 +407,14 @@ do {
 
     try config.validate()
 
+    var forceStopRequested = false
     let vm = VZVirtualMachine(configuration: config)
-    let delegate = VMDelegate(onBeforeCleanExit: flushSerialBeforeExit)
+    let delegate = VMDelegate(
+        onBeforeCleanExit: flushSerialBeforeExit,
+        isForceStopped: { forceStopRequested }
+    )
     vm.delegate = delegate
 
-    var forceStopRequested = false
     func requestGracefulShutdown() {
         fputs("[GoldDebianVM] SIGUSR2 received, sending ACPI shutdown request (no forced kill)...\n", stderr)
         do {
@@ -366,7 +431,10 @@ do {
         forceStopRequested = true
         fputs("[GoldDebianVM] \(reason), stopping VM...\n", stderr)
         // Exit non-zero (143) on forced stop so only genuine guestDidStop() returns exit code 0!
-        vm.stop { _ in exit(143) }
+        vm.stop { _ in
+            _ = flushSerialBeforeExit()
+            exit(143)
+        }
     }
 
     let sigUsr2 = DispatchSource.makeSignalSource(signal: SIGUSR2, queue: .main)

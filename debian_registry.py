@@ -772,7 +772,15 @@ def _purge_vpn_tickets(state_dir: Path, vm_id: str) -> None:
         pass
 
 
-def delete_debian_vm(state_dir: Path, name: str, *, confirm_name: str, acknowledge_erase: bool) -> dict:
+def delete_debian_vm(
+    state_dir: Path,
+    name: str,
+    *,
+    confirm_name: str,
+    acknowledge_erase: bool,
+    pre_delete_check=None,
+    defer_win_rmdir: bool = False,
+) -> dict:
     if confirm_name != name or acknowledge_erase is not True:
         raise DebianRegistryError('confirmation_required', '请在确认对话框中确认删除该虚拟机', 400)
     trash_dir: Path | None = None
@@ -800,13 +808,15 @@ def delete_debian_vm(state_dir: Path, name: str, *, confirm_name: str, acknowled
                 raise DebianRegistryError('unsafe_delete_target', '虚拟机目录身份未通过安全核对，已取消删除', 500)
             # Hold exclusive run.lock while atomically renaming vdir into sibling .trash-<uuid>.
             with try_vm_run_lock(vdir):
+                if pre_delete_check is not None:
+                    pre_delete_check(vdir, entry)
                 if pcompat.IS_WINDOWS:
-                    # Commit registry removal while holding both state_lock and run.lock so
-                    # a subsequent rmtree failure never leaves a half-deleted ghost VM in UI!
+                    # Commit registry removal while holding control.lock (caller), state_lock, and run.lock
+                    # so a subsequent rmtree failure never leaves a half-deleted ghost VM in UI!
                     del data['vms'][name]
                     registry.write_private(registry_path(state_dir), data)
                     for child in list(vdir.iterdir()):
-                        if child.name == 'run.lock':
+                        if child.name in ('run.lock', 'control.lock'):
                             continue
                         if child.is_dir() and not pcompat.is_reparse_or_symlink(child):
                             shutil.rmtree(child, ignore_errors=True)
@@ -821,10 +831,14 @@ def delete_debian_vm(state_dir: Path, name: str, *, confirm_name: str, acknowled
                     registry.sync_directory(root_resolved)
                     trash_dir = candidate
             if pcompat.IS_WINDOWS:
-                shutil.rmtree(vdir, ignore_errors=True)
+                if not defer_win_rmdir:
+                    shutil.rmtree(vdir, ignore_errors=True)
                 if vm_id is not None:
                     _purge_vpn_tickets(state_dir, vm_id)
-                return {'ok': True, 'deleted': name}
+                return {'ok': True, 'deleted': name, 'vm_id': vm_id, 'vdir': str(vdir)}
+        else:
+            if pre_delete_check is not None:
+                pre_delete_check(vdir, entry)
         try:
             del data['vms'][name]
             registry.write_private(registry_path(state_dir), data)

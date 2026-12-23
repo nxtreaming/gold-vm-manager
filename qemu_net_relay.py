@@ -20,6 +20,7 @@ from pathlib import Path
 import selectors
 import socket
 import struct
+import threading
 import time
 from typing import Callable
 
@@ -346,7 +347,11 @@ class QemuPacketRelay:
 
 
 class QmpClient:
-    """Minimal QEMU Machine Protocol (QMP) JSON client over private AF_UNIX or loopback TCP."""
+    """Minimal QEMU Machine Protocol (QMP) JSON client over private AF_UNIX or loopback TCP.
+
+    Thread-safe: all socket I/O, timeout changes, buffer consumption, and close() calls
+    are serialized under `self._lock`.
+    """
 
     def __init__(self, endpoint: int | Path, *, timeout: float = 5.0) -> None:
         self._unix_path: Path | None = Path(endpoint) if isinstance(endpoint, (str, Path)) else None
@@ -354,72 +359,138 @@ class QmpClient:
         self._timeout = float(timeout)
         self._sock: socket.socket | None = None
         self._buf = bytearray()
+        self._lock = threading.RLock()
         self.saw_guest_shutdown: bool = False
+        self.saw_eof: bool = False
+        self.last_drain_error: str | None = None
         self.events: list[dict] = []
 
     def _record_event(self, msg: dict) -> None:
         ev = msg.get('event')
         if not isinstance(ev, str):
             return
-        if len(self.events) < 64:
+        if len(self.events) < 256:
             self.events.append(msg)
         if ev == 'SHUTDOWN':
             data = msg.get('data')
             if isinstance(data, dict) and data.get('guest') is True:
                 self.saw_guest_shutdown = True
 
-    def drain_events(self, *, max_events: int = 32) -> None:
-        """Non-blocking drain of pending asynchronous QMP events (e.g. guest SHUTDOWN)."""
-        sock = self._sock
-        if sock is None:
-            return
-        prev_timeout = sock.gettimeout()
-        try:
-            sock.settimeout(0.0)
-            for _ in range(max_events):
-                while b'\n' not in self._buf:
+    def _consume_buffered_lines(self, max_events: int) -> int:
+        consumed = 0
+        while consumed < max_events and b'\n' in self._buf:
+            nl = self._buf.find(b'\n')
+            line = bytes(self._buf[:nl]).decode('utf-8', errors='replace').strip()
+            del self._buf[:nl + 1]
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(obj, dict) and 'event' in obj:
+                self._record_event(obj)
+                consumed += 1
+        return consumed
+
+    def drain_events(self, *, max_events: int = 256) -> bool:
+        """Non-blocking drain of pending asynchronous QMP events (e.g. guest SHUTDOWN).
+
+        Returns True when drained cleanly (idle or EOF), False on socket/buffer error.
+        """
+        with self._lock:
+            sock = self._sock
+            if sock is None:
+                return True
+            prev_timeout = sock.gettimeout()
+            try:
+                sock.settimeout(0.0)
+                consumed = self._consume_buffered_lines(max_events)
+                while consumed < max_events:
                     try:
                         chunk = sock.recv(4096)
                     except (BlockingIOError, TimeoutError):
-                        return
-                    except OSError:
-                        return
+                        return True
+                    except OSError as exc:
+                        self.last_drain_error = f'socket_error:{exc.__class__.__name__}'
+                        return False
                     if not chunk:
-                        return
+                        self.saw_eof = True
+                        return True
                     if len(self._buf) + len(chunk) > 1024 * 1024:
-                        return
+                        self.last_drain_error = 'qmp_buffer_overflow'
+                        return False
                     self._buf.extend(chunk)
-                nl = self._buf.find(b'\n')
-                line = bytes(self._buf[:nl]).decode('utf-8', errors='replace').strip()
-                del self._buf[:nl + 1]
-                if not line:
-                    continue
+                    consumed += self._consume_buffered_lines(max_events - consumed)
+                return True
+            finally:
                 try:
-                    obj = json.loads(line)
-                except ValueError:
-                    continue
-                if isinstance(obj, dict) and 'event' in obj:
-                    self._record_event(obj)
-        finally:
+                    if self._sock is sock:
+                        sock.settimeout(prev_timeout)
+                except OSError:
+                    pass
+
+    def drain_events_until_eof(self, *, timeout_sec: float = 2.0, max_events: int = 4096) -> bool:
+        """Bounded final drain after QEMU exit/shutdown to capture late SHUTDOWN events until EOF or idle."""
+        with self._lock:
+            sock = self._sock
+            if sock is None:
+                return True
+            deadline = time.monotonic() + max(0.05, float(timeout_sec))
+            prev_timeout = sock.gettimeout()
             try:
-                sock.settimeout(prev_timeout)
-            except OSError:
-                pass
+                consumed = self._consume_buffered_lines(max_events)
+                while consumed < max_events:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        return True
+                    sock.settimeout(min(0.1, rem))
+                    try:
+                        chunk = sock.recv(4096)
+                    except TimeoutError:
+                        # Socket idle; if we already saw guest shutdown or no more bytes arrive, finish cleanly.
+                        if self.saw_guest_shutdown:
+                            return True
+                        continue
+                    except BlockingIOError:
+                        continue
+                    except OSError as exc:
+                        if self.saw_eof or self.saw_guest_shutdown:
+                            return True
+                        self.last_drain_error = f'socket_error:{exc.__class__.__name__}'
+                        return False
+                    if not chunk:
+                        self.saw_eof = True
+                        consumed += self._consume_buffered_lines(max_events - consumed)
+                        return True
+                    if len(self._buf) + len(chunk) > 1024 * 1024:
+                        self.last_drain_error = 'qmp_buffer_overflow'
+                        return False
+                    self._buf.extend(chunk)
+                    consumed += self._consume_buffered_lines(max_events - consumed)
+                return True
+            finally:
+                try:
+                    if self._sock is sock:
+                        sock.settimeout(prev_timeout)
+                except OSError:
+                    pass
 
     def attach(self, sock: socket.socket) -> dict:
         """Attach an already-connected (e.g. peer-PID-verified) socket and complete QMP handshake."""
-        self.close()
-        sock.settimeout(self._timeout)
-        self._sock = sock
-        try:
-            greeting = self._read_msg()
-            if 'QMP' not in greeting:
-                raise RuntimeError('Unexpected QMP greeting')
-            self.execute('qmp_capabilities')
-            return greeting
-        except Exception:
+        with self._lock:
             self.close()
-            raise
+            sock.settimeout(self._timeout)
+            self._sock = sock
+            try:
+                greeting = self._read_msg()
+                if 'QMP' not in greeting:
+                    raise RuntimeError('Unexpected QMP greeting')
+                self.execute('qmp_capabilities')
+                return greeting
+            except Exception:
+                self.close()
+                raise
 
     def connect(self, *, deadline_seconds: float = 10.0) -> dict:
         deadline = time.monotonic() + deadline_seconds
@@ -458,29 +529,31 @@ class QmpClient:
                 return obj
             chunk = self._sock.recv(4096)
             if not chunk:
+                self.saw_eof = True
                 raise ConnectionResetError('QMP socket closed')
             if len(self._buf) + len(chunk) > 1024 * 1024:
                 raise RuntimeError('QMP message too large')
             self._buf.extend(chunk)
 
     def execute(self, command: str, arguments: dict | None = None) -> dict:
-        assert self._sock is not None
-        payload: dict = {'execute': command}
-        if arguments is not None:
-            payload['arguments'] = arguments
-        raw = (json.dumps(payload, separators=(',', ':')) + '\r\n').encode('utf-8')
-        self._sock.sendall(raw)
-        # Record async QMP events while waiting for the command reply.
-        for _ in range(32):
-            msg = self._read_msg()
-            if 'event' in msg:
-                self._record_event(msg)
-                continue
-            if 'return' in msg:
-                return msg
-            if 'error' in msg:
-                raise RuntimeError(f'QMP command {command!r} failed: {msg["error"]}')
-        raise RuntimeError(f'QMP command {command!r} timed out waiting for response')
+        with self._lock:
+            assert self._sock is not None
+            payload: dict = {'execute': command}
+            if arguments is not None:
+                payload['arguments'] = arguments
+            raw = (json.dumps(payload, separators=(',', ':')) + '\r\n').encode('utf-8')
+            self._sock.sendall(raw)
+            # Record async QMP events while waiting for the command reply.
+            for _ in range(64):
+                msg = self._read_msg()
+                if 'event' in msg:
+                    self._record_event(msg)
+                    continue
+                if 'return' in msg:
+                    return msg
+                if 'error' in msg:
+                    raise RuntimeError(f'QMP command {command!r} failed: {msg["error"]}')
+            raise RuntimeError(f'QMP command {command!r} timed out waiting for response')
 
     def cont(self) -> None:
         self.execute('cont')
@@ -495,13 +568,14 @@ class QmpClient:
         self.execute('quit')
 
     def close(self) -> None:
-        if self._sock is not None:
-            try:
-                self._sock.close()
-            except OSError:
-                pass
-            self._sock = None
-        self._buf.clear()
+        with self._lock:
+            if self._sock is not None:
+                try:
+                    self._sock.close()
+                except OSError:
+                    pass
+                self._sock = None
+            self._buf.clear()
 
 
 class QmpReverseServer:

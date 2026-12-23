@@ -1129,38 +1129,54 @@ def _build_claude_upgrade_boot_script(
     fpr = artifacts.ANTHROPIC_APT_GPG_FPR
 
     if share_transport == 'virtiofs':
-        vpn_consume_block = f"""mkdir -p /run/gold-vpn "$UP_VPN"
-chmod 0700 /run/gold-vpn "$UP_VPN"
-mount -t virtiofs -o ro gvm-vpn /run/gold-vpn 2>/dev/null || true
-if [ -x /run/gold-vpn/mihomo ] && [ -f /run/gold-vpn/config.yaml ]; then
-  install -m 0700 -o root -g root /run/gold-vpn/mihomo "$UP_VPN/mihomo"
-  install -m 0600 -o root -g root /run/gold-vpn/config.yaml "$UP_VPN/config.yaml"
-  VPN_STAGED=1
+        vpn_consume_block = f"""mkdir -p /run/gold-vpn "$UP_VPN" || fail_out "mihomo_failed"
+chmod 0700 /run/gold-vpn "$UP_VPN" || fail_out "mihomo_failed"
+VPN_UMOUNTED=0
+if mount -t virtiofs -o ro gvm-vpn /run/gold-vpn 2>/dev/null; then
+  if [ -x /run/gold-vpn/mihomo ] && [ -f /run/gold-vpn/config.yaml ]; then
+    if install -m 0700 -o root -g root /run/gold-vpn/mihomo "$UP_VPN/mihomo" \
+       && install -m 0600 -o root -g root /run/gold-vpn/config.yaml "$UP_VPN/config.yaml" \
+       && [ -s "$UP_VPN/mihomo" ] && [ -s "$UP_VPN/config.yaml" ]; then
+      VPN_STAGED=1
+    fi
+  fi
+  if umount /run/gold-vpn 2>/dev/null && ! mountpoint -q /run/gold-vpn 2>/dev/null; then
+    VPN_UMOUNTED=1
+  fi
 fi
-umount /run/gold-vpn 2>/dev/null || true
 rmdir /run/gold-vpn 2>/dev/null || true
-emit_serial "GVM_SECRETS_CONSUMED={secrets_nonce}"
+if [ "$VPN_STAGED" = "1" ] && [ "$VPN_UMOUNTED" = "1" ]; then
+  emit_serial "GVM_SECRETS_CONSUMED={secrets_nonce}"
+fi
 """
     else:
-        vpn_consume_block = f"""mkdir -p /run/gold-secrets "$UP_VPN"
-chmod 0700 /run/gold-secrets "$UP_VPN"
+        vpn_consume_block = f"""mkdir -p /run/gold-secrets "$UP_VPN" || fail_out "mihomo_failed"
+chmod 0700 /run/gold-secrets "$UP_VPN" || fail_out "mihomo_failed"
+VPN_UMOUNTED=0
 _sec_dev="$(blkid -L GVMSECRETS 2>/dev/null || true)"
 if [ -n "$_sec_dev" ] && mount -t iso9660 -o ro "$_sec_dev" /run/gold-secrets 2>/dev/null; then
   if [ -f /run/gold-secrets/mihomo ] && [ -f /run/gold-secrets/config.yaml ]; then
-    install -m 0700 -o root -g root /run/gold-secrets/mihomo "$UP_VPN/mihomo"
-    install -m 0600 -o root -g root /run/gold-secrets/config.yaml "$UP_VPN/config.yaml"
-    VPN_STAGED=1
+    if install -m 0700 -o root -g root /run/gold-secrets/mihomo "$UP_VPN/mihomo" \
+       && install -m 0600 -o root -g root /run/gold-secrets/config.yaml "$UP_VPN/config.yaml" \
+       && [ -s "$UP_VPN/mihomo" ] && [ -s "$UP_VPN/config.yaml" ]; then
+      VPN_STAGED=1
+    fi
+  fi
+  if umount /run/gold-secrets 2>/dev/null && ! mountpoint -q /run/gold-secrets 2>/dev/null; then
+    VPN_UMOUNTED=1
   fi
 fi
-umount /run/gold-secrets 2>/dev/null || true
 rmdir /run/gold-secrets 2>/dev/null || true
-emit_serial "GVM_SECRETS_CONSUMED={secrets_nonce}"
+if [ "$VPN_STAGED" = "1" ] && [ "$VPN_UMOUNTED" = "1" ]; then
+  emit_serial "GVM_SECRETS_CONSUMED={secrets_nonce}"
+fi
 """
 
     q_instance = shlex.quote(instance_id)
     script = f"""#!/usr/bin/env bash
 set -u -o pipefail
 umask 077
+export PATH="/usr/sbin:/usr/bin:/sbin:/bin"
 
 SERIAL_DEV={shlex.quote(serial_dev)}
 TARGET={shlex.quote(target)}
@@ -1172,19 +1188,24 @@ GUEST_DEADLINE=$((SECONDS + GUEST_BUDGET_SECONDS))
 INSTANCE_ID={q_instance}
 MIHOMO_PORT={GUEST_MIHOMO_PORT}
 
-if [ ! -c "$SERIAL_DEV" ]; then
+# CR-M04: Fail-closed serial device type, owner, and 0600 verification before any use.
+if [ ! -c "$SERIAL_DEV" ] || [ -L "$SERIAL_DEV" ]; then
   exit 1
 fi
-chown root:root "$SERIAL_DEV" 2>/dev/null || true
-chmod 0600 "$SERIAL_DEV" 2>/dev/null || true
+chown root:root "$SERIAL_DEV" || exit 1
+chmod 0600 "$SERIAL_DEV" || exit 1
+_serial_stat="$(stat -c '%u:%g:%a' "$SERIAL_DEV" 2>/dev/null || echo '')"
+if [ "$_serial_stat" != "0:0:600" ]; then
+  exit 1
+fi
 
-UP_RUN="$(mktemp -d /run/gold-upgrade.XXXXXX)"
-chmod 0700 "$UP_RUN"
+UP_RUN=""
 UP_VPN="/run/gold-upgrade-vpn"
 UP_APT=""
 MIHOMO_PID=""
 VPN_STAGED=0
 
+# CR-L01: Targeted components default to 'failed' (never 'skipped'); non-targeted are 'skipped'.
 DESKTOP_STATUS="skipped"
 DESKTOP_BEFORE="none"
 DESKTOP_AFTER="none"
@@ -1193,7 +1214,11 @@ CLI_BEFORE="none"
 CLI_AFTER="none"
 HEALTH_STATUS="not_applicable"
 if [ "$TARGET" = "all" ] || [ "$TARGET" = "desktop" ]; then
+  DESKTOP_STATUS="failed"
   HEALTH_STATUS="ok"
+fi
+if [ "$TARGET" = "all" ] || [ "$TARGET" = "cli" ]; then
+  CLI_STATUS="failed"
 fi
 OVERALL_STATUS="failed"
 ERR_CODE="upgrade_interrupted"
@@ -1235,6 +1260,16 @@ step_budget() {{
   return 0
 }}
 
+require_safe_tmpdir() {{
+  local dir="$1"
+  local prefix="$2"
+  if [ -z "$dir" ] || [[ "$dir" != "$prefix"* ]] || [ ! -d "$dir" ] || [ -L "$dir" ]; then
+    return 1
+  fi
+  chmod 0700 "$dir" || return 1
+  return 0
+}}
+
 emit_final_result() {{
   if [ "$RESULT_EMITTED" = "1" ]; then
     return 0
@@ -1265,8 +1300,11 @@ cleanup_and_poweroff() {{
     kill "$MIHOMO_PID" 2>/dev/null || true
     wait "$MIHOMO_PID" 2>/dev/null || true
   fi
-  rm -rf "$UP_RUN" "$UP_VPN"
-  if [ -n "$UP_APT" ] && [ -d "$UP_APT" ]; then
+  if [ -n "$UP_RUN" ] && [[ "$UP_RUN" == /run/gold-upgrade.* ]] && [ -d "$UP_RUN" ]; then
+    rm -rf "$UP_RUN"
+  fi
+  rm -rf "$UP_VPN"
+  if [ -n "$UP_APT" ] && [[ "$UP_APT" == /var/cache/gold-upgrade.* ]] && [ -d "$UP_APT" ]; then
     rm -rf "$UP_APT"
   fi
   rm -f /usr/local/bin/gold-upgrade-claude.sh
@@ -1284,6 +1322,10 @@ fail_out() {{
   ERR_CODE="$code"
   exit 1
 }}
+
+# CR-H10: Fail-closed UP_RUN creation and prefix verification.
+UP_RUN="$(mktemp -d /run/gold-upgrade.XXXXXX)" || fail_out "guest_prerequisite_missing"
+require_safe_tmpdir "$UP_RUN" "/run/gold-upgrade." || fail_out "guest_prerequisite_missing"
 
 check_mihomo_alive() {{
   if [ -z "$MIHOMO_PID" ] || ! kill -0 "$MIHOMO_PID" 2>/dev/null; then
@@ -1331,7 +1373,7 @@ check_fs_space_and_inodes() {{
 # 1. Stage ephemeral Mihomo strictly in /run/gold-upgrade-vpn and consume secrets.
 {vpn_consume_block}
 emit_phase "starting_proxy"
-if [ "$VPN_STAGED" != "1" ]; then
+if [ "$VPN_STAGED" != "1" ] || [ "$VPN_UMOUNTED" != "1" ]; then
   fail_out "mihomo_failed"
 fi
 modprobe tun 2>/dev/null || true
@@ -1356,8 +1398,14 @@ fi
 PROXY_OK=0
 while [ "$SECONDS" -lt "$PROXY_DEADLINE" ]; do
   check_mihomo_alive
-  if curl --disable --fail --silent --show-error --noproxy '' --proxy "$https_proxy" \
-      --proto '=https' --tlsv1.2 --head --connect-timeout 5 --max-time 8 \
+  _p_rem=$((PROXY_DEADLINE - SECONDS))
+  if [ "$_p_rem" -le 0 ]; then
+    break
+  fi
+  _p_max=$((_p_rem < 8 ? _p_rem : 8))
+  _p_conn=$((_p_max < 5 ? _p_max : 5))
+  if timeout --kill-after=3 "$_p_max" curl --disable --fail --silent --show-error --noproxy '' --proxy "$https_proxy" \
+      --proto '=https' --tlsv1.2 --head --connect-timeout "$_p_conn" --max-time "$_p_max" \
       "$PROBE_URL" >/dev/null 2>"$UP_RUN/probe.log"; then
     PROXY_OK=1
     break
@@ -1391,8 +1439,23 @@ if [ "$TARGET" = "all" ] || [ "$TARGET" = "desktop" ]; then
   done
   check_fs_space_and_inodes "/" 524288 20000 || fail_out "guest_disk_full"
   check_fs_space_and_inodes "/var/cache" 524288 20000 || fail_out "guest_disk_full"
-  _pre_audit="$(dpkg --audit 2>&1 || true)"
-  if [ -n "$_pre_audit" ] || ! apt-get check >"$UP_RUN/apt-precheck.log" 2>&1; then
+
+  # CR-H10 & CR-H12: Capture dpkg --audit rc + output AND run apt-get check under budget & isolated sources.
+  _pre_to="$(step_budget 30 10)" || fail_out "upgrade_timeout"
+  _pre_audit_rc=0
+  _pre_audit="$(timeout --kill-after=10 "$_pre_to" dpkg --audit 2>&1)" || _pre_audit_rc=$?
+  if [ "$_pre_audit_rc" -eq 124 ] || [ "$_pre_audit_rc" -eq 137 ]; then
+    fail_out "upgrade_timeout"
+  fi
+  _pre_check_to="$(step_budget 30 10)" || fail_out "upgrade_timeout"
+  _pre_check_rc=0
+  timeout --kill-after=10 "$_pre_check_to" apt-get \
+    -o "Dir::Etc::sourcelist=/dev/null" -o "Dir::Etc::sourceparts=-" \
+    -o "DPkg::Lock::Timeout=30" check >"$UP_RUN/apt-precheck.log" 2>&1 || _pre_check_rc=$?
+  if [ "$_pre_check_rc" -eq 124 ] || [ "$_pre_check_rc" -eq 137 ]; then
+    fail_out "upgrade_timeout"
+  fi
+  if [ "$_pre_audit_rc" -ne 0 ] || [ -n "$_pre_audit" ] || [ "$_pre_check_rc" -ne 0 ]; then
     HEALTH_STATUS="dirty_preexisting"
     fail_out "dpkg_preexisting_dirty"
   fi
@@ -1402,8 +1465,10 @@ if [ "$TARGET" = "all" ] || [ "$TARGET" = "desktop" ]; then
   fi
 fi
 
+GOLD_UID=""
+GOLD_HOME=""
 if [ "$TARGET" = "all" ] || [ "$TARGET" = "cli" ]; then
-  for _tool in runuser curl timeout setsid; do
+  for _tool in runuser curl timeout setsid realpath; do
     command -v "$_tool" >/dev/null 2>&1 || fail_out "guest_prerequisite_missing"
   done
   GOLD_UID="$(id -u golduser 2>/dev/null || echo '')"
@@ -1417,31 +1482,63 @@ if [ "$TARGET" = "all" ] || [ "$TARGET" = "cli" ]; then
   check_fs_space_and_inodes "/home/golduser" 262144 5000 || fail_out "guest_disk_full"
 fi
 
+# CR-H11: Unified verified CLI binary resolution shared by pre-probe, update, and post-probe.
+resolve_verified_cli_bin() {{
+  local cand real st u perm
+  for cand in "/home/golduser/.local/bin/claude" "/usr/local/bin/claude" "/usr/bin/claude"; do
+    [ -e "$cand" ] || continue
+    real="$(realpath -e -- "$cand" 2>/dev/null || true)"
+    [ -n "$real" ] && [ -f "$real" ] && [ -x "$real" ] || continue
+    st="$(stat -c '%u:%a' "$real" 2>/dev/null || echo '')"
+    u="${{st%%:*}}"; perm="${{st#*:}}"
+    [ -n "$u" ] && [ -n "$perm" ] || continue
+    if [ $(( (8#$perm) & 8#022 )) -ne 0 ]; then
+      continue
+    fi
+    case "$real" in
+      /home/golduser/.local/*)
+        [ "$u" = "$GOLD_UID" ] || continue
+        printf '%s' "$real"
+        return 0
+        ;;
+      /usr/local/bin/*|/usr/bin/*)
+        [ "$u" = "0" ] || continue
+        printf '%s' "$real"
+        return 0
+        ;;
+    esac
+  done
+  return 1
+}}
+
+# CR-H11: Capture exact exit code without pipeline masking; timeout runs under trusted root PATH; validate semver.
 probe_cli_version() {{
-  local pto
+  local bin pto raw_out rc tok
+  bin="$(resolve_verified_cli_bin)" || return 2
   pto="$(step_budget 15 5)" || return 124
-  runuser -u golduser -- setsid env -i \
+  rc=0
+  raw_out="$(timeout --kill-after=10 "$pto" runuser -u golduser -- setsid env -i \
     HOME=/home/golduser USER=golduser LOGNAME=golduser \
-    PATH="/home/golduser/.local/bin:/usr/local/bin:/usr/bin:/bin" \
-    timeout --kill-after=10 "$pto" bash -c '
-      bin="/home/golduser/.local/bin/claude"
-      if [ ! -x "$bin" ]; then
-        bin="$(command -v claude 2>/dev/null || true)"
-      fi
-      [ -n "$bin" ] && [ -x "$bin" ] || exit 1
-      real="$(realpath -e -- "$bin" 2>/dev/null || true)"
-      case "$real" in
-        /home/golduser/*) [ "$(stat -c "%u" "$real" 2>/dev/null || echo "")" = "$(id -u)" ] || exit 1 ;;
-        /usr/local/bin/*|/usr/bin/*) ;;
-        *) exit 1 ;;
-      esac
-      "$bin" --version 2>/dev/null | head -n 1 | awk "{{print \\$1}}"
-    ' </dev/null 2>/dev/null
+    PATH="/usr/local/bin:/usr/bin:/bin" \
+    "$bin" --version </dev/null 2>/dev/null)" || rc=$?
+  if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
+    return 124
+  fi
+  if [ "$rc" -ne 0 ]; then
+    return 1
+  fi
+  tok="$(printf '%s\\n' "$raw_out" | awk 'NR==1 {{ gsub(/\\r/, ""); print $1; exit }}')"
+  if ! [[ "$tok" =~ ^[0-9]+\\.[0-9]+\\.[0-9]+([._+-][A-Za-z0-9._+-]{{1,32}})?$ ]]; then
+    return 1
+  fi
+  printf '%s' "$tok"
+  return 0
 }}
 
 if [ "$TARGET" = "all" ] || [ "$TARGET" = "cli" ]; then
-  _cb="$(probe_cli_version)"
-  _cb_rc=$?
+  _cb=""
+  _cb_rc=0
+  _cb="$(probe_cli_version)" || _cb_rc=$?
   if [ "$_cb_rc" -eq 124 ]; then
     fail_out "upgrade_timeout"
   elif [ "$_cb_rc" -eq 0 ] && [ -n "$_cb" ]; then
@@ -1477,25 +1574,34 @@ if [ "$TARGET" = "all" ] || [ "$TARGET" = "desktop" ]; then
 
   check_keyring_fpr() {{
     local kf="$1"
-    [ -s "$kf" ] || return 1
+    [ -f "$kf" ] && [ ! -L "$kf" ] && [ -s "$kf" ] || return 1
     local fprs
     fprs="$(gpg --batch --show-keys --with-colons "$kf" 2>/dev/null | awk -F: '/^pub:/ {{want=1; next}} want && /^fpr:/ {{print $10; want=0}}')" || return 1
     [ "$fprs" = "$EXPECTED_FPR" ]
   }}
 
+  # CR-H10: Distinguish legitimately absent keyring (old template self-heal) from existing invalid/tampered keyring (fail-closed!).
   KEYRING_PATH="/etc/apt/keyrings/anthropic-claude.gpg"
-  if ! [ -f "$KEYRING_PATH" ] || ! check_keyring_fpr "$KEYRING_PATH"; then
+  if [ -e "$KEYRING_PATH" ] || [ -L "$KEYRING_PATH" ]; then
+    if ! check_keyring_fpr "$KEYRING_PATH"; then
+      fail_out "gpg_fingerprint_mismatch"
+    fi
+  else
     KEY_TO="$(step_budget 60 15)" || fail_out "upgrade_timeout"
-    if ! timeout --kill-after=10 "$KEY_TO" curl --disable --fail --silent --show-error \
+    _k_rc=0
+    timeout --kill-after=10 "$KEY_TO" curl --disable --fail --silent --show-error \
         --noproxy '' --proxy "$https_proxy" --proto '=https' --tlsv1.2 \
-        --connect-timeout 15 --max-time 45 --retry 3 --retry-delay 2 \
-        "https://downloads.claude.ai/claude-desktop/key.asc" -o "$UP_RUN/anthropic.asc" 2>"$UP_RUN/key.log"; then
+        --connect-timeout 15 --max-time "$KEY_TO" --retry 3 --retry-delay 2 \
+        "https://downloads.claude.ai/claude-desktop/key.asc" -o "$UP_RUN/anthropic.asc" 2>"$UP_RUN/key.log" || _k_rc=$?
+    if [ "$_k_rc" -eq 124 ] || [ "$_k_rc" -eq 137 ]; then
+      fail_out "upgrade_timeout"
+    elif [ "$_k_rc" -ne 0 ]; then
       fail_out "desktop_upgrade_failed"
     fi
     check_keyring_fpr "$UP_RUN/anthropic.asc" || fail_out "gpg_fingerprint_mismatch"
-    TMP_GPG="$(mktemp /etc/apt/keyrings/.anthropic-claude.gpg.XXXXXX)"
-    chmod 0644 "$TMP_GPG"
-    chown root:root "$TMP_GPG"
+    TMP_GPG="$(mktemp /etc/apt/keyrings/.anthropic-claude.gpg.XXXXXX)" || fail_out "apt_source_conflict"
+    chmod 0644 "$TMP_GPG" || {{ rm -f "$TMP_GPG"; fail_out "apt_source_conflict"; }}
+    chown root:root "$TMP_GPG" || {{ rm -f "$TMP_GPG"; fail_out "apt_source_conflict"; }}
     if ! gpg --batch --dearmor < "$UP_RUN/anthropic.asc" > "$TMP_GPG" 2>"$UP_RUN/dearmor.log"; then
       rm -f "$TMP_GPG"
       fail_out "gpg_fingerprint_mismatch"
@@ -1508,10 +1614,10 @@ if [ "$TARGET" = "all" ] || [ "$TARGET" = "desktop" ]; then
     mv -f "$TMP_GPG" "$KEYRING_PATH" || {{ rm -f "$TMP_GPG"; fail_out "apt_source_conflict"; }}
   fi
 
-  TMP_SRC="$(mktemp /etc/apt/sources.list.d/.anthropic-claude.sources.XXXXXX)"
-  chmod 0644 "$TMP_SRC"
-  chown root:root "$TMP_SRC"
-  cat <<REPO > "$TMP_SRC"
+  TMP_SRC="$(mktemp /etc/apt/sources.list.d/.anthropic-claude.sources.XXXXXX)" || fail_out "apt_source_conflict"
+  chmod 0644 "$TMP_SRC" || {{ rm -f "$TMP_SRC"; fail_out "apt_source_conflict"; }}
+  chown root:root "$TMP_SRC" || {{ rm -f "$TMP_SRC"; fail_out "apt_source_conflict"; }}
+  cat <<REPO > "$TMP_SRC" || {{ rm -f "$TMP_SRC"; fail_out "apt_source_conflict"; }}
 Types: deb
 URIs: https://downloads.claude.ai/claude-desktop/apt/stable
 Suites: stable
@@ -1522,12 +1628,13 @@ REPO
   sync || true
   mv -f "$TMP_SRC" /etc/apt/sources.list.d/anthropic-claude.sources || {{ rm -f "$TMP_SRC"; fail_out "apt_source_conflict"; }}
 
-  UP_APT="$(mktemp -d /var/cache/gold-upgrade.XXXXXX)"
-  chmod 0700 "$UP_APT"
+  # CR-H10: Fail-closed UP_APT creation and prefix check.
+  UP_APT="$(mktemp -d /var/cache/gold-upgrade.XXXXXX)" || fail_out "desktop_upgrade_failed"
+  require_safe_tmpdir "$UP_APT" "/var/cache/gold-upgrade." || fail_out "desktop_upgrade_failed"
   mkdir -p "$UP_APT/lists/partial" "$UP_APT/archives/partial" "$UP_APT/pkg" \
-           "$UP_APT/sources-anthropic.d" "$UP_APT/sources-deps.d" "$UP_APT/preferences.d"
-  : > "$UP_APT/preferences"
-  cp -f /etc/apt/sources.list.d/anthropic-claude.sources "$UP_APT/sources-anthropic.d/anthropic-claude.sources"
+           "$UP_APT/sources-anthropic.d" "$UP_APT/sources-deps.d" "$UP_APT/preferences.d" || fail_out "desktop_upgrade_failed"
+  : > "$UP_APT/preferences" || fail_out "desktop_upgrade_failed"
+  cp -f /etc/apt/sources.list.d/anthropic-claude.sources "$UP_APT/sources-anthropic.d/anthropic-claude.sources" || fail_out "desktop_upgrade_failed"
 
   export DEBIAN_FRONTEND=noninteractive
   APT_BASE_OPTS=(
@@ -1541,6 +1648,7 @@ REPO
     -o "Acquire::http::Timeout=30"
     -o "Acquire::https::Timeout=30"
     -o "DPkg::Lock::Timeout=60"
+    -o "APT::Update::Error-Mode=any"
     -o "Acquire::AllowInsecureRepositories=false"
     -o "Acquire::AllowDowngradeToInsecureRepositories=false"
     -o "APT::Get::AllowUnauthenticated=false"
@@ -1552,28 +1660,91 @@ REPO
     -o "Dir::Etc::sourceparts=$UP_APT/sources-anthropic.d"
   )
 
+  verify_lists_populated() {{
+    local list_dir="$1"
+    local has_rel has_pkg
+    has_rel="$(find "$list_dir" -maxdepth 1 -type f \\( -name '*_InRelease' -o -name '*_Release' \\) | head -n 1)"
+    has_pkg="$(find "$list_dir" -maxdepth 1 -type f -name '*_Packages*' | head -n 1)"
+    [ -n "$has_rel" ] && [ -n "$has_pkg" ]
+  }}
+
   DESK_TO="$(step_budget 210 35)" || fail_out "upgrade_timeout"
-  if ! timeout --kill-after=10 "$DESK_TO" apt-get "${{APT_BASE_OPTS[@]}}" "${{STAGE1_SRC_OPTS[@]}}" update >"$UP_RUN/apt-s1-update.log" 2>&1; then
+  _s1_rc=0
+  timeout --kill-after=10 "$DESK_TO" apt-get "${{APT_BASE_OPTS[@]}}" "${{STAGE1_SRC_OPTS[@]}}" update >"$UP_RUN/apt-s1-update.log" 2>&1 || _s1_rc=$?
+  if [ "$_s1_rc" -eq 124 ] || [ "$_s1_rc" -eq 137 ]; then
+    fail_out "upgrade_timeout"
+  elif [ "$_s1_rc" -ne 0 ]; then
     if grep -Eqi 'NO_PUBKEY|BADSIG|EXPKEYSIG|KEYEXPIRED|not signed|signature' "$UP_RUN/apt-s1-update.log" 2>/dev/null; then
       fail_out "apt_signature_failed"
     fi
     fail_out "desktop_upgrade_failed"
   fi
+  verify_lists_populated "$UP_APT/lists" || fail_out "desktop_upgrade_failed"
 
-  CAND_VER="$(apt-cache "${{APT_BASE_OPTS[@]}}" "${{STAGE1_SRC_OPTS[@]}}" policy claude-desktop 2>/dev/null | awk '/Candidate:/ {{print $2; exit}}')"
+  # CR-H09 & CR-H12: Deterministic signed candidate + URI + SHA-256 binding under budget (zero awk quoting issues).
+  POL_TO="$(step_budget 30 10)" || fail_out "upgrade_timeout"
+  _pol_rc=0
+  _pol_out="$(timeout --kill-after=10 "$POL_TO" apt-cache "${{APT_BASE_OPTS[@]}}" "${{STAGE1_SRC_OPTS[@]}}" policy claude-desktop 2>/dev/null)" || _pol_rc=$?
+  if [ "$_pol_rc" -eq 124 ] || [ "$_pol_rc" -eq 137 ]; then
+    fail_out "upgrade_timeout"
+  elif [ "$_pol_rc" -ne 0 ]; then
+    fail_out "desktop_upgrade_failed"
+  fi
+  CAND_VER="$(printf '%s\\n' "$_pol_out" | awk '/Candidate:/ {{print $2; exit}}')"
   if [ -z "$CAND_VER" ] || [ "$CAND_VER" = "(none)" ]; then
     fail_out "desktop_upgrade_failed"
   fi
 
-  # Verify candidate arch, URI, and SHA256 strictly from the Stage 1 signed Anthropic index.
-  SHOW_OUT="$(apt-cache "${{APT_BASE_OPTS[@]}}" "${{STAGE1_SRC_OPTS[@]}}" show "claude-desktop=$CAND_VER" 2>/dev/null || true)"
-  CAND_ARCH="$(printf '%s\\n' "$SHOW_OUT" | awk -F': ' '/^Architecture:/ {{print $2; exit}}')"
-  CAND_SHA256="$(printf '%s\\n' "$SHOW_OUT" | awk -F': ' '/^SHA256:/ {{print $2; exit}}')"
-  CAND_URI="$(apt-get "${{APT_BASE_OPTS[@]}}" "${{STAGE1_SRC_OPTS[@]}}" install --print-uris -y --no-install-recommends "claude-desktop=$CAND_VER" 2>/dev/null | awk '/claude-desktop/ {{gsub(/^'\''|'\''$/, "", $1); print $1; exit}}')"
-  if [ "$CAND_ARCH" != "$GUEST_ARCH" ] || ! [[ "$CAND_SHA256" =~ ^[0-9a-fA-F]{{64}}$ ]]; then
-    fail_out "apt_source_conflict"
-  fi
-  if [ -n "$CAND_URI" ] && [[ "$CAND_URI" != https://downloads.claude.ai/claude-desktop/apt/stable/* ]]; then
+  CAND_URI=""
+  CAND_SHA256=""
+  verify_stage1_candidate() {{
+    local cand_ver="$1"
+    local qto uri_rc uri_out uri_lines uri_line raw_uri deb_fname deb_size deb_hash cand_uri uri_sha
+    local show_rc show_out show_stanzas cand_arch cand_sha
+    qto="$(step_budget 30 10)" || return 124
+    uri_rc=0
+    uri_out="$(timeout --kill-after=10 "$qto" apt-get "${{APT_BASE_OPTS[@]}}" "${{STAGE1_SRC_OPTS[@]}}" download --print-uris "claude-desktop=${{cand_ver}}" 2>/dev/null)" || uri_rc=$?
+    if [ "$uri_rc" -eq 124 ] || [ "$uri_rc" -eq 137 ]; then
+      return 124
+    fi
+    [ "$uri_rc" -eq 0 ] || return 1
+    uri_lines="$(printf '%s\\n' "$uri_out" | awk 'NF {{ c++ }} END {{ print c+0 }}')"
+    [ "$uri_lines" = "1" ] || return 1
+    uri_line="$(printf '%s\\n' "$uri_out" | awk 'NF {{ print; exit }}')"
+    IFS=' ' read -r raw_uri deb_fname deb_size deb_hash <<< "$uri_line"
+    cand_uri="${{raw_uri#\\'}}"
+    cand_uri="${{cand_uri%\\'}}"
+    [ -n "$cand_uri" ] || return 1
+    [[ "$cand_uri" == https://downloads.claude.ai/claude-desktop/apt/stable/* ]] || return 1
+    [[ "$deb_hash" == SHA256:* ]] || return 1
+    uri_sha="${{deb_hash#SHA256:}}"
+    [[ "$uri_sha" =~ ^[0-9a-fA-F]{{64}}$ ]] || return 1
+
+    qto="$(step_budget 30 10)" || return 124
+    show_rc=0
+    show_out="$(timeout --kill-after=10 "$qto" apt-cache "${{APT_BASE_OPTS[@]}}" "${{STAGE1_SRC_OPTS[@]}}" show "claude-desktop=${{cand_ver}}" 2>/dev/null)" || show_rc=$?
+    if [ "$show_rc" -eq 124 ] || [ "$show_rc" -eq 137 ]; then
+      return 124
+    fi
+    [ "$show_rc" -eq 0 ] || return 1
+    show_stanzas="$(printf '%s\\n' "$show_out" | awk '/^Package:[[:space:]]*claude-desktop$/ {{ c++ }} END {{ print c+0 }}')"
+    [ "$show_stanzas" = "1" ] || return 1
+    cand_arch="$(printf '%s\\n' "$show_out" | awk -F': ' '/^Architecture:/ {{ print $2; exit }}')"
+    cand_sha="$(printf '%s\\n' "$show_out" | awk -F': ' '/^SHA256:/ {{ print $2; exit }}')"
+    [ "$cand_arch" = "$GUEST_ARCH" ] || return 1
+    [[ "$cand_sha" =~ ^[0-9a-fA-F]{{64}}$ ]] || return 1
+    [ "$(printf '%s' "$cand_sha" | tr '[:upper:]' '[:lower:]')" = "$(printf '%s' "$uri_sha" | tr '[:upper:]' '[:lower:]')" ] || return 1
+
+    CAND_URI="$cand_uri"
+    CAND_SHA256="$cand_sha"
+    return 0
+  }}
+
+  _cand_rc=0
+  verify_stage1_candidate "$CAND_VER" || _cand_rc=$?
+  if [ "$_cand_rc" -eq 124 ]; then
+    fail_out "upgrade_timeout"
+  elif [ "$_cand_rc" -ne 0 ]; then
     fail_out "apt_source_conflict"
   fi
 
@@ -1590,26 +1761,38 @@ REPO
 
   if [ "$NEED_DESKTOP_INSTALL" = "1" ]; then
     DL_TO="$(step_budget 180 35)" || fail_out "upgrade_timeout"
-    if ! (cd "$UP_APT/pkg" && timeout --kill-after=10 "$DL_TO" apt-get "${{APT_BASE_OPTS[@]}}" "${{STAGE1_SRC_OPTS[@]}}" download "claude-desktop=$CAND_VER") >"$UP_RUN/apt-dl.log" 2>&1; then
+    _dl_rc=0
+    (cd "$UP_APT/pkg" && timeout --kill-after=10 "$DL_TO" apt-get "${{APT_BASE_OPTS[@]}}" "${{STAGE1_SRC_OPTS[@]}}" download "claude-desktop=$CAND_VER") >"$UP_RUN/apt-dl.log" 2>&1 || _dl_rc=$?
+    if [ "$_dl_rc" -eq 124 ] || [ "$_dl_rc" -eq 137 ]; then
+      fail_out "upgrade_timeout"
+    elif [ "$_dl_rc" -ne 0 ]; then
       fail_out "desktop_upgrade_failed"
     fi
+    DEB_CNT="$(find "$UP_APT/pkg" -maxdepth 1 -type f -name '*.deb' | wc -l | awk '{{print $1}}')"
+    [ "$DEB_CNT" = "1" ] || fail_out "desktop_upgrade_failed"
     DEB_FILE="$(find "$UP_APT/pkg" -maxdepth 1 -type f -name '*.deb' | head -n 1)"
     [ -n "$DEB_FILE" ] && [ -f "$DEB_FILE" ] || fail_out "desktop_upgrade_failed"
     ACTUAL_SHA256="$(sha256sum "$DEB_FILE" | awk '{{print $1}}')"
-    if [ "${{ACTUAL_SHA256,,}}" != "${{CAND_SHA256,,}}" ]; then
+    if [ "$(printf '%s' "$ACTUAL_SHA256" | tr '[:upper:]' '[:lower:]')" != "$(printf '%s' "$CAND_SHA256" | tr '[:upper:]' '[:lower:]')" ]; then
       fail_out "apt_signature_failed"
     fi
 
-    # Stage 1 simulation on verified local .deb (no third-party repos).
+    # Stage 1 simulation on verified local .deb (no third-party repos), under budget.
     SIM_OPTS=("${{STAGE1_SRC_OPTS[@]}}")
-    if ! apt-get -s "${{APT_BASE_OPTS[@]}}" "${{STAGE1_SRC_OPTS[@]}}" install --no-install-recommends "$DEB_FILE" >"$UP_RUN/apt-sim1.log" 2>&1; then
+    SIM1_TO="$(step_budget 60 15)" || fail_out "upgrade_timeout"
+    _sim1_rc=0
+    timeout --kill-after=10 "$SIM1_TO" apt-get -s "${{APT_BASE_OPTS[@]}}" "${{STAGE1_SRC_OPTS[@]}}" install --no-install-recommends "$DEB_FILE" >"$UP_RUN/apt-sim1.log" 2>&1 || _sim1_rc=$?
+    if [ "$_sim1_rc" -eq 124 ] || [ "$_sim1_rc" -eq 137 ]; then
+      fail_out "upgrade_timeout"
+    fi
+    if [ "$_sim1_rc" -ne 0 ]; then
       # Stage 2 controlled fallback: ONLY when Stage 1 failed due to missing Debian dependencies.
       if ! grep -Eqi 'Depends:|unmet dependencies|not going to be installed' "$UP_RUN/apt-sim1.log" 2>/dev/null; then
         fail_out "desktop_upgrade_failed"
       fi
       verify_root_file_if_exists /usr/share/keyrings/debian-archive-keyring.gpg || fail_out "apt_source_conflict"
       [ -s /usr/share/keyrings/debian-archive-keyring.gpg ] || fail_out "apt_source_conflict"
-      cat <<DEBSRC > "$UP_APT/sources-deps.d/debian-official.sources"
+      cat <<DEBSRC > "$UP_APT/sources-deps.d/debian-official.sources" || fail_out "desktop_upgrade_failed"
 Types: deb
 URIs: https://deb.debian.org/debian
 Suites: trixie trixie-updates
@@ -1624,20 +1807,30 @@ Components: main
 Architectures: $GUEST_ARCH
 Signed-By: /usr/share/keyrings/debian-archive-keyring.gpg
 DEBSRC
-      cat <<PIN > "$UP_APT/preferences.d/pin-claude"
+      cat <<PIN > "$UP_APT/preferences.d/pin-claude" || fail_out "desktop_upgrade_failed"
 Package: claude-desktop
 Pin: release *
 Pin-Priority: -1
 PIN
       SIM_OPTS=(-o "Dir::Etc::sourcelist=/dev/null" -o "Dir::Etc::sourceparts=$UP_APT/sources-deps.d")
       S2_TO="$(step_budget 120 35)" || fail_out "upgrade_timeout"
-      if ! timeout --kill-after=10 "$S2_TO" apt-get "${{APT_BASE_OPTS[@]}}" "${{SIM_OPTS[@]}}" update >"$UP_RUN/apt-s2-update.log" 2>&1; then
+      _s2_rc=0
+      timeout --kill-after=10 "$S2_TO" apt-get "${{APT_BASE_OPTS[@]}}" "${{SIM_OPTS[@]}}" update >"$UP_RUN/apt-s2-update.log" 2>&1 || _s2_rc=$?
+      if [ "$_s2_rc" -eq 124 ] || [ "$_s2_rc" -eq 137 ]; then
+        fail_out "upgrade_timeout"
+      elif [ "$_s2_rc" -ne 0 ]; then
         if grep -Eqi 'NO_PUBKEY|BADSIG|EXPKEYSIG|KEYEXPIRED|not signed|signature' "$UP_RUN/apt-s2-update.log" 2>/dev/null; then
           fail_out "apt_signature_failed"
         fi
         fail_out "desktop_upgrade_failed"
       fi
-      if ! apt-get -s "${{APT_BASE_OPTS[@]}}" "${{SIM_OPTS[@]}}" install --no-install-recommends "$DEB_FILE" >"$UP_RUN/apt-sim2.log" 2>&1; then
+      verify_lists_populated "$UP_APT/lists" || fail_out "desktop_upgrade_failed"
+      SIM2_TO="$(step_budget 60 15)" || fail_out "upgrade_timeout"
+      _sim2_rc=0
+      timeout --kill-after=10 "$SIM2_TO" apt-get -s "${{APT_BASE_OPTS[@]}}" "${{SIM_OPTS[@]}}" install --no-install-recommends "$DEB_FILE" >"$UP_RUN/apt-sim2.log" 2>&1 || _sim2_rc=$?
+      if [ "$_sim2_rc" -eq 124 ] || [ "$_sim2_rc" -eq 137 ]; then
+        fail_out "upgrade_timeout"
+      elif [ "$_sim2_rc" -ne 0 ]; then
         fail_out "desktop_upgrade_failed"
       fi
       SIM_LOG="$UP_RUN/apt-sim2.log"
@@ -1658,16 +1851,22 @@ PIN
     INSTALL_RC=0
     timeout --kill-after=10 "$INST_TO" apt-get "${{APT_BASE_OPTS[@]}}" "${{SIM_OPTS[@]}}" install -y --no-install-recommends "$DEB_FILE" >"$UP_RUN/apt-install.log" 2>&1 || INSTALL_RC=$?
 
-    # Unconditional post-install dpkg/apt health verification.
-    _post_audit="$(dpkg --audit 2>&1 || true)"
+    # Unconditional post-install dpkg/apt health verification (CR-H10: capture rc + output under budget).
+    _pa_to="$(step_budget 30 5)" || _pa_to=15
+    _post_audit_rc=0
+    _post_audit="$(timeout --kill-after=10 "$_pa_to" dpkg --audit 2>&1)" || _post_audit_rc=$?
+    _pc_to="$(step_budget 30 5)" || _pc_to=15
     _check_rc=0
-    apt-get "${{APT_BASE_OPTS[@]}}" "${{SIM_OPTS[@]}}" check >"$UP_RUN/apt-postcheck.log" 2>&1 || _check_rc=$?
-    if [ -n "$_post_audit" ] || [ "$_check_rc" -ne 0 ]; then
+    timeout --kill-after=10 "$_pc_to" apt-get "${{APT_BASE_OPTS[@]}}" "${{SIM_OPTS[@]}}" check >"$UP_RUN/apt-postcheck.log" 2>&1 || _check_rc=$?
+    if [ "$_post_audit_rc" -ne 0 ] || [ -n "$_post_audit" ] || [ "$_check_rc" -ne 0 ]; then
       DESKTOP_STATUS="failed"
       HEALTH_STATUS="broken"
       fail_out "dpkg_broken"
     fi
-    if [ "$INSTALL_RC" -ne 0 ]; then
+    if [ "$INSTALL_RC" -eq 124 ] || [ "$INSTALL_RC" -eq 137 ]; then
+      DESKTOP_STATUS="failed"
+      fail_out "upgrade_timeout"
+    elif [ "$INSTALL_RC" -ne 0 ]; then
       DESKTOP_STATUS="failed"
       fail_out "desktop_upgrade_failed"
     fi
@@ -1689,50 +1888,62 @@ if [ "$TARGET" = "all" ] || [ "$TARGET" = "cli" ]; then
   CLI_OK=0
 
   if [ "$CLI_BEFORE" != "none" ]; then
-    CLI_TO="$(step_budget 120 20)" || fail_out "upgrade_timeout"
-    if runuser -u golduser -- setsid env -i \
-        HOME=/home/golduser USER=golduser LOGNAME=golduser \
-        PATH="/home/golduser/.local/bin:/usr/local/bin:/usr/bin:/bin" \
-        http_proxy="$http_proxy" https_proxy="$https_proxy" \
-        HTTP_PROXY="$HTTP_PROXY" HTTPS_PROXY="$HTTPS_PROXY" \
-        ALL_PROXY="$ALL_PROXY" NO_PROXY="" no_proxy="" \
-        timeout --kill-after=10 "$CLI_TO" bash -c '
-          bin="/home/golduser/.local/bin/claude"
-          [ -x "$bin" ] || bin="$(command -v claude 2>/dev/null || true)"
-          [ -n "$bin" ] && [ -x "$bin" ] && exec "$bin" update
-        ' </dev/null >"$UP_RUN/cli-update.log" 2>&1; then
-      CLI_OK=1
+    CLI_BIN="$(resolve_verified_cli_bin 2>/dev/null || true)"
+    if [ -n "$CLI_BIN" ]; then
+      CLI_TO="$(step_budget 120 20)" || fail_out "upgrade_timeout"
+      _cli_upd_rc=0
+      timeout --kill-after=10 "$CLI_TO" runuser -u golduser -- setsid env -i \
+          HOME=/home/golduser USER=golduser LOGNAME=golduser \
+          PATH="/usr/local/bin:/usr/bin:/bin" \
+          http_proxy="$http_proxy" https_proxy="$https_proxy" \
+          HTTP_PROXY="$HTTP_PROXY" HTTPS_PROXY="$HTTPS_PROXY" \
+          ALL_PROXY="$ALL_PROXY" NO_PROXY="" no_proxy="" \
+          "$CLI_BIN" update </dev/null >"$UP_RUN/cli-update.log" 2>&1 || _cli_upd_rc=$?
+      # CR-H12: Timeout MUST fail_out upgrade_timeout immediately (NEVER fall into partial commit!).
+      if [ "$_cli_upd_rc" -eq 124 ] || [ "$_cli_upd_rc" -eq 137 ]; then
+        CLI_STATUS="failed"
+        fail_out "upgrade_timeout"
+      elif [ "$_cli_upd_rc" -eq 0 ]; then
+        CLI_OK=1
+      fi
     fi
   fi
 
   if [ "$CLI_OK" != "1" ]; then
     FB_TO="$(step_budget 120 20)" || fail_out "upgrade_timeout"
-    if runuser -u golduser -- setsid env -i \
+    _fb_rc=0
+    timeout --kill-after=10 "$FB_TO" runuser -u golduser -- setsid env -i \
         HOME=/home/golduser USER=golduser LOGNAME=golduser \
-        PATH="/home/golduser/.local/bin:/usr/local/bin:/usr/bin:/bin" \
+        PATH="/usr/local/bin:/usr/bin:/bin" \
         http_proxy="$http_proxy" https_proxy="$https_proxy" \
         HTTP_PROXY="$HTTP_PROXY" HTTPS_PROXY="$HTTPS_PROXY" \
         ALL_PROXY="$ALL_PROXY" NO_PROXY="" no_proxy="" \
-        FB_TO="$FB_TO" timeout --kill-after=10 "$FB_TO" bash -c '
-          set -e
-          cli_tmp="$(mktemp -d)"
-          cleanup_cli_tmp() {{ rm -rf "$cli_tmp"; }}
+        FB_TO="$FB_TO" /bin/bash -c '
+          set -e -o pipefail
+          cli_tmp="$(/usr/bin/mktemp -d)"
+          cleanup_cli_tmp() {{ /bin/rm -rf "$cli_tmp"; }}
           trap cleanup_cli_tmp EXIT
-          curl --disable --fail --silent --show-error --location \
+          /usr/bin/curl --disable --fail --silent --show-error --location \
             --proto "=https" --tlsv1.2 --noproxy "" --proxy "$https_proxy" \
             --connect-timeout 20 --max-time "$FB_TO" --retry 2 \
             "https://claude.ai/install.sh" -o "$cli_tmp/install.sh"
           [ -s "$cli_tmp/install.sh" ]
-          bash "$cli_tmp/install.sh"
-        ' </dev/null >"$UP_RUN/cli-fallback.log" 2>&1; then
+          /bin/bash "$cli_tmp/install.sh"
+        ' </dev/null >"$UP_RUN/cli-fallback.log" 2>&1 || _fb_rc=$?
+    if [ "$_fb_rc" -eq 124 ] || [ "$_fb_rc" -eq 137 ]; then
+      CLI_STATUS="failed"
+      fail_out "upgrade_timeout"
+    elif [ "$_fb_rc" -eq 0 ]; then
       CLI_OK=1
     fi
   fi
 
   if [ "$CLI_OK" = "1" ]; then
-    _ca="$(probe_cli_version)"
-    _ca_rc=$?
+    _ca=""
+    _ca_rc=0
+    _ca="$(probe_cli_version)" || _ca_rc=$?
     if [ "$_ca_rc" -eq 124 ]; then
+      CLI_STATUS="failed"
       fail_out "upgrade_timeout"
     elif [ "$_ca_rc" -eq 0 ] && [ -n "$_ca" ]; then
       CLI_AFTER="$_ca"
@@ -2117,23 +2328,153 @@ def _confirm_child_exited(proc: subprocess.Popen | None, *, timeout: float = 15.
     return proc.poll() is not None
 
 
-def _verify_launcher_reservation(vdir: Path, run_instance_id: str | None) -> bool:
-    """Under control.lock, verify a late launcher does not clobber a newer run_instance_id."""
-    if not run_instance_id:
-        return True
-    with pcompat.control_lock(vdir, timeout=3.0):
-        try:
-            cur = registry.read_private(vdir / 'status.json')
-        except (ValueError, OSError):
+def _consume_control_request(
+    req_path: Path,
+    *,
+    expected_vm_id: str,
+    expected_run_instance_id: str | None,
+) -> bool:
+    """Validate and consume a Windows shutdown.request / forcestop.request bound to run_instance_id (CR-M01)."""
+    if not req_path.exists():
+        return False
+    if pcompat.is_reparse_or_symlink(req_path):
+        return False
+    try:
+        raw = req_path.read_text(encoding='utf-8')
+    except OSError:
+        return False
+    try:
+        doc = json.loads(raw)
+    except ValueError:
+        if expected_run_instance_id is None:
+            try:
+                req_path.unlink(missing_ok=True)
+            except OSError:
+                pass
             return True
-        if isinstance(cur, dict):
-            cur_rid = cur.get('run_instance_id')
-            if isinstance(cur_rid, str) and cur_rid and cur_rid != run_instance_id:
+        # Stale/unformatted legacy request cannot terminate a run_instance_id-bound launcher.
+        try:
+            req_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return False
+    if not isinstance(doc, dict):
+        try:
+            req_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return False
+    if doc.get('vm_id') != expected_vm_id:
+        try:
+            req_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return False
+    req_rid = doc.get('run_instance_id')
+    if expected_run_instance_id is not None and req_rid != expected_run_instance_id:
+        # Stale request from an earlier run_instance_id: drop and ignore!
+        try:
+            req_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return False
+    try:
+        req_path.unlink(missing_ok=True)
+    except OSError:
+        pass
+    return True
+
+
+def _acquire_launcher_lock_and_claim(
+    *,
+    vdir: Path,
+    vm_id: str,
+    run_instance_id: str | None,
+    maintenance_mode: str | None,
+    upgrade_claude: str | None,
+    initial_status: dict,
+) -> tuple[int | None, str | None]:
+    """Acquire control.lock -> run.lock in canonical order, verify reservation/tx, and claim status.json (CR-H08).
+
+    Returns (lock_fd, error_reason). When lock_fd is None, caller exits cleanly without clobbering state.
+    """
+    with pcompat.control_lock(vdir, timeout=5.0):
+        status_file = vdir / 'status.json'
+        cur = None
+        if status_file.exists() or pcompat.is_reparse_or_symlink(status_file):
+            try:
+                cur = registry.read_private(status_file)
+            except (ValueError, OSError):
+                return None, 'corrupt_status_reservation'
+            if cur is not None and not isinstance(cur, dict):
+                return None, 'corrupt_status_reservation'
+
+        if run_instance_id is not None:
+            if not isinstance(cur, dict):
+                return None, 'missing_reservation'
+            if cur.get('vm_id') != vm_id:
+                return None, 'vm_id_mismatch'
+            if cur.get('run_instance_id') != run_instance_id:
+                return None, 'reservation_superseded'
+            if cur.get('state') != 'starting':
+                return None, 'reservation_not_starting'
+            if cur.get('maintenance_mode') != maintenance_mode:
+                return None, 'reservation_mode_mismatch'
+            if maintenance_mode is not None and cur.get('upgrade_target') != upgrade_claude:
+                return None, 'reservation_target_mismatch'
+        else:
+            # Direct CLI launcher invocation must NEVER hijack an active controller reservation!
+            if isinstance(cur, dict):
+                cur_state = cur.get('state')
+                cur_rid = cur.get('run_instance_id')
                 started = cur.get('started_unix')
-                if cur.get('state') in ('starting', 'running', 'stopping') and (
-                    not isinstance(started, (int, float)) or (time.time() - started) < 30.0
+                if cur_state in ('starting', 'running', 'stopping') and (
+                    isinstance(cur_rid, str) and cur_rid
                 ):
-                    return False
+                    if not isinstance(started, (int, float)) or (time.time() - float(started)) < 30.0:
+                        return None, 'active_reservation_conflict'
+                if cur.get('maintenance_mode') and cur_state in ('starting', 'running', 'stopping'):
+                    return None, 'maintenance_active'
+
+        # Fail-closed transaction and live disk-tool check under control.lock BEFORE claiming run.lock.
+        try:
+            utx.check_no_live_disk_tool(vdir)
+        except utx.UpgradeTxError:
+            return None, 'disk_tool_active'
+        tx_exists, _tx_doc, tx_corrupt = utx.inspect_transaction(vdir)
+        if tx_exists or tx_corrupt:
+            return None, 'recovery_required'
+
+        lock_fd = _acquire_run_lock(vdir / 'run.lock')
+        if lock_fd is None:
+            return None, 'already_running'
+
+        _write_status(vdir, initial_status)
+        return lock_fd, None
+
+
+def _verify_launcher_reservation(vdir: Path, run_instance_id: str | None) -> bool:
+    """Backward-compatible strict reservation check helper (CR-H08)."""
+    with pcompat.control_lock(vdir, timeout=3.0):
+        status_file = vdir / 'status.json'
+        if not status_file.exists() and not pcompat.is_reparse_or_symlink(status_file):
+            return run_instance_id is None
+        try:
+            cur = registry.read_private(status_file)
+        except (ValueError, OSError):
+            return False
+        if not isinstance(cur, dict):
+            return False
+        if run_instance_id is not None:
+            return (
+                cur.get('run_instance_id') == run_instance_id
+                and cur.get('state') == 'starting'
+            )
+        cur_rid = cur.get('run_instance_id')
+        started = cur.get('started_unix')
+        if isinstance(cur_rid, str) and cur_rid and cur.get('state') in ('starting', 'running', 'stopping'):
+            if not isinstance(started, (int, float)) or (time.time() - float(started)) < 30.0:
+                return False
     return True
 
 
@@ -2169,28 +2510,6 @@ def _run_vm_windows_qemu(
     vdir = dreg.vm_dir(state_dir, vm_id)
     registry.safe_path(vdir, must_exist=True)
 
-    lock_fd = _acquire_run_lock(vdir / 'run.lock')
-    if lock_fd is None:
-        print('Debian VM is already running', file=sys.stderr, flush=True)
-        return 3
-
-    if not _verify_launcher_reservation(vdir, run_instance_id):
-        try:
-            pcompat.unlock_fd(lock_fd)
-        except OSError:
-            pass
-        os.close(lock_fd)
-        print('Stale launcher reservation superseded by newer instance', file=sys.stderr, flush=True)
-        return 3
-
-    shutdown_req = vdir / 'shutdown.request'
-    forcestop_req = vdir / 'forcestop.request'
-    for ctrl in (shutdown_req, forcestop_req):
-        try:
-            ctrl.unlink()
-        except FileNotFoundError:
-            pass
-
     status: dict = {
         'version': 1,
         'vm_id': vm_id,
@@ -2213,7 +2532,34 @@ def _run_vm_windows_qemu(
         'packet_stats': {},
         'exit_code': None,
     }
-    _write_status(vdir, status)
+
+    lock_fd, lock_err = _acquire_launcher_lock_and_claim(
+        vdir=vdir,
+        vm_id=vm_id,
+        run_instance_id=run_instance_id,
+        maintenance_mode=maintenance_mode,
+        upgrade_claude=upgrade_claude,
+        initial_status=status,
+    )
+    if lock_fd is None:
+        print(f'Debian VM launch refused ({lock_err})', file=sys.stderr, flush=True)
+        return 1 if lock_err in ('recovery_required', 'disk_tool_active') else 3
+
+    shutdown_req = vdir / 'shutdown.request'
+    forcestop_req = vdir / 'forcestop.request'
+    for ctrl in (shutdown_req, forcestop_req):
+        # Drop any stale request from earlier instances without touching a valid request for this instance.
+        if ctrl.exists() and not pcompat.is_reparse_or_symlink(ctrl):
+            try:
+                doc = json.loads(ctrl.read_text(encoding='utf-8'))
+                if isinstance(doc, dict) and run_instance_id is not None and doc.get('run_instance_id') == run_instance_id:
+                    continue
+            except Exception:
+                pass
+            try:
+                ctrl.unlink()
+            except FileNotFoundError:
+                pass
 
     policy: debian_policy.DebianPacketPolicy | None = None
     backend: subprocess.Popen | None = None
@@ -2227,7 +2573,8 @@ def _run_vm_windows_qemu(
     run_dir: Path | None = None
     secrets_iso: Path | None = None
     probe_stop = threading.Event()
-    force_stop = False
+    user_force_stop = False
+    stop_for_timeout = False
     graceful_requested = False
     upgrade_tx: dict | None = None
     upgrade_parser: utx.UpgradeSerialParser | None = None
@@ -2238,6 +2585,13 @@ def _run_vm_windows_qemu(
     qimg_bin: Path | None = None
     disk_path: Path | None = None
     backing_gen: str | None = None
+    verify_chain_fn = None
+    serial_log_id: dict | None = None
+
+    def _on_tx_phase_change(phase: str) -> None:
+        status['can_force_stop'] = False
+        status['upgrade_phase'] = phase
+        _write_status(vdir, status)
 
     try:
         # Direct-launcher transaction gate (INV-B / T-23): refuse normal or new maintenance starts if tx unresolved!
@@ -2276,6 +2630,8 @@ def _run_vm_windows_qemu(
                 state_dir=state_dir,
                 expected_backing_generation=backing_gen,
             )
+
+        verify_chain_fn = _verify_chain if disk_format == 'qcow2' else None
 
         if disk_format == 'qcow2':
             qimg_bin = artifacts.locate_qemu_img_binary(state_dir, source_dir=source_dir)
@@ -2426,6 +2782,12 @@ def _run_vm_windows_qemu(
             peer_pid_lookup_fn=pcompat.lookup_loopback_peer_pid if pcompat.IS_WINDOWS else None,
         )
         serial_log = vdir / 'serial.log'
+        # CR-M09: Pre-create serial.log with strict Protected DACL / no-reparse / nlink==1 and bind FileID.
+        serial_log_id = pcompat.prepare_private_serial_log(serial_log)
+        if upgrade_parser is not None:
+            upgrade_parser.expected_file_id = serial_log_id
+            if isinstance(serial_log_id, dict) and serial_log_id.get('file_id'):
+                upgrade_parser.win_file_id = list(serial_log_id['file_id'])
 
         gv_cfg = run_dir / 'gv.yaml'
         forwards_block = (
@@ -2486,6 +2848,8 @@ def _run_vm_windows_qemu(
         if launch_mode == 'maintenance_upgrade_claude' and upgrade_tx is not None:
             upgrade_tx = utx.mark_guest_running(vdir, upgrade_tx)
 
+        # CR-H12: Anchor absolute maintenance deadline BEFORE spawning QEMU!
+        t_start = time.monotonic()
         child = pcompat.popen_in_job(
             cmd,
             job_obj,
@@ -2498,6 +2862,8 @@ def _run_vm_windows_qemu(
         _write_status(vdir, status)
 
         qmp = qmp_srv.accept_client(expected_pid=child.pid, deadline_seconds=15.0)
+        if not pcompat.verify_private_serial_log(serial_log, serial_log_id):
+            raise LauncherError('serial_protocol_error', '串口日志文件安全属性或 FileID 校验未通过')
         qmp.cont()
         status['state'] = 'running'
         _write_status(vdir, status)
@@ -2516,7 +2882,6 @@ def _run_vm_windows_qemu(
             threading.Thread(target=_probe_loop, daemon=True).start()
 
         last_status_flush = time.monotonic()
-        t_start = last_status_flush
         sent_acpi = False
         ejected_secrets = not has_secrets_media
         eject_attempts = 0
@@ -2562,26 +2927,35 @@ def _run_vm_windows_qemu(
         acpi_tracker = _AcpiShutdownTracker()
         secrets_scan_offset = 0
         last_serial_scan = 0.0
-        while child.poll() is None and not force_stop:
+        while child.poll() is None and not user_force_stop and not stop_for_timeout:
             now = time.monotonic()
             if qmp is not None:
                 qmp.drain_events()
 
-            if forcestop_req.exists():
-                force_stop = True
+            if _consume_control_request(
+                forcestop_req,
+                expected_vm_id=vm_id,
+                expected_run_instance_id=run_instance_id,
+            ):
+                user_force_stop = True
                 break
 
-            if launch_mode != 'maintenance_upgrade_claude' and not graceful_requested and shutdown_req.exists():
+            if launch_mode != 'maintenance_upgrade_claude' and not graceful_requested and _consume_control_request(
+                shutdown_req,
+                expected_vm_id=vm_id,
+                expected_run_instance_id=run_instance_id,
+            ):
                 graceful_requested = True
 
             if launch_mode == 'maintenance_upgrade_claude' and upgrade_parser is not None:
                 if not upgrade_parser.saw_any_protocol_line and (now - t_start) > UPGRADE_BOOT_TIMEOUT:
                     boot_timed_out = True
-                    force_stop = True
+                    stop_for_timeout = True
                     break
-                if result_received_at is None and (now - t_start) > float(upgrade_timeout):
+                # CR-H12: Total absolute deadline stays enforced even after result_received_at!
+                if (now - t_start) > float(upgrade_timeout):
                     upgrade_timed_out = True
-                    force_stop = True
+                    stop_for_timeout = True
                     break
                 if result_received_at is not None:
                     elapsed_post = now - result_received_at
@@ -2589,7 +2963,7 @@ def _run_vm_windows_qemu(
                         graceful_requested = True
                     if elapsed_post >= UPGRADE_SHUTDOWN_TIMEOUT:
                         shutdown_timed_out = True
-                        force_stop = True
+                        stop_for_timeout = True
                         break
 
             if acpi_tracker.step(
@@ -2719,7 +3093,7 @@ def _run_vm_windows_qemu(
             ):
                 raise RuntimeError('VM network peer closed unexpectedly while VM is still running')
 
-        if force_stop and child.poll() is None:
+        if (user_force_stop or stop_for_timeout) and child.poll() is None:
             try:
                 if qmp is not None:
                     qmp.quit()
@@ -2727,22 +3101,26 @@ def _run_vm_windows_qemu(
                 pass
             _stop_proc(child, timeout=8.0)
 
-        if qmp is not None:
-            qmp.drain_events()
         child_exited = _confirm_child_exited(child, timeout=15.0)
+        # CR-M05: Drain QMP events AFTER confirming child exit to capture late SHUTDOWN events until EOF!
+        qmp_drain_ok = True
+        if qmp is not None:
+            qmp_drain_ok = qmp.drain_events_until_eof(timeout_sec=1.5)
         rc = child.poll()
         status['exit_code'] = rc
 
         if launch_mode == 'maintenance_upgrade_claude' and upgrade_tx is not None and upgrade_parser is not None:
             status['can_force_stop'] = False
             _write_status(vdir, status)
-            if child_exited and serial_log.is_file():
-                upgrade_parser.poll_file(serial_log)
+            # CR-H02: Deterministically drain serial_log all the way to EOF (never single-batch poll_file)!
+            serial_drained = bool(child_exited and upgrade_parser.drain_to_eof(serial_log))
             clean_shutdown = bool(
                 rc == 0
                 and qmp is not None
+                and qmp_drain_ok
                 and qmp.saw_guest_shutdown
-                and not force_stop
+                and not user_force_stop
+                and not stop_for_timeout
                 and not shutdown_timed_out
             )
             summary, cleared = utx.finalize_upgrade_transaction(
@@ -2753,23 +3131,24 @@ def _run_vm_windows_qemu(
                 parsed_result=upgrade_parser.result,
                 child_exit_code=rc,
                 clean_shutdown_confirmed=clean_shutdown,
-                serial_drain_completed=child_exited,
-                force_stop=force_stop,
+                serial_drain_completed=serial_drained,
+                force_stop=user_force_stop,
                 upgrade_timeout=upgrade_timed_out,
                 boot_timeout=boot_timed_out,
                 shutdown_timeout=shutdown_timed_out,
                 backend_error=None,
                 serial_error=upgrade_parser.protocol_error,
                 qemu_img_bin=qimg_bin,
-                verify_backing_chain_fn=_verify_chain if disk_format == 'qcow2' else None,
+                verify_backing_chain_fn=verify_chain_fn,
                 is_windows=True,
+                on_phase_change=_on_tx_phase_change,
             )
             upgrade_finalized = True
             status['upgrade_phase'] = 'done' if summary['overall_status'] in ('ok', 'already_latest', 'partial') else ('recovery_required' if not cleared else 'failed')
             status['state'] = 'stopped'
             return 0 if summary['overall_status'] in ('ok', 'already_latest', 'partial') else 1
 
-        if not force_stop and rc not in (0, None):
+        if not user_force_stop and not stop_for_timeout and rc not in (0, None):
             status['state'] = 'failed'
             status['error_type'] = f'vm_exit_{rc}'
             return 1
@@ -2778,29 +3157,20 @@ def _run_vm_windows_qemu(
     except Exception as exc:
         if launch_mode == 'maintenance_upgrade_claude' and upgrade_tx is not None and not upgrade_finalized:
             status['can_force_stop'] = False
-            status['upgrade_phase'] = 'rolling_back'
             _write_status(vdir, status)
             child_exited = _confirm_child_exited(child, timeout=15.0)
             try:
                 assert disk_path is not None
-                utx.finalize_upgrade_transaction(
+                # CR-H01 & CR-H05: Re-read on-disk tx (never reverse persisted commit) & ALWAYS pass verify_chain_fn!
+                utx.finalize_after_exception(
                     vdir=vdir,
-                    tx=upgrade_tx,
+                    vm_id=vm_id,
                     disk_path=disk_path,
                     child_exited=child_exited,
-                    parsed_result=upgrade_parser.result if upgrade_parser is not None else None,
-                    child_exit_code=child.poll() if child is not None else None,
-                    clean_shutdown_confirmed=False,
-                    serial_drain_completed=False,
-                    force_stop=True,
-                    upgrade_timeout=upgrade_timed_out,
-                    boot_timeout=boot_timed_out,
-                    shutdown_timeout=shutdown_timed_out,
-                    backend_error=getattr(exc, 'error_type', type(exc).__name__),
-                    serial_error=upgrade_parser.protocol_error if upgrade_parser is not None else None,
                     qemu_img_bin=qimg_bin,
-                    verify_backing_chain_fn=None,
+                    verify_backing_chain_fn=verify_chain_fn,
                     is_windows=True,
+                    on_phase_change=_on_tx_phase_change,
                 )
             except Exception:
                 pass
@@ -2898,43 +3268,6 @@ def run_vm(
     vdir = dreg.vm_dir(state_dir, vm_id)
     registry.safe_path(vdir, must_exist=True)
 
-    # NEW-L-1: Acquire exclusive run.lock with short backoff retry (up to 2s) to avoid status-poll races.
-    lock_fd = _acquire_run_lock(vdir / 'run.lock')
-    if lock_fd is None:
-        print('Debian VM is already running', file=sys.stderr, flush=True)
-        return 3
-
-    if not _verify_launcher_reservation(vdir, run_instance_id):
-        os.close(lock_fd)
-        print('Stale launcher reservation superseded by newer instance', file=sys.stderr, flush=True)
-        return 3
-
-    force_stop = False
-    graceful_requested = False
-    user_requested_stop = False
-    prev_sigterm = prev_sigint = prev_sigusr2 = None
-    installed_signals = False
-
-    def _on_signal(signum: int, _frame: object) -> None:
-        nonlocal force_stop, graceful_requested, user_requested_stop
-        if signum == signal.SIGUSR2:
-            if launch_mode != 'maintenance_upgrade_claude':
-                graceful_requested = True
-                user_requested_stop = True
-        else:
-            force_stop = True
-            user_requested_stop = True
-
-    # NEW-L-3: Register signal handlers IMMEDIATELY after acquiring run.lock (before ensure_helper_binary).
-    if threading.current_thread() is threading.main_thread():
-        prev_sigterm = signal.getsignal(signal.SIGTERM)
-        prev_sigint = signal.getsignal(signal.SIGINT)
-        prev_sigusr2 = signal.getsignal(signal.SIGUSR2)
-        signal.signal(signal.SIGTERM, _on_signal)
-        signal.signal(signal.SIGINT, _on_signal)
-        signal.signal(signal.SIGUSR2, _on_signal)
-        installed_signals = True
-
     status: dict = {
         'version': 1,
         'vm_id': vm_id,
@@ -2958,7 +3291,51 @@ def run_vm(
         'packet_stats': {},
         'exit_code': None,
     }
-    _write_status(vdir, status)
+
+    # CR-H08: Canonical control.lock -> run.lock order with strict reservation + tx check + status claim!
+    lock_fd, lock_err = _acquire_launcher_lock_and_claim(
+        vdir=vdir,
+        vm_id=vm_id,
+        run_instance_id=run_instance_id,
+        maintenance_mode=maintenance_mode,
+        upgrade_claude=upgrade_claude,
+        initial_status=status,
+    )
+    if lock_fd is None:
+        print(f'Debian VM launch refused ({lock_err})', file=sys.stderr, flush=True)
+        return 1 if lock_err in ('recovery_required', 'disk_tool_active') else 3
+
+    user_force_stop = False
+    stop_for_timeout = False
+    graceful_requested = False
+    user_requested_stop = False
+    prev_sigterm = prev_sigint = prev_sigusr2 = None
+    installed_signals = False
+
+    def _on_signal(signum: int, _frame: object) -> None:
+        nonlocal user_force_stop, graceful_requested, user_requested_stop
+        if signum == signal.SIGUSR2:
+            if launch_mode != 'maintenance_upgrade_claude':
+                graceful_requested = True
+                user_requested_stop = True
+        else:
+            user_force_stop = True
+            user_requested_stop = True
+
+    # NEW-L-3: Register signal handlers IMMEDIATELY after acquiring run.lock (before ensure_helper_binary).
+    if threading.current_thread() is threading.main_thread():
+        prev_sigterm = signal.getsignal(signal.SIGTERM)
+        prev_sigint = signal.getsignal(signal.SIGINT)
+        prev_sigusr2 = signal.getsignal(signal.SIGUSR2)
+        signal.signal(signal.SIGTERM, _on_signal)
+        signal.signal(signal.SIGINT, _on_signal)
+        signal.signal(signal.SIGUSR2, _on_signal)
+        installed_signals = True
+
+    def _on_tx_phase_change(phase: str) -> None:
+        status['can_force_stop'] = False
+        status['upgrade_phase'] = phase
+        _write_status(vdir, status)
 
     policy: debian_policy.DebianPacketPolicy | None = None
     backend: subprocess.Popen | None = None
@@ -2991,7 +3368,7 @@ def run_vm(
         work_base = artifacts.tmp_root(state_dir)
         _cleanup_stale_run_dirs(work_base, vm_id)
 
-        if force_stop or graceful_requested:
+        if user_force_stop or graceful_requested:
             status['state'] = 'stopped'
             return 0
 
@@ -3037,12 +3414,12 @@ def run_vm(
         )
         status['stale_helper_binary'] = bool(stale_helper_warnings)
         disk_cache_override = artifacts.resolve_disk_cache_override(state_dir)
-        if force_stop or graceful_requested:
+        if user_force_stop or graceful_requested:
             status['state'] = 'stopped'
             return 0
 
         gvproxy_bin = artifacts.ensure_debian_gvproxy(state_dir, allow_download=False)
-        if force_stop or graceful_requested:
+        if user_force_stop or graceful_requested:
             status['state'] = 'stopped'
             return 0
 
@@ -3066,7 +3443,7 @@ def run_vm(
         else:
             raise RuntimeError('Unsupported network mode: ' + network_mode)
 
-        if force_stop or graceful_requested:
+        if user_force_stop or graceful_requested:
             status['state'] = 'stopped'
             return 0
 
@@ -3169,7 +3546,7 @@ def run_vm(
                 timezone=host_tz,
                 script_profile='gui',
             )
-        if force_stop or graceful_requested:
+        if user_force_stop or graceful_requested:
             status['state'] = 'stopped'
             return 0
 
@@ -3206,7 +3583,7 @@ def run_vm(
 
         deadline = time.monotonic() + 15.0
         while not gv_sock.exists():
-            if force_stop or graceful_requested:
+            if user_force_stop or graceful_requested:
                 status['state'] = 'stopped'
                 return 0
             if backend.poll() is not None or time.monotonic() > deadline:
@@ -3250,6 +3627,8 @@ def run_vm(
         if launch_mode == 'maintenance_upgrade_claude' and upgrade_tx is not None:
             upgrade_tx = utx.mark_guest_running(vdir, upgrade_tx)
 
+        # CR-H12: Anchor absolute maintenance deadline BEFORE spawning GoldDebianVM!
+        t_start = time.monotonic()
         child = subprocess.Popen(cmd, pass_fds=(vm_fd, lock_fd), stdin=subprocess.DEVNULL, close_fds=True)
         vm_sock.close()
         vm_sock = None
@@ -3277,7 +3656,6 @@ def run_vm(
             threading.Thread(target=_probe_loop, daemon=True).start()
 
         last_status_flush = time.monotonic()
-        t_start = last_status_flush
         last_port_check = t_start
         last_serial_check = t_start
         last_clip_serial_check = t_start
@@ -3319,7 +3697,7 @@ def run_vm(
             graceful_requested = True
             print(f'[debian_launcher] gvproxy failure ({reason}); requesting graceful ACPI shutdown', file=sys.stderr, flush=True)
 
-        while child.poll() is None and not force_stop:
+        while child.poll() is None and not user_force_stop and not stop_for_timeout:
             now = time.monotonic()
 
             # Monitor gvproxy backend health every iteration.
@@ -3329,11 +3707,12 @@ def run_vm(
             if launch_mode == 'maintenance_upgrade_claude' and upgrade_parser is not None:
                 if not upgrade_parser.saw_any_protocol_line and (now - t_start) > UPGRADE_BOOT_TIMEOUT:
                     boot_timed_out = True
-                    force_stop = True
+                    stop_for_timeout = True
                     break
-                if result_received_at is None and (now - t_start) > float(upgrade_timeout):
+                # CR-H12: Enforce absolute total deadline even after result_received_at!
+                if (now - t_start) > float(upgrade_timeout):
                     upgrade_timed_out = True
-                    force_stop = True
+                    stop_for_timeout = True
                     break
                 if result_received_at is not None:
                     elapsed_post = now - result_received_at
@@ -3341,7 +3720,7 @@ def run_vm(
                         graceful_requested = True
                     if elapsed_post >= UPGRADE_SHUTDOWN_TIMEOUT:
                         shutdown_timed_out = True
-                        force_stop = True
+                        stop_for_timeout = True
                         break
 
             # M-3: NEVER delete staged secrets at vm.ready (guest may not have mounted/read them yet).
@@ -3527,7 +3906,7 @@ def run_vm(
                                     graceful_requested = True
                                     break
 
-        if force_stop and child.poll() is None:
+        if (user_force_stop or stop_for_timeout) and child.poll() is None:
             _stop_proc(child, signum=signal.SIGTERM, timeout=10.0)
 
         child_exited = _confirm_child_exited(child, timeout=15.0)
@@ -3537,9 +3916,15 @@ def run_vm(
         if launch_mode == 'maintenance_upgrade_claude' and upgrade_tx is not None and upgrade_parser is not None:
             status['can_force_stop'] = False
             _write_status(vdir, status)
-            if child_exited and serial_log.is_file():
-                upgrade_parser.poll_file(serial_log)
-            clean_shutdown = bool(rc == 0 and not force_stop and not shutdown_timed_out and not backend_error)
+            # CR-H02: Deterministically drain serial_log all the way to EOF (never single-batch poll_file)!
+            serial_drained = bool(child_exited and upgrade_parser.drain_to_eof(serial_log))
+            clean_shutdown = bool(
+                rc == 0
+                and not user_force_stop
+                and not stop_for_timeout
+                and not shutdown_timed_out
+                and not backend_error
+            )
             summary, cleared = utx.finalize_upgrade_transaction(
                 vdir=vdir,
                 tx=upgrade_tx,
@@ -3548,25 +3933,26 @@ def run_vm(
                 parsed_result=upgrade_parser.result,
                 child_exit_code=rc,
                 clean_shutdown_confirmed=clean_shutdown,
-                serial_drain_completed=child_exited,
-                force_stop=force_stop,
+                serial_drain_completed=serial_drained,
+                force_stop=user_force_stop,
                 upgrade_timeout=upgrade_timed_out,
                 boot_timeout=boot_timed_out,
                 shutdown_timeout=shutdown_timed_out,
                 backend_error=backend_error,
                 serial_error=upgrade_parser.protocol_error,
                 is_windows=False,
+                on_phase_change=_on_tx_phase_change,
             )
             upgrade_finalized = True
             status['upgrade_phase'] = 'done' if summary['overall_status'] in ('ok', 'already_latest', 'partial') else ('recovery_required' if not cleared else 'failed')
             status['state'] = 'stopped'
             return 0 if summary['overall_status'] in ('ok', 'already_latest', 'partial') else 1
 
-        if backend_error and not force_stop:
+        if backend_error and not user_force_stop and not stop_for_timeout:
             status['state'] = 'failed-closed'
             status['error_type'] = backend_error
             return 1
-        if not force_stop and rc not in (0, None):
+        if not user_force_stop and not stop_for_timeout and rc not in (0, None):
             status['state'] = 'failed'
             status['error_type'] = f'vm_exit_{rc}'
             return 1
@@ -3575,26 +3961,17 @@ def run_vm(
     except Exception as exc:
         if launch_mode == 'maintenance_upgrade_claude' and upgrade_tx is not None and not upgrade_finalized:
             status['can_force_stop'] = False
-            status['upgrade_phase'] = 'rolling_back'
             _write_status(vdir, status)
             child_exited = _confirm_child_exited(child, timeout=15.0)
             try:
-                utx.finalize_upgrade_transaction(
+                # CR-H01: Re-read persisted tx so a committed decision can NEVER be reversed into rollback!
+                utx.finalize_after_exception(
                     vdir=vdir,
-                    tx=upgrade_tx,
+                    vm_id=vm_id,
                     disk_path=disk_path,
                     child_exited=child_exited,
-                    parsed_result=upgrade_parser.result if upgrade_parser is not None else None,
-                    child_exit_code=child.poll() if child is not None else None,
-                    clean_shutdown_confirmed=False,
-                    serial_drain_completed=False,
-                    force_stop=True,
-                    upgrade_timeout=upgrade_timed_out,
-                    boot_timeout=boot_timed_out,
-                    shutdown_timeout=shutdown_timed_out,
-                    backend_error=getattr(exc, 'error_type', type(exc).__name__),
-                    serial_error=upgrade_parser.protocol_error if upgrade_parser is not None else None,
                     is_windows=False,
+                    on_phase_change=_on_tx_phase_change,
                 )
             except Exception:
                 pass

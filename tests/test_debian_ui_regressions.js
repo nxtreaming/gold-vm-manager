@@ -1159,3 +1159,51 @@ test('PLAN_013: result banner shows honest rollback wording by disk_outcome and 
   assert.doesNotMatch(cFail.textContent, /已自动回滚/);
   assert.match(cFail.textContent, /磁盘恢复未完成/);
 });
+
+test('PLAN_013 CR-M02 & CR-M03: orphaned+pending tx prioritizes process recovery; manual_inspection_commit never promises rollback', async () => {
+  let stateVms = [
+    {
+      ...P13_VM, name: 'vm-orphan-tx', state: 'orphaned',
+      upgrade_recovery_required: true, upgrade_recovery_mode: 'rollback_or_recover',
+    },
+    {
+      ...P13_VM, name: 'vm-manual-commit', state: 'stopped',
+      upgrade_recovery_required: true, upgrade_recovery_mode: 'manual_inspection_commit',
+    },
+    {
+      ...P13_VM, name: 'vm-manual-corrupt', state: 'stopped',
+      upgrade_recovery_required: true, upgrade_recovery_mode: 'manual_inspection',
+    },
+  ];
+  const h = wave2Harness(stateVms, async (url) => {
+    if (url.endsWith('/api/debian/vms/vm-orphan-tx/action')) {
+      return jsonResponse({ ok: true, message: '已安全回收孤儿虚拟机进程' }, 202);
+    }
+    return null;
+  });
+  await flushMicrotasks(12);
+
+  // CR-M02: Orphaned VM with pending tx MUST show 强制停止残留进程 first, NOT 恢复升级前磁盘!
+  const cOrph = h.body.querySelector('#debian-card-vm-orphan-tx');
+  assert.equal(cOrph.querySelector('.button-danger').textContent, '强制停止残留进程');
+  assert.match(cOrph.textContent, /先点击下方「强制停止残留进程」/);
+
+  // CR-M03: manual_inspection_commit MUST NEVER promise 回滚旧盘 / 恢复升级前磁盘!
+  const cManCommit = h.body.querySelector('#debian-card-vm-manual-commit');
+  assert.equal(cManCommit.querySelector('.button-primary').textContent, '查看提交清理异常');
+  assert.match(cManCommit.textContent, /新版 Claude 升级已提交/);
+  assert.match(cManCommit.textContent, /绝不回滚新版磁盘/);
+  assert.doesNotMatch(cManCommit.textContent, /恢复升级前磁盘/);
+  cManCommit.querySelector('.button-primary').click();
+  await flushMicrotasks(12);
+  const modal = h.body.querySelector('.debian-modal');
+  assert.ok(modal);
+  assert.match(modal.textContent, /绝不会回滚新版磁盘/);
+  assert.doesNotMatch(modal.textContent, /恢复至升级前磁盘/);
+
+  // CR-M03: manual_inspection (corrupt tx / unknown Windows snapshot) MUST stay locked without rollback!
+  const cManCorrupt = h.body.querySelector('#debian-card-vm-manual-corrupt');
+  assert.equal(cManCorrupt.querySelector('.button-primary').textContent, '查看事务锁定原因');
+  assert.match(cManCorrupt.textContent, /已锁定保护/);
+  assert.doesNotMatch(cManCorrupt.textContent, /恢复升级前磁盘/);
+});

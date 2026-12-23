@@ -1200,6 +1200,22 @@
 
   function handleRecoverUpgrade(vm) {
     const mode = vm.upgrade_recovery_mode || 'rollback_or_recover';
+    if (mode === 'manual_inspection_commit' || mode === 'manual_inspection') {
+      const isCommitManual = mode === 'manual_inspection_commit';
+      openModal({
+        title: isCommitManual
+          ? `「${vm.name}」需人工核查升级临时备份（新版已提交）`
+          : `「${vm.name}」升级事务需人工核查（已锁定保护）`,
+        description: isCommitManual
+          ? '新版 Claude 升级已成功提交到磁盘，但临时备份的身份或磁盘链校验未通过。为防止误删或错误回滚，系统已保留现场且绝不会回滚新版磁盘。请先导出故障清单并人工核查备份文件或快照。'
+          : '检测到升级事务记录损坏、或存在未记录可信 ID 的同名快照，无法安全自动清理或回滚。系统已保留当前磁盘与备份现场并锁定普通启动，请先导出故障清单并人工核查。',
+        submitLabel: '导出故障清单',
+        onSubmit: async () => {
+          await handleExportUserData(latestVM(vm));
+        },
+      });
+      return;
+    }
     const isCommitClean = mode === 'cleanup_commit';
     const isRollbackClean = mode === 'cleanup_rollback';
     const title = isCommitClean
@@ -2726,11 +2742,31 @@
       onClick: () => handleForceStop(latestVM(vm)),
     };
 
-    if (vm.upgrade_recovery_required) {
+    // CR-M02: Orphaned/unknown process state MUST be handled BEFORE upgrade transaction recovery
+    // (recover-upgrade requires vm.state === 'stopped').
+    if (vm.state === 'orphaned') {
+      row.append(btn('强制停止残留进程', 'button button-danger', () => handleRecover(latestVM(vm)), { disabled: dis, key: k('primary') }));
+      row.append(menuFor(vm, [
+        { label: '复制错误信息', onClick: () => handleCopyError(latestVM(vm)) },
+        preflightItem,
+        ...(vm.upgrade_recovery_required ? [{ label: '导出故障清单', onClick: () => handleExportUserData(latestVM(vm)) }] : [shareItem]),
+      ]));
+    } else if (vm.state === 'unknown') {
+      // 'unknown': the backend refuses start, delete, recover-upgrade, and force-stop in this state.
+      row.append(btn('复制错误信息', 'button button-primary', () => handleCopyError(latestVM(vm)), { key: k('primary') }));
+      row.append(menuFor(vm, [
+        preflightItem,
+        ...(vm.upgrade_recovery_required ? [{ label: '导出故障清单', onClick: () => handleExportUserData(latestVM(vm)) }] : [shareItem]),
+      ]));
+    } else if (vm.upgrade_recovery_required) {
       const m = vm.upgrade_recovery_mode || 'rollback_or_recover';
       const label = m === 'cleanup_commit'
         ? '清理升级临时备份'
-        : (m === 'cleanup_rollback' ? '清理残留备份' : '恢复升级前磁盘');
+        : (m === 'cleanup_rollback'
+          ? '清理残留备份'
+          : (m === 'manual_inspection_commit'
+            ? '查看提交清理异常'
+            : (m === 'manual_inspection' ? '查看事务锁定原因' : '恢复升级前磁盘')));
       const cls = m === 'rollback_or_recover' ? 'button button-danger' : 'button button-primary';
       row.append(btn(label, cls, () => handleRecoverUpgrade(latestVM(vm)), { disabled: dis, key: k('primary') }));
       row.append(menuFor(vm, [preflightItem, { label: '导出故障清单', onClick: () => handleExportUserData(latestVM(vm)) }]));
@@ -2771,17 +2807,6 @@
         row.append(btn('重试关机', 'button button-secondary', () => handleShutdown(latestVM(vm)), { disabled: dis, key: k('shutdown') }));
       }
       row.append(menuFor(vm, vm.state === 'starting' ? [shareItem, forceItem] : [forceItem]));
-    } else if (vm.state === 'orphaned') {
-      row.append(btn('强制停止残留进程', 'button button-danger', () => handleRecover(latestVM(vm)), { disabled: dis, key: k('primary') }));
-      row.append(menuFor(vm, [
-        { label: '复制错误信息', onClick: () => handleCopyError(latestVM(vm)) },
-        preflightItem,
-        shareItem,
-      ]));
-    } else {
-      // 'unknown': the backend refuses start, delete and force-stop in this state.
-      row.append(btn('复制错误信息', 'button button-primary', () => handleCopyError(latestVM(vm)), { key: k('primary') }));
-      row.append(menuFor(vm, [preflightItem, shareItem]));
     }
     return row;
   }
@@ -2840,26 +2865,14 @@
       card.append(el('p', 'debian-card-facts muted', '提示：本机 Xcode 命令行工具不可用，当前以旧版辅助引擎运行；运行 xcode-select --install 并重启此电脑后可启用新版磁盘缓存。'));
     }
 
-    if (vm.upgrade_recovery_required) {
-      const m = vm.upgrade_recovery_mode || 'rollback_or_recover';
-      const box = el('div', m === 'rollback_or_recover' ? 'debian-card-error' : 'debian-card-line is-warn');
-      if (m === 'cleanup_commit') {
-        box.append(el('span', '', '升级已提交完成，仅剩升级前临时备份待清理。点击下方「清理升级临时备份」后即可正常启动。'));
-      } else if (m === 'cleanup_rollback') {
-        box.append(el('span', '', '磁盘已恢复至升级前状态，仅剩残留临时快照待清理。点击下方「清理残留备份」即可正常启动。'));
-      } else {
-        box.append(
-          el('strong', '', '上次 Claude 原地升级未完成，磁盘恢复尚未确认，已锁定普通启动。'),
-          el('span', 'debian-card-error-next', '下一步：点击下方「恢复升级前磁盘」安全回滚或核验恢复点。'),
-        );
-      }
-      card.append(box);
-    } else if (vm.state === 'orphaned') {
+    if (vm.state === 'orphaned') {
       const box = el('div', 'debian-card-error');
       box.append(
         el('strong', '', '这台电脑的主控进程已退出，但还有残留进程占用运行锁。'),
         el('span', '', vm.last_error || ''),
-        el('span', 'debian-card-error-next', '下一步：点击下方「强制停止残留进程」清理后再启动或删除。'),
+        el('span', 'debian-card-error-next', vm.upgrade_recovery_required
+          ? '下一步：先点击下方「强制停止残留进程」回收残留进程，关机后再继续处理未完成的升级事务。'
+          : '下一步：点击下方「强制停止残留进程」清理后再启动或删除。'),
       );
       card.append(box);
     } else if (vm.state === 'unknown') {
@@ -2869,6 +2882,31 @@
         el('span', '', vm.last_error || ''),
         el('span', 'debian-card-error-next', '下一步：点「复制错误信息」，发到交流群或 GitHub 问题区。'),
       );
+      card.append(box);
+    } else if (vm.upgrade_recovery_required) {
+      const m = vm.upgrade_recovery_mode || 'rollback_or_recover';
+      const isDangerBox = m === 'rollback_or_recover' || m === 'manual_inspection' || m === 'manual_inspection_commit';
+      const box = el('div', isDangerBox ? 'debian-card-error' : 'debian-card-line is-warn');
+      if (m === 'cleanup_commit') {
+        box.append(el('span', '', '升级已提交完成，仅剩升级前临时备份待清理。点击下方「清理升级临时备份」后即可正常启动。'));
+      } else if (m === 'cleanup_rollback') {
+        box.append(el('span', '', '磁盘已恢复至升级前状态，仅剩残留临时快照待清理。点击下方「清理残留备份」即可正常启动。'));
+      } else if (m === 'manual_inspection_commit') {
+        box.append(
+          el('strong', '', '新版 Claude 升级已提交，但临时备份校验未通过（绝不回滚新版磁盘）。'),
+          el('span', 'debian-card-error-next', '下一步：点击下方「查看提交清理异常」并导出故障清单，人工核查备份后处理。'),
+        );
+      } else if (m === 'manual_inspection') {
+        box.append(
+          el('strong', '', '升级事务记录损坏或存在未验证归属的恢复点，已锁定保护以防误删。'),
+          el('span', 'debian-card-error-next', '下一步：点击下方「查看事务锁定原因」并导出故障清单，人工核查后处理。'),
+        );
+      } else {
+        box.append(
+          el('strong', '', '上次 Claude 原地升级未完成，磁盘恢复尚未确认，已锁定普通启动。'),
+          el('span', 'debian-card-error-next', '下一步：点击下方「恢复升级前磁盘」安全回滚或核验恢复点。'),
+        );
+      }
       card.append(box);
     } else if (vm.state === 'stopping' && isStoppingProlonged(vm)) {
       const warn = el('p', 'debian-card-line is-warn', '关机耗时较长：可以点「重试关机」，或在「⋯」里选择「强制停止」。');

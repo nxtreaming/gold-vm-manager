@@ -1048,6 +1048,69 @@ def write_durable_json(path: Path, payload: object) -> None:
         raise
 
 
+def prepare_private_serial_log(path: Path) -> dict[str, Any]:
+    """Create/truncate a private serial log with strict no-symlink, nlink==1, and Protected DACL / 0600 checks."""
+    path = Path(path)
+    if is_reparse_or_symlink(path):
+        raise ValueError('串口日志路径不接受符号链接或重解析点')
+    fd = open_nofollow(path, os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError('串口日志不是普通文件')
+        if not IS_WINDOWS:
+            if st.st_uid != os.geteuid() or st.st_nlink != 1:
+                raise ValueError('串口日志属主或硬链接计数异常')
+            os.fchmod(fd, 0o600)
+            return {'dev': int(st.st_dev), 'ino': int(st.st_ino)}
+        harden_private_path(path, is_dir=False)
+        if not verify_windows_owner(path, is_dir=False, require_protected=True):
+            raise ValueError('串口日志未通过文件级 Protected DACL 与属主校验')
+        fid = get_windows_file_id(path)
+        if not fid:
+            raise ValueError('无法读取串口日志 FileID')
+        return {'file_id': list(fid), 'dev': int(st.st_dev), 'ino': int(st.st_ino)}
+    finally:
+        os.close(fd)
+
+
+def verify_private_serial_log(path: Path, expected_id: dict[str, Any] | None = None) -> bool:
+    """Verify serial log remains a private regular file with intact identity and Protected DACL / 0600."""
+    path = Path(path)
+    try:
+        if is_reparse_or_symlink(path):
+            return False
+        fd = open_nofollow(path, os.O_RDONLY)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                return False
+            if not IS_WINDOWS:
+                if st.st_uid != os.geteuid() or st.st_nlink != 1:
+                    return False
+                if (st.st_mode & 0o077) != 0:
+                    return False
+                if isinstance(expected_id, dict):
+                    if expected_id.get('dev') is not None and int(st.st_dev) != int(expected_id['dev']):
+                        return False
+                    if expected_id.get('ino') is not None and int(st.st_ino) != int(expected_id['ino']):
+                        return False
+                return True
+            if not verify_windows_owner(path, is_dir=False, require_protected=True):
+                return False
+            fid = get_windows_file_id(path)
+            if not fid:
+                return False
+            if isinstance(expected_id, dict) and expected_id.get('file_id') is not None:
+                if list(fid) != list(expected_id['file_id']):
+                    return False
+            return True
+        finally:
+            os.close(fd)
+    except (OSError, ValueError):
+        return False
+
+
 @contextmanager
 def control_lock(vdir: Path, *, timeout: float = 3.0):
     """Short cross-process exclusive lock (`control.lock`) serializing reservations and config writes."""
@@ -1055,14 +1118,13 @@ def control_lock(vdir: Path, *, timeout: float = 3.0):
     if is_reparse_or_symlink(lock_path):
         raise ValueError('控制锁路径异常')
     fd = open_nofollow(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
-    if IS_WINDOWS:
-        harden_private_path(lock_path, is_dir=False)
-        if not verify_windows_owner(lock_path, is_dir=False):
-            os.close(fd)
-            raise ValueError('控制锁权限异常')
-    deadline = time.monotonic() + max(0.05, float(timeout))
     locked = False
     try:
+        if IS_WINDOWS:
+            harden_private_path(lock_path, is_dir=False)
+            if not verify_windows_owner(lock_path, is_dir=False):
+                raise ValueError('控制锁权限异常')
+        deadline = time.monotonic() + max(0.05, float(timeout))
         while True:
             try:
                 lock_fd_exclusive(fd, blocking=False)

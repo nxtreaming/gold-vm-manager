@@ -1365,7 +1365,7 @@ class DebianController:
                     raw_enforced if (is_active and clipboard_applicable and type(raw_enforced) is bool) else None
                 )
                 vdir = dreg.vm_dir(self.state_dir, vm_id)
-                tx_exists, tx_doc, tx_corrupt = utx.inspect_transaction(vdir)
+                tx_exists, tx_doc, tx_corrupt = utx.inspect_transaction(vdir, expected_vm_id=vm_id)
                 upgrade_recovery_req = bool((not is_active) and (maint_mode is None) and (tx_exists or tx_corrupt))
                 upgrade_recovery_mode = utx.recovery_mode_for_tx(tx_doc, tx_corrupt) if upgrade_recovery_req else None
                 _, _, live_pid = (vm_state, status, status.get('launcher_pid')) if is_active else (vm_state, status, None)
@@ -1397,16 +1397,18 @@ class DebianController:
                         'finished_at': None,
                     }
                 elif upgrade_recovery_req:
+                    is_committed_rec = upgrade_recovery_mode in ('cleanup_commit', 'manual_inspection_commit')
                     claude_upgrade = {
                         'active': False,
                         'result_id': tx_doc.get('result_id') if tx_doc else None,
                         'target': tx_doc.get('target') if tx_doc else 'all',
                         'phase': 'cleanup_pending' if upgrade_recovery_mode in ('cleanup_commit', 'cleanup_rollback') else 'recovery_required',
-                        'overall_status': 'failed' if upgrade_recovery_mode != 'cleanup_commit' else (
-                            (tx_doc.get('pending_summary') or {}).get('overall_status') if tx_doc else 'ok'
+                        'overall_status': (
+                            ((tx_doc.get('pending_summary') or {}).get('overall_status') if tx_doc else 'ok')
+                            if is_committed_rec else 'failed'
                         ),
                         'disk_outcome': (
-                            'committed' if upgrade_recovery_mode == 'cleanup_commit'
+                            'committed' if is_committed_rec
                             else ('rolled_back' if upgrade_recovery_mode == 'cleanup_rollback' else 'recovery_required')
                         ),
                         'desktop': (tx_doc.get('pending_summary') or {}).get('desktop') if tx_doc else None,
@@ -2013,9 +2015,9 @@ class DebianController:
             vdir = dreg.vm_dir(self.state_dir, vm_id)
             try:
                 with pcompat.control_lock(vdir, timeout=3.0):
-                    st_now, _ = self._status_file(vm_id)
-                    self._guard_maintenance_and_recovery(vm_id, 'stopped', st_now, None, None, route='bind-vpn')
-                    if dreg.is_vm_run_locked(vdir):
+                    cur_state, cur_st, cur_pid = self._live_state(vm_id)
+                    self._guard_maintenance_and_recovery(vm_id, cur_state, cur_st, cur_pid, None, route='bind-vpn')
+                    if cur_state != 'stopped' or dreg.is_vm_run_locked(vdir):
                         raise DebianControllerError('修改独立 VPN 节点前请先确保虚拟机已完全关机', 'wrong_state', 409)
                     res = dreg.bind_debian_vpn(
                         self.state_dir,
@@ -2210,17 +2212,57 @@ class DebianController:
         try:
             vdir = dreg.vm_dir(self.state_dir, vm_id)
             try:
+                def _pre_delete_check(check_vdir: Path, _entry: dict) -> None:
+                    # Executed while holding control.lock -> state_lock -> run.lock right before final delete/rename (CR-H07).
+                    try:
+                        utx.check_no_live_disk_tool(check_vdir)
+                    except utx.UpgradeTxError as exc:
+                        raise DebianControllerError(str(exc), exc.code, exc.status) from None
+                    tx_exists, _tx_doc, tx_corrupt = utx.inspect_transaction(check_vdir)
+                    if tx_exists or tx_corrupt:
+                        raise DebianControllerError(
+                            '检测到上次 Claude 升级未完成，请先执行恢复操作',
+                            'recovery_required',
+                            409,
+                        )
+                    st_now, st_corrupt = self._status_file(vm_id)
+                    if st_corrupt:
+                        raise DebianControllerError('虚拟机状态异常，已禁止删除', 'wrong_state', 409)
+                    if isinstance(st_now, dict) and st_now.get('state') in ('starting', 'running', 'stopping'):
+                        started_ts = st_now.get('started_unix')
+                        within_grace = not isinstance(started_ts, (int, float)) or (time.time() - float(started_ts)) < 30.0
+                        if st_now.get('maintenance_mode') == 'upgrade-claude' and within_grace:
+                            raise DebianControllerError(
+                                '此虚拟机正在执行 Claude 原地升级，暂不可执行此操作',
+                                'maintenance_mode_active',
+                                409,
+                            )
+                        if st_now.get('state') == 'starting' and st_now.get('run_instance_id') and within_grace:
+                            raise DebianControllerError(
+                                '删除前请先正常关机；运行中、关机中、孤儿或状态异常的 VM 禁止删除',
+                                'wrong_state',
+                                409,
+                            )
+
                 with pcompat.control_lock(vdir, timeout=3.0):
-                    st_now, _ = self._status_file(vm_id)
-                    self._guard_maintenance_and_recovery(vm_id, 'stopped', st_now, None, None, route='delete')
-                    if dreg.is_vm_run_locked(vdir):
-                        raise DebianControllerError('删除前请先正常关机；运行中、关机中、孤儿或状态异常的 VM 禁止删除', 'wrong_state', 409)
-                res = dreg.delete_debian_vm(
-                    self.state_dir,
-                    name,
-                    confirm_name=payload['confirm_name'],
-                    acknowledge_erase=payload['acknowledge_erase'],
-                )
+                    cur_state, cur_st, cur_pid = self._live_state(vm_id)
+                    self._guard_maintenance_and_recovery(vm_id, cur_state, cur_st, cur_pid, None, route='delete')
+                    if cur_state != 'stopped' or dreg.is_vm_run_locked(vdir):
+                        raise DebianControllerError(
+                            '删除前请先正常关机；运行中、关机中、孤儿或状态异常的 VM 禁止删除',
+                            'wrong_state',
+                            409,
+                        )
+                    res = dreg.delete_debian_vm(
+                        self.state_dir,
+                        name,
+                        confirm_name=payload['confirm_name'],
+                        acknowledge_erase=payload['acknowledge_erase'],
+                        pre_delete_check=_pre_delete_check,
+                        defer_win_rmdir=pcompat.IS_WINDOWS,
+                    )
+                if pcompat.IS_WINDOWS and vdir.exists():
+                    shutil.rmtree(vdir, ignore_errors=True)
             except TimeoutError:
                 raise DebianControllerError('此 VM 正在执行操作，请稍后再删除', 'busy', 409) from None
             except dreg.DebianRegistryError as exc:
@@ -3032,7 +3074,15 @@ class DebianController:
                 if vm_state not in ('running', 'stopping') or pid is None:
                     raise DebianControllerError('此 VM 未在运行中', 'wrong_state', 409)
                 if pcompat.IS_WINDOWS:
-                    registry.write_private(dreg.vm_dir(self.state_dir, vm_id) / 'shutdown.request', {'requested_at': time.time()})
+                    registry.write_private(
+                        dreg.vm_dir(self.state_dir, vm_id) / 'shutdown.request',
+                        {
+                            'vm_id': vm_id,
+                            'run_instance_id': status.get('run_instance_id'),
+                            'action': 'shutdown',
+                            'requested_at': time.time(),
+                        },
+                    )
                 else:
                     try:
                         os.kill(pid, signal.SIGUSR2)
@@ -3054,7 +3104,16 @@ class DebianController:
                     if vm_state not in ('starting', 'running', 'stopping') or pid is None:
                         raise DebianControllerError('此 VM 未在运行中', 'wrong_state', 409)
                     if pcompat.IS_WINDOWS:
-                        registry.write_private(dreg.vm_dir(self.state_dir, vm_id) / 'forcestop.request', {'requested_at': time.time(), 'launcher_pid': pid})
+                        registry.write_private(
+                            dreg.vm_dir(self.state_dir, vm_id) / 'forcestop.request',
+                            {
+                                'vm_id': vm_id,
+                                'run_instance_id': status.get('run_instance_id'),
+                                'action': 'forcestop',
+                                'requested_at': time.time(),
+                                'launcher_pid': pid,
+                            },
+                        )
                     else:
                         try:
                             os.kill(pid, signal.SIGTERM)
@@ -3190,6 +3249,10 @@ class DebianController:
                             result = utx.recover_transaction(
                                 vdir=vdir,
                                 disk_path=disk_path,
+                                expected_vm_id=vm_id,
+                                expected_disk_format=('qcow2' if disk_path.suffix.lower() == '.qcow2' else 'raw'),
+                                expected_backing_generation=backing_gen,
+                                check_backing_generation=bool(pcompat.IS_WINDOWS and backing_gen),
                                 qemu_img_bin=qimg_bin,
                                 verify_backing_chain_fn=_verify_chain_rec if (pcompat.IS_WINDOWS and qimg_bin is not None) else None,
                                 is_windows=pcompat.IS_WINDOWS,
@@ -3471,6 +3534,10 @@ class DebianController:
             with pcompat.control_lock(vdir, timeout=3.0):
                 if dreg.is_vm_run_locked(vdir):
                     raise DebianControllerError('此 VM 已在运行中', 'busy', 409)
+                try:
+                    utx.check_no_live_disk_tool(vdir)
+                except utx.UpgradeTxError as exc:
+                    raise DebianControllerError(str(exc), exc.code, exc.status) from None
                 tx_exists, _tx_doc, tx_corrupt = utx.inspect_transaction(vdir)
                 if tx_exists or tx_corrupt:
                     raise DebianControllerError('检测到上次 Claude 升级未完成，请先执行恢复操作', 'recovery_required', 409)
