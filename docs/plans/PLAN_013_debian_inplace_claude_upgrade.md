@@ -1,11 +1,10 @@
-# PLAN_013 · Debian 旧机一键原地升级 Claude（Desktop + CLI）设计方案（v1.3 终审版）
+# PLAN_013 · Debian 旧机一键原地升级 Claude（Desktop + CLI）设计方案（v1.4 终审定稿）
 
 - **目标版本**：`v1.7.21`（macOS / Windows Build `37`）
 - **基线提交**：`gold-vm-manager` `origin/main` @ `39dd8a6`（`v1.7.20`）
 - **修订记录**：
-  - v1.1：闭环首审 `REVIEW_PLAN_013_v1.md` 的 5 项 P0、13 项 P1、5 项 P2；
-  - v1.2：闭环复审 `REVIEW_PLAN_013_v2.md` 写前事务日志、`backup_inode` 幂等重放、Swift 串口排空、Windows QMP `SHUTDOWN`、`|` 协议与全路由门禁；
-  - v1.3：针对 `REVIEW_PLAN_013_v3.md` 剩余 5 项精准闭环（Windows `FlushFileBuffers` + 快照/盘身份双核验、`all` 目标禁 `skipped`、Stage 2 纯净官方 Debian 源生成零 `Trusted: yes`、保守公式 `GUEST_BUDGET = upgrade_timeout - boot_timeout - shutdown_timeout`、跨进程 `control.lock` 临界区保护预约与配置写入、`cleanup_rollback` 准确文案）。
+  - v1.1–v1.3：闭环 `REVIEW_PLAN_013_v1`–`v3` 全部 P0/P1/P2；
+  - v1.4：闭环 `REVIEW_PLAN_013_v4.md` 最后 3 项精准细节（Windows `GetFileInformationByHandle` 原盘唯一身份绑定 + 未录 `snapshot_id` 禁自动删快照 + `FILE_FLAG_WRITE_THROUGH` / `FlushFileBuffers` 严格刷盘、`timeout --kill-after=10` 宽限期扣减 `usable = rem - 15`、明确 `recover-upgrade` 持 `control.lock`+`run.lock` 为未决事务的显式恢复例外）。
 - **适用平台**：macOS（Apple Silicon `Virtualization.framework` / `arm64`）与 Windows（QEMU WHPX / `amd64`）
 - **商业隔离红线**：本方案及后续实现严格零闭源协议、路径或私有文件名；提交与送审前须通过 `python3 -I scripts/check_commercial_isolation.py`（`COMMERCIAL_ISOLATION_GATE_OK`）。
 
@@ -149,6 +148,7 @@ GoldVM 的 Debian 客机出于隔离安全原则刻意不为 `golduser` 设置�
   "disk_format": "raw",
   "disk_size_bytes": 17179869184,
   "orig_disk_inode": 12345678,
+  "orig_disk_file_id": null,
   "backing_generation": null,
   "backup_kind": "apfs_cow",
   "backup_id": "disk.raw.upgrade-a1b2c3d4e5f60718",
@@ -172,10 +172,10 @@ GoldVM 的 Debian 客机出于隔离安全原则刻意不为 `golduser` 设置�
    - 验证 `disk_path` 为真实普通文件（非 symlink/reparse，`nlink == 1`）；
    - Windows 若 `disk_format != 'qcow2'` → 直接拒绝 `unsupported_disk_format`；若为 `qcow2`，执行 `_verify_vm_qcow2_backing_chain`（兼容独立 qcow2 链长 1 与 overlay 链长 2）。
 3. **写前持久化 `preparing_backup`**（**在首次可能修改磁盘/qcow2 元数据之前落盘！**）：
-   - 预分配 `tx_id`、`result_id`、`backup_id`，记录 `orig_disk_inode`（POSIX）与 `disk_size_bytes`，写入 `state='preparing_backup'`。
-   - **持久化保证（跨平台同步实现）**：
+   - 预分配 `tx_id`、`result_id`、`backup_id`，记录 `orig_disk_inode`（POSIX）、`orig_disk_file_id`（Windows 通过 `GetFileInformationByHandle` 采集稳定三元组 `[volume_serial, file_index_high, file_index_low]`）与 `disk_size_bytes`，写入 `state='preparing_backup'`。
+   - **持久化保证（跨平台严格刷盘，零静默降级）**：
      - POSIX：`write_private` 对临时文件 `fsync` + 原子 `os.replace` + `registry.sync_directory(vdir)`；
-     - Windows：除 `write_private` 对临时文件 `fsync` + `safe_replace` 外，在 `platform_compat.py` 为事务文件持久化新增显式刷盘辅助（`flush_windows_file_and_dir`：对落盘后的事务文件及所在目录尝试以 `CreateFileW(..., FILE_FLAG_BACKUP_SEMANTICS)` + `FlushFileBuffers` 落盘，失败显式报错而非静默空操作；若底层卷不支持目录 `FlushFileBuffers` 仅在明确 `ERROR_ACCESS_DENIED`/`ERROR_INVALID_FUNCTION` 时降级记录诊断并仍确保文件句柄 `FlushFileBuffers` 成功），且在确认事务状态持久化落盘前绝不删除唯一快照。
+     - Windows：在 `platform_compat.py` 新增 `write_durable_windows_json(path, payload)`：以 `FILE_FLAG_WRITE_THROUGH` 打开临时文件并调用 `FlushFileBuffers` → 原子 `safe_replace` → 以 `CreateFileW(..., FILE_FLAG_BACKUP_SEMANTICS)` 打开目录句柄并调用 `FlushFileBuffers`；**任何刷盘调用失败均直接向上抛错中止**（在确认目录与文件均持久化落盘前绝不删除唯一恢复点，不存在静默降级分支）。
 4. **创建并实证校验恢复点**：
    - **macOS**：执行 `/bin/cp -c`（超时 `60s`）创建 `vdir / backup_id` → 校验普通文件、非 symlink、`nlink == 1`、`st_size == disk_size_bytes`、`chmod 0600`、`fsync(backup_fd)`、`sync_directory(vdir)`，采集 **`backup_inode = lstat(backup_path).st_ino`**（必与 `orig_disk_inode` 不同）。
    - **Windows**：先 `qemu-img snapshot -l` 确认不存在同名快照（若存在未知同名快照立即拒绝 `backup_failed`）→ 执行 `qemu-img snapshot -c <snap> <disk>`（超时 `60s`，绝不传 `-U`；超时后强制杀掉 `qemu-img` 子进程并等待 `poll() is not None`）→ 再次执行 `qemu-img snapshot -l` 核验 `<snap>` 确实存在并提取 `snapshot_id` → 复核 `_verify_vm_qcow2_backing_chain`。
@@ -213,10 +213,10 @@ GoldVM 的 Debian 客机出于隔离安全原则刻意不为 `golduser` 设置�
   1. 组装完整 `pending_summary`（含 `result_id`、`disk_outcome='committed'`），持久化事务 `state='commit_pending', outcome_decision='commit', pending_summary=...`；
   2. 清理备份前先复核目标身份：
      - macOS：核验 `backup_path` 为普通非符号链接文件且 `lstat(backup_path).st_ino == tx['backup_inode']` 后删除 + `sync_directory`；
-     - Windows：先复核 `_verify_vm_qcow2_backing_chain` 及 `qemu-img snapshot -l` 确认目标 `backup_id` 与 `snapshot_id` 精确匹配后，再执行 `qemu-img snapshot -d <snap>`（确认工具退出）+ 复核 backing chain；
-     - 若清理失败 → 持久化 `state='cleanup_pending', last_error='backup_cleanup_failed'` 并保留事务（`outcome_decision='commit'` 保证绝不误回滚！）；
+     - Windows：先复核当前 `disk_path` 的 `GetFileInformationByHandle` 精确等于 `tx['orig_disk_file_id']`、`_verify_vm_qcow2_backing_chain` 通过，且 `qemu-img snapshot -l` 确认目标 `backup_id` 与非空 `snapshot_id` 精确匹配后，再执行 `qemu-img snapshot -d <snap>`（确认工具退出）+ 复核 backing chain；
+     - 若清理失败或身份不匹配 → 持久化 `state='cleanup_pending', last_error='backup_cleanup_failed'`（身份不匹配则进入 `recovery_required` 保留快照）；
   3. 写入 `last-claude-upgrade.json`（若写摘要失败，保留 `state='cleanup_pending'`，由下次恢复用 `pending_summary` 幂等补写而不重做磁盘操作）；
-  4. 删除 `claude-upgrade-transaction.json` + `sync_directory`。
+  4. 删除 `claude-upgrade-transaction.json` + `sync_directory`（Windows 调目录 `FlushFileBuffers`）。
 - **回滚落地顺序**：
   1. 组装 `pending_summary`（`disk_outcome='rolled_back'`），持久化事务 `state='rollback_pending', outcome_decision='rollback', pending_summary=...`；
   2. 执行回滚（均须先复核原盘与恢复点身份）：
@@ -224,11 +224,13 @@ GoldVM 的 Debian 客机出于隔离安全原则刻意不为 `golduser` 设置�
        - 若 `backup_path` 存在且 `lstat(backup_path).st_ino == tx['backup_inode']`、`st_size == tx['disk_size_bytes']` 且 `disk_path` 为普通非符号链接文件（inode 等于 `orig_disk_inode`）→ 执行 `os.replace(backup_path, disk_path)` + `sync_directory(vdir)`；
        - 若 `backup_path` 已不存在且 `lstat(disk_path).st_ino == tx['backup_inode']`、`st_size == tx['disk_size_bytes']` → **确认上次 `os.replace` 已完成**（断电幂等重放成功！）；
        - 其余情形（备份缺失或原盘/备份 inode 不匹配）→ 保留现场进入 `state='recovery_required', recovery_from_state='rollback_pending'`，写 `last-claude-upgrade.json`（`disk_outcome='rollback_failed'`）。
-     - **Windows**：确认无残留 QEMU / `qemu-img` 进程 → 先复核 `_verify_vm_qcow2_backing_chain` 及 `qemu-img snapshot -l` 确认目标 `backup_id` 与 `snapshot_id` 精确匹配 → `qemu-img snapshot -a <snap> <disk>`（超时 `120s`，强制等待退出）→ 复核 `_verify_vm_qcow2_backing_chain` → 持久化 `state='cleanup_pending', outcome_decision='rollback'` → 再次核验 `snapshot_id` 后执行 `qemu-img snapshot -d <snap> <disk>` + 复核 backing chain。若 `-a` 失败或身份不匹配，保留快照进入 `state='recovery_required', recovery_from_state='rollback_pending'`；若 `-a` 成功但 `-d` 失败，停在 `state='cleanup_pending', outcome_decision='rollback', last_error='backup_cleanup_failed'`（已回滚成功，后续仅清理快照）。
-  3. 写入 `last-claude-upgrade.json` → 删除 `claude-upgrade-transaction.json` + `sync_directory`。
-- **`recover-upgrade` 幂等恢复例程**（在控制器内持 `run.lock` 同步执行，先确认无活跃 VM/launcher 进程）：
+     - **Windows**：确认无残留 QEMU / `qemu-img` 进程 → 复核当前 `disk_path` 的 `GetFileInformationByHandle` 精确等于 `tx['orig_disk_file_id']`、`_verify_vm_qcow2_backing_chain` 通过，且 `qemu-img snapshot -l` 确认目标 `backup_id` 与非空 `snapshot_id` 精确匹配 → `qemu-img snapshot -a <snap> <disk>`（超时 `120s`，强制等待退出）→ 复核 `orig_disk_file_id` 与 `_verify_vm_qcow2_backing_chain` → 持久化 `state='cleanup_pending', outcome_decision='rollback'` → 再次核验 `orig_disk_file_id` 与 `snapshot_id` 后执行 `qemu-img snapshot -d <snap> <disk>` + 复核 backing chain。若 `-a` 失败或任一身份核验不匹配，保留快照进入 `state='recovery_required', recovery_from_state='rollback_pending'`；若 `-a` 成功但 `-d` 失败，停在 `state='cleanup_pending', outcome_decision='rollback', last_error='backup_cleanup_failed'`（已回滚成功，后续仅清理快照）。
+  3. 写入 `last-claude-upgrade.json` → 删除 `claude-upgrade-transaction.json` + 目录刷盘。
+- **`recover-upgrade` 幂等恢复例程**（在控制器内持 `control.lock` + `run.lock` 同步执行，先确认无活跃 VM/launcher 进程且确实存在未决事务）：
   - `state == 'recovery_required'` 时，根据 `recovery_from_state` 与实时磁盘/快照实证重新分派：
-    - `preparing_backup`：检查备份/快照是否存在，macOS 删除残余克隆，Windows 若快照存在则验证镜像并 `-d` 清理（镜像受损则保持 `recovery_required`）；
+    - `preparing_backup`：
+      - macOS：若 `backup_path` 存在且 `disk_path` 仍匹配 `orig_disk_inode`，删除残余克隆并清理事务；
+      - Windows：先复核 `orig_disk_file_id` 与 `_verify_vm_qcow2_backing_chain`，再运行 `qemu-img snapshot -l`——**仅当确认不存在同名 `backup_id` 快照**时才清理事务；若存在同名快照但事务尚未记录可信 `snapshot_id`（`snapshot_id is None`），**严禁自动删除该快照**，保持 `recovery_required` 等待人工确认，杜绝误删归属不明快照！
     - `backup_verified` / `guest_running` / `rollback_pending`：执行上述完整回滚落地顺序（含 macOS `backup_inode` 幂等识别）；
     - `commit_pending` / `cleanup_pending`：按 `outcome_decision` 仅完成剩余备份清理与 `pending_summary` 落盘，**绝不对 `outcome_decision == 'commit'` 执行回滚**；
     - 事务文件 JSON 损坏或备份/磁盘身份无法验证：保持 `recovery_required`，绝不误删。
@@ -247,12 +249,12 @@ GoldVM 的 Debian 客机出于隔离安全原则刻意不为 `golduser` 设置�
 - **客机保守剩余预算派生（数学保证慢启动也不超宿主截止时间）**：
   - 宿主机按 `GUEST_BUDGET_SECONDS = upgrade_timeout - boot_timeout - shutdown_timeout` 注入脚本常量（默认 `600 - 120 - 60 = 420s`；因 `upgrade_timeout >= 240s`，始终满足 `GUEST_BUDGET_SECONDS >= 60s` 且最坏慢启动耗时 `boot_timeout + GUEST_BUDGET_SECONDS == upgrade_timeout - shutdown_timeout`，严格落在宿主机关机预留前！）；
   - 客机使用 bash 单调内置计时器 `$SECONDS`（免疫客机时钟跳变）：`GUEST_DEADLINE=$((SECONDS + GUEST_BUDGET_SECONDS))`；
-  - 每次步骤执行前计算 `rem=$((GUEST_DEADLINE - SECONDS))`：
-    - 代理探活：`min(30, rem)`
-    - 版本探测：`min(15, rem)`
-    - Desktop APT 更新与安装：`min(210, rem)`（`rem < 45` 则不启动，直接报 `upgrade_timeout`）
-    - CLI `claude update`：`min(120, rem)`（`rem < 30` 则不启动）
-    - CLI 官方脚本回退（下载 + 执行合并）：`min(120, rem)`（`rem < 30` 则不启动）
+  - 每次步骤执行前计算 `rem=$((GUEST_DEADLINE - SECONDS))`，**显式扣除 `KILL_GRACE=10` 秒强杀宽限与 `5` 秒收尾余量**（`usable=$((rem - 15))`），确保即使子进程忽略 `SIGTERM` 吃满 `--kill-after=10` 宽限，实际结束时刻仍严格 `<= GUEST_DEADLINE`、绝不侵占宿主机 `shutdown_timeout` 预留：
+    - 代理探活：`min(30, usable)`（`usable < 10` 直接报 `upgrade_timeout`）
+    - 版本探测：`min(15, usable)`（`usable < 5` 直接报 `upgrade_timeout`）
+    - Desktop APT 更新与安装：`min(210, usable)`（`usable < 35` 不启动，直接报 `upgrade_timeout`）
+    - CLI `claude update`：`min(120, usable)`（`usable < 20` 不启动）
+    - CLI 官方脚本回退（下载 + 执行合并）：`min(120, usable)`（`usable < 20` 不启动）
   - 所有超时调用均加 `timeout --kill-after=10` 并在独立进程组（`setsid`）中终止回收全部子进程。
 - **macOS ACPI 就绪**：维护模式下 `_AcpiShutdownTracker` 的 `vm_ready` 不依赖 `headless_ready`，收到任意合法串口阶段或终态即视为可接收 `SIGUSR2` ACPI 关机。
 
@@ -287,7 +289,8 @@ GoldVM 的 Debian 客机出于隔离安全原则刻意不为 `golduser` 设置�
   - **`_spawn_launcher()`** 全程在独占持有 `control.lock` 的同一临界区内完成：① 复核 `run.lock` 未被占用；② 复核无未决 `claude-upgrade-transaction.json`；③ 复核 `status.json` 中不存在其他未过期预约（`state == 'starting'` 且距 `started_unix < 5s` 且 `run_instance_id` 不同）；④ 原子写入带本实例 `run_instance_id` 的 `status_reservation`；⑤ 启动 `debian_launcher.py`（传入 `--run-instance-id <id>`），然后释放 `control.lock`；
   - 若 `subprocess.Popen` 失败，在重新持有 `control.lock` 下**仅当当前 `status.json` 仍属于本 `run_instance_id` 时**才回写失败状态，绝不覆盖新预约；
   - **`debian_launcher.py`** 持 `run.lock` 后亦获取短时 `control.lock` 核验 `status.json` 归属（若传入 `--run-instance-id` 且当前 `status.json` 已被更新的合法实例取代，迟到 launcher 立即退出不写盘）；
-  - **独立配置变更路由**（`bind_vpn`、`save_shares`、`set_clipboard`、`delete_vm`、`recover-upgrade`）在关键写入/状态核查点同样获取 `control.lock` 复核无活跃维护预约与未决事务，彻底消除双控制器交错写入窗口。
+  - **独立配置变更路由**（`bind_vpn`、`save_shares`、`set_clipboard`、`delete_vm`）在关键写入/状态核查点同样获取 `control.lock` 复核无活跃维护预约与未决事务，彻底消除双控制器交错写入窗口；
+  - **`recover-upgrade` 为未决事务门禁的显式例外**：获取 `control.lock` + `run.lock` 后确认**无活跃 VM/launcher/有效预约且确实存在未决事务**（若无未决事务则返回 `409 wrong_state`），在双锁保护下执行 §3.5 幂等恢复，避免与并发启动或配置写入竞争。
 - Windows `forcestop.request` / `shutdown.request` 携带 `run_instance_id`；launcher 持 `run.lock` 启动前先清理旧请求文件，防止跨运行误触。
 
 ### 5.3 `last-claude-upgrade.json` 完整交叉语义校验（闭环 P0-03 & P2-01）
@@ -347,18 +350,18 @@ GoldVM 的 Debian 客机出于隔离安全原则刻意不为 `golduser` 设置�
 | **T-08** | 串口流式解析与排空 | 终态跨 64KB chunk + 客机立刻退出；错误 nonce/非法阶段回跳/控制字符；macOS 触及 8 MiB / Windows 64 MiB | 退出后尾部排空捕获；非法/截断否决提交并回滚 |
 | **T-09** | 备份 fail-closed | macOS `cp -c` 失败/超时、宿主机磁盘满、Windows 快照失败/同名未知快照/不支持的 raw 磁盘 | VM 子进程从未启动，返回 `backup_failed`/`host_disk_full`/`unsupported_disk_format` |
 | **T-10** | 掉电事务恢复 | 备份后未启动中断；写盘中中断后 `status.json` 被普通启动预约覆盖；孤儿回收后存在未决事务 | 独立事务日志准确阻止普通启动，`recover-upgrade` 幂等恢复 |
-| **T-11** | 提交谓词与强停 | 收到 `ok`/`partial` 后强停/关机超时/`rc!=0`/无 QMP `SHUTDOWN`；`all` 目标下漏跑组件（`desktop=updated, cli=skipped`）仍报 `ok`；慢启动 `boot_timeout=120s` 边界；`dpkg_broken`；正常 `ok`/`already_latest`/`partial` | 异常与漏跑组件全否决并回滚；慢启动客机预算 `<= upgrade_timeout - boot_timeout - shutdown_timeout`；仅全谓词通过才提交 |
+| **T-11** | 提交谓词与强停 | 收到 `ok`/`partial` 后强停/关机超时/`rc!=0`/无 QMP `SHUTDOWN`；`all` 目标下漏跑组件（`desktop=updated, cli=skipped`）仍报 `ok`；慢启动 `120s` + 子进程忽略 `SIGTERM` 吃满 `--kill-after=10` 边界；`dpkg_broken`；正常 `ok`/`already_latest`/`partial` | 异常与漏跑组件全否决并回滚；扣减 `usable = rem - 15` 后仍严格不超宿主截止时间；仅全谓词通过才提交 |
 | **T-12** | 旧模板可信自愈 | 合法缺失 keyring/sources + 空 APT 列表；Desktop 需新增官方 Debian 依赖；升级前 `dpkg` 已损报 `dpkg_preexisting_dirty`；`cli` 单目标缺 `gpg` 仍可运行 | 合法缺失经可信指纹自愈成功；其余均符合契约 |
 | **T-13** | 历史结果语义校验 | `last-claude-upgrade.json` 损坏/超 64 KiB/symlink/`bool` 版本/时间倒挂/组件与 `overall` 冲突 | 安全忽略不阻塞 `state()` |
 | **T-14** | 前端 UI 回归 | 弹窗、无 VPN 提示、运行中指引、全阶段徽章、清 `revealedPasswords`、预约/回滚禁强停、`result_id` 去重关闭、诚实 `disk_outcome` 文案 | Node 回归测试全通过，零 `innerHTML` |
 | **T-15** | 全量门禁 | 全量 Python `unittest` + Node JS 测试 + `py_compile` + `scripts/check_commercial_isolation.py` | 0 失败，`COMMERCIAL_ISOLATION_GATE_OK` |
-| **T-16** | Windows 写前快照与落盘中断 | `preparing_backup` 阶段 `snapshot -c` 掉电/枚举失败；`commit_pending` 落盘与删快照间断电；同名快照但 `snapshot_id` 异盘不匹配 | 保留事务归属并转 `recovery_required` 或幂等续清，绝不误删非本事务快照 |
+| **T-16** | Windows 写前快照与刷盘边界 | `preparing_backup` 阶段 `snapshot -c` 掉电/未记录 `snapshot_id` 但存在同名快照；目录/文件 `FlushFileBuffers` 失败；`commit_pending` 与删快照间断电；同 backing 链但 `orig_disk_file_id` 异盘不匹配 | 未录 `snapshot_id` 严禁自动删快照；刷盘失败中止且不删唯一恢复点；异盘不匹配转 `recovery_required` |
 | **T-17** | macOS 替换后掉电重放 | `rollback_pending` 下 `os.replace()` 成功后掉电（`backup_path` 消失且 `disk_path.st_ino == backup_inode`） | `recover-upgrade` 识别已恢复磁盘并幂等收尾，不误判丢失备份 |
 | **T-18** | 写摘要失败重放 | 提交/回滚完成后写入 `last-claude-upgrade.json` 失败 | 从事务 `pending_summary` 重建摘要，不重复破坏性磁盘操作 |
 | **T-19** | `recovery_required` 边界 | `recovery_required` 重复重试、备份真实缺失、磁盘 inode 异常变化 | 可恢复则安全闭环，证据不足则持续锁定绝不误删 |
 | **T-20** | 终态后串口异常 | 收到合法终态后发生 macOS 8 MiB 截断、重复/冲突第二终态或异常退出 | 仍否决提交并触发回滚 |
 | **T-21** | Debian epoch 串口往返 | 版本含 `1:0.15.2~rc1+deb13u1` 经 `|` 协议完整往返 | 无字段个数歧义，`dpkg --compare-versions` 方向正确 |
 | **T-22** | APT 多来源与信任覆盖防护 | 第三方源提供同版本 `claude-desktop`、既有 `/etc/apt/preferences`、客机既有源含 `Trusted: yes`/`[trusted=yes]`、部分索引刷新失败 | Stage 2 使用纯净官方 Debian 源（忽略客机源与信任覆盖），部分刷新拒装，仅安装经 Stage 1 `CAND_SHA256` 校验通过的 `.deb` |
-| **T-23** | 跨控制器 `control.lock` 与迟到 launcher | 双控制器交错预约、迟到 launcher 携带过期 `run_instance_id`、直接 CLI 调用普通 launcher 存在未决事务、独立配置路由并发写入 | `control.lock` 串行化预约与配置写入，迟到 launcher 拒启，直接 launcher 持锁复核事务并拒启 |
+| **T-23** | 跨控制器 `control.lock` 与持锁恢复 | 双控制器交错预约、迟到 launcher 携带过期 `run_instance_id`、直接 CLI 调用普通 launcher 存在未决事务、独立配置路由并发写入、持 `control.lock`+`run.lock` 执行 `recover-upgrade` 恢复未决事务 | `control.lock` 串行化预约与配置写入，迟到 launcher 拒启，直接 launcher 复核事务拒启，`recover-upgrade` 正向持锁恢复成功 |
 | **T-24** | 工具/子进程存活保护 | `qemu-img` 超时残留、launcher 被杀但 helper/QEMU 存活 | `poll() is None` 期间绝对禁止回滚、替换或删恢复点 |
-| **T-25** | `cleanup_pending` 来源区分 | 分别构造提交后与回滚后 `cleanup_pending` | 提交来源仅清理备份不回滚、前端显示「清理升级临时备份」；回滚来源幂等删快照并完成恢复 |
+| **T-25** | `cleanup_pending` 来源与文案区分 | 分别构造提交后与回滚后 `cleanup_pending` | 提交来源仅清理不回滚、前端按钮「清理升级临时备份」；回滚来源仅清理快照、前端按钮「清理残留备份」且提示磁盘已恢复 |
