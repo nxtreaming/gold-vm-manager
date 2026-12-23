@@ -570,7 +570,7 @@ class LauncherClipboardModeTests(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp, True)
 
     def test_capabilities_and_engine_headless_probe_still_match(self):
-        self.assertEqual(debian_launcher.LAUNCHER_CAPABILITIES, ('headless', 'no-clipboard', 'clipboard-mode'))
+        self.assertEqual(debian_launcher.LAUNCHER_CAPABILITIES, ('headless', 'no-clipboard', 'clipboard-mode', 'upgrade-claude'))
         src = Path(debian_launcher.__file__).read_text(encoding='utf-8')
         self.assertIsNotNone(re.search(r"^LAUNCHER_CAPABILITIES\s*=\s*\([^)]*'headless'", src, re.M))
         self.assertIsNotNone(re.search(r"^LAUNCHER_CAPABILITIES\s*=\s*\([^)]*'clipboard-mode'", src, re.M))

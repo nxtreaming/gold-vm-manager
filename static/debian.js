@@ -60,6 +60,52 @@
     rollback_target_invalid: '上一代系统模板没有通过完整性校验，未执行回退，当前模板保持不变。可在「高级 → 升级前检查」里查看原因。',
     invalid_export_dir: '导出位置不可用：不能是符号链接，也不能放在应用的私有数据目录里。',
     invalid_clipboard_setting: '剪贴板模式无效，请从「关闭 / 仅宿主→客机 / 双向」中选择。',
+    maintenance_mode_active: '此虚拟机正在执行 Claude 原地升级，暂不可执行此操作。',
+    upgrade_in_progress: '此虚拟机正在升级 Claude，请等待完成。',
+    force_stop_unavailable: '当前阶段（创建备份或回滚中）暂不可强制停止，请稍候。',
+    recovery_required: '检测到上次 Claude 升级未完成，请先点击卡片上的恢复/清理按钮处理后再启动。',
+    backup_failed: '升级前磁盘备份失败，已中止升级（如存在未完成恢复点请按提示清理）。',
+    host_disk_full: '宿主机磁盘剩余空间不足（需至少 1 GiB），已安全中止升级。',
+    unsupported_disk_format: '当前磁盘格式不支持安全快照备份，无法执行原地升级。',
+    rollback_failed: '自动回滚未完成，已保留原始恢复点并锁定启动，请先重试恢复。',
+    backup_cleanup_failed: '事务已结束，但临时备份清理失败，请点击清理临时备份重试。',
+  };
+
+  const UPGRADE_PHASE_LABELS = {
+    preparing_backup: '创建磁盘备份',
+    booting: '正在启动维护环境',
+    starting_proxy: '连接代理节点',
+    checking: '检查系统与版本',
+    upgrading_desktop: '更新桌面端',
+    upgrading_cli: '更新命令行',
+    verifying: '核验版本与健康',
+    finishing: '正在安全关机',
+    rolling_back: '正在回滚磁盘',
+    cleanup_pending: '清理临时备份',
+    recovery_required: '需要恢复事务',
+  };
+
+  const UPGRADE_ERROR_LABELS = {
+    mihomo_failed: '客机代理未就绪或节点不可达',
+    guest_disk_full: '虚拟机磁盘空间或 inode 不足',
+    rootfs_readonly: '虚拟机系统盘处于只读状态',
+    guest_prerequisite_missing: '旧模板缺少升级工具或架构不匹配',
+    dpkg_preexisting_dirty: '虚拟机原有软件包状态异常，已停止以免扩大改动',
+    gpg_fingerprint_mismatch: 'Anthropic 官方软件源签名指纹校验未通过',
+    apt_source_conflict: '检测到软件源配置冲突或候选来源异常',
+    apt_signature_failed: '官方软件源签名校验失败',
+    desktop_upgrade_failed: 'Claude Desktop 下载或安装失败',
+    dpkg_broken: '安装后软件包健康核验未通过',
+    cli_upgrade_failed: 'Claude Code 命令行更新失败',
+    serial_protocol_error: '维护通信协议校验未通过',
+    serial_truncated: '维护通信日志触及上限被截断',
+    upgrade_timeout: '升级超时未完成',
+    shutdown_timeout: '升级后正常关机超时',
+    upgrade_interrupted: '升级过程被中断',
+    backup_failed: '升级前磁盘备份失败',
+    rollback_failed: '自动回滚未完成，已保留原始恢复点',
+    backup_cleanup_failed: '临时备份清理失败',
+    recovery_required: '存在未完成的升级事务',
   };
 
   // PLAN_011: clipboard modes, strictest first. 'host_to_guest' = host may paste into the guest,
@@ -1092,6 +1138,7 @@
 
   const revealedPasswords = new Map();
   const revealTimers = new Map();
+  const dismissedUpgradeResults = new Map();
 
   function hideRevealedPassword(name) {
     revealedPasswords.delete(name);
@@ -1100,6 +1147,81 @@
       clearTimeout(t);
       revealTimers.delete(name);
     }
+  }
+
+  function handleUpgradeClaude(vm) {
+    if (vm.state === 'running') {
+      openModal({
+        title: `请先关闭「${vm.name}」再升级 Claude`,
+        description: '原地升级 Claude Desktop 需要先正常关闭虚拟机（以保护磁盘并自动创建升级前备份）。请先点击卡片上的「关机」，待关机后再点「⋯ → 升级 Claude…」。如仅需升级命令行 Claude Code，可在客机终端直接执行 claude update。',
+        submitLabel: '知道了',
+        onSubmit: async () => {},
+      });
+      return;
+    }
+    if (!vm.vpn_configured) {
+      openModal({
+        title: `升级「${vm.name}」前需先设置代理节点`,
+        description: '为了严格保持网络隔离，原地升级 Claude 全程仅通过该虚拟机绑定的独立代理节点下载，不会直连宿主机网络。请先绑定代理节点后再试。',
+        submitLabel: '去设置代理节点',
+        onSubmit: async () => {
+          openBindVPNModal(latestVM(vm));
+        },
+      });
+      return;
+    }
+    openModal({
+      title: `原地升级「${vm.name}」的 Claude？`,
+      description: '将以后台无桌面维护模式短暂启动这台虚拟机：仅通过已绑定的代理节点安全更新，不挂载宿主机共享文件夹，升级前自动创建磁盘备份（异常时自动回滚），完成后自动关机。个人文件与登录态会完整保留。',
+      fields: [
+        {
+          name: 'target',
+          label: '升级范围',
+          type: 'select',
+          value: 'all',
+          options: [
+            { value: 'all', label: '全部升级（推荐）— Claude Desktop 桌面版 + Claude Code 命令行' },
+            { value: 'desktop', label: '仅升级 Claude Desktop 桌面版' },
+            { value: 'cli', label: '仅升级 Claude Code 命令行' },
+          ],
+        },
+      ],
+      submitLabel: '开始原地升级',
+      onSubmit: async (v) => {
+        const target = ['all', 'desktop', 'cli'].includes(v.target) ? v.target : 'all';
+        hideRevealedPassword(vm.name);
+        await withBusy(async () => {
+          const res = await act(vm, 'upgrade-claude', { target });
+          showNotice(res?.message || `已开始原地升级「${vm.name}」的 Claude，完成后会自动关机`);
+        }, vm);
+      },
+    });
+  }
+
+  function handleRecoverUpgrade(vm) {
+    const mode = vm.upgrade_recovery_mode || 'rollback_or_recover';
+    const isCommitClean = mode === 'cleanup_commit';
+    const isRollbackClean = mode === 'cleanup_rollback';
+    const title = isCommitClean
+      ? `清理「${vm.name}」的升级临时备份？`
+      : (isRollbackClean ? `清理「${vm.name}」的残留回滚备份？` : `恢复「${vm.name}」的升级前磁盘？`);
+    const description = isCommitClean
+      ? '新版 Claude 升级已成功提交，仅剩升级前创建的临时备份待清理。清理后不会回滚新版，即可恢复正常启动。'
+      : (isRollbackClean
+        ? '这台虚拟机的磁盘已恢复至升级前状态，仅剩残留临时快照待清理。清理后即可正常启动。'
+        : '上次 Claude 原地升级未正常完成。将校验备份身份并安全恢复至升级前磁盘状态（若无法验证备份归属会保留现场，不会误删）。');
+    const submitLabel = isCommitClean ? '清理升级临时备份' : (isRollbackClean ? '清理残留备份' : '恢复升级前磁盘');
+    openModal({
+      title,
+      description,
+      submitLabel,
+      onSubmit: async () => {
+        await withBusy(async () => {
+          const res = await act(vm, 'recover-upgrade');
+          showNotice(res?.message || '已完成 Claude 升级事务处理');
+        }, vm);
+      },
+    });
   }
 
   function handleTogglePassword(vm) {
@@ -1451,14 +1573,21 @@
   }
 
   function handleForceStop(vm) {
+    if (vm.maintenance_mode === 'upgrade-claude' && vm.can_force_stop === false) {
+      showNotice('当前阶段（创建备份或回滚磁盘中）暂不可强制停止，请等待当前步骤完成。', true);
+      return;
+    }
     if (isStartingReservation(vm)) {
       showNotice('这台电脑刚发起启动，主控进程尚未就绪，请等待几秒后再尝试强制停止。', true);
       return;
     }
+    const inUpgrade = vm.maintenance_mode === 'upgrade-claude';
     openModal({
-      title: `强制停止「${vm.name}」？`,
-      description: '相当于直接拔电源，电脑里没保存的内容会丢。先试「关机」，很久没反应再用这个。',
-      submitLabel: '强制停止',
+      title: inUpgrade ? `中止「${vm.name}」的 Claude 升级？` : `强制停止「${vm.name}」？`,
+      description: inUpgrade
+        ? '强行中止正在进行的 Claude 升级会立即终止维护虚拟机，并在退出后尝试根据升级前备份自动回滚磁盘。'
+        : '相当于直接拔电源，电脑里没保存的内容会丢。先试「关机」，很久没反应再用这个。',
+      submitLabel: inUpgrade ? '中止并回滚' : '强制停止',
       danger: true,
       onSubmit: async () => {
         try {
@@ -1469,7 +1598,7 @@
           }
           throw err;
         }
-        showNotice(`正在强制停止「${vm.name}」`);
+        showNotice(inUpgrade ? `正在中止「${vm.name}」的升级并准备回滚` : `正在强制停止「${vm.name}」`);
         await refresh(true);
       },
     });
@@ -2346,6 +2475,19 @@
   // ---------- rendering ----------
 
   function chipFor(vm) {
+    if (vm.upgrade_recovery_required) {
+      const m = vm.upgrade_recovery_mode;
+      if (m === 'cleanup_commit') return el('span', 'chip suspended', '升级已完成 · 待清理临时备份');
+      if (m === 'cleanup_rollback') return el('span', 'chip suspended', '已回滚 · 待清理残留备份');
+      return el('span', 'chip missing', '升级未完成 · 需要恢复');
+    }
+    if (vm.maintenance_mode === 'upgrade-claude') {
+      const ph = vm.claude_upgrade?.phase;
+      const lbl = (typeof ph === 'string' && Object.hasOwn(UPGRADE_PHASE_LABELS, ph))
+        ? UPGRADE_PHASE_LABELS[ph]
+        : '正在准备';
+      return el('span', 'chip suspended', `正在升级 Claude · ${lbl}`);
+    }
     if (vm.state === 'running') {
       if (vm.headless_effective) return el('span', 'chip running', '运行中 · 无桌面后台（不可交互）');
       return el('span', 'chip running', vm.vnc_ready ? '运行中' : '运行中 · 桌面还在启动');
@@ -2380,7 +2522,16 @@
   }
 
   function passwordLine(vm) {
-    if (vm.state === 'unknown' || vm.state === 'orphaned' || vm.headless_effective) return null;
+    if (
+      vm.state === 'unknown'
+      || vm.state === 'orphaned'
+      || vm.headless_effective
+      || vm.maintenance_mode === 'upgrade-claude'
+      || vm.upgrade_recovery_required
+    ) {
+      if (revealedPasswords.has(vm.name)) hideRevealedPassword(vm.name);
+      return null;
+    }
     const shown = revealedPasswords.get(vm.name) || '';
     const line = el('p', 'debian-card-line debian-password-line');
     line.append(el('span', 'debian-line-label', '密码'));
@@ -2498,6 +2649,60 @@
     }, vm);
   }
 
+  function formatCompVer(label, comp) {
+    if (!comp || comp.status === 'skipped') return null;
+    if (comp.status === 'updated') {
+      if (comp.before && comp.after) return `${label} ${comp.before} → ${comp.after}`;
+      if (comp.after) return `${label} 已更新至 ${comp.after}`;
+      return `${label} 已更新`;
+    }
+    if (comp.status === 'already_latest') {
+      return comp.after ? `${label} ${comp.after}（最新）` : `${label} 已是最新`;
+    }
+    return `${label} 更新失败`;
+  }
+
+  function upgradeSummaryLine(vm) {
+    if (vm.upgrade_recovery_required || vm.maintenance_mode === 'upgrade-claude') return null;
+    const cu = vm.claude_upgrade;
+    if (!cu || cu.active || !cu.result_id) return null;
+    if (dismissedUpgradeResults.get(vm.name) === cu.result_id) return null;
+
+    let text = '';
+    let isWarn = false;
+    if (cu.overall_status === 'ok') {
+      const parts = [formatCompVer('桌面端', cu.desktop), formatCompVer('命令行', cu.cli)].filter(Boolean);
+      text = `Claude 升级完成：${parts.join(' · ')}`;
+    } else if (cu.overall_status === 'already_latest') {
+      const parts = [formatCompVer('桌面端', cu.desktop), formatCompVer('命令行', cu.cli)].filter(Boolean);
+      text = `Claude 已是最新版本：${parts.join(' · ')}`;
+    } else if (cu.overall_status === 'partial') {
+      const dPart = formatCompVer('桌面端', cu.desktop) || '桌面端已就绪';
+      text = `Claude 部分升级完成（${dPart}），命令行更新失败，可稍后单独重试命令行升级`;
+      isWarn = true;
+    } else {
+      isWarn = true;
+      const reason = (cu.error_code && Object.hasOwn(UPGRADE_ERROR_LABELS, cu.error_code))
+        ? UPGRADE_ERROR_LABELS[cu.error_code]
+        : '升级未完成';
+      const rbSuffix = cu.disk_outcome === 'rolled_back'
+        ? '，已自动回滚至升级前状态'
+        : (cu.disk_outcome === 'rollback_failed' || cu.disk_outcome === 'recovery_required'
+          ? '，磁盘恢复未完成，请按提示恢复'
+          : '');
+      text = `上次 Claude 升级失败（${reason}）${rbSuffix}`;
+    }
+
+    const line = el('p', `debian-card-line${isWarn ? ' is-warn' : ''} debian-upgrade-summary`);
+    line.setAttribute('role', 'status');
+    line.append(el('span', '', text));
+    line.append(btn('知道了', 'text-button', () => {
+      dismissedUpgradeResults.set(vm.name, cu.result_id);
+      render();
+    }, { key: vk(vm.name, 'upgrade-dismiss') }));
+    return line;
+  }
+
   function actionsFor(vm) {
     const row = el('div', 'debian-card-actions');
     const k = (a) => vk(vm.name, a);
@@ -2510,19 +2715,33 @@
     };
     const clipModeItem = { label: '剪贴板模式…', onClick: () => openClipboardModeModal(latestVM(vm)) };
     const preflightItem = { label: '运行前自检', onClick: () => handlePreflight(latestVM(vm)) };
+    const upgradeItem = { label: '升级 Claude…', onClick: () => handleUpgradeClaude(latestVM(vm)) };
     const inReservation = isStartingReservation(vm);
+    const forceBlocked = inReservation || (vm.maintenance_mode === 'upgrade-claude' && vm.can_force_stop === false);
     const forceItem = {
-      label: '强制停止',
+      label: vm.maintenance_mode === 'upgrade-claude' ? '中止并回滚' : '强制停止',
       danger: true,
-      disabled: inReservation,
-      title: inReservation ? '虚拟机刚发起启动，请等待几秒后再尝试强制停止' : '',
+      disabled: forceBlocked,
+      title: forceBlocked ? '当前阶段暂不可强制停止，请稍候' : '',
       onClick: () => handleForceStop(latestVM(vm)),
     };
 
-    if (vm.state === 'stopped') {
+    if (vm.upgrade_recovery_required) {
+      const m = vm.upgrade_recovery_mode || 'rollback_or_recover';
+      const label = m === 'cleanup_commit'
+        ? '清理升级临时备份'
+        : (m === 'cleanup_rollback' ? '清理残留备份' : '恢复升级前磁盘');
+      const cls = m === 'rollback_or_recover' ? 'button button-danger' : 'button button-primary';
+      row.append(btn(label, cls, () => handleRecoverUpgrade(latestVM(vm)), { disabled: dis, key: k('primary') }));
+      row.append(menuFor(vm, [preflightItem, { label: '导出故障清单', onClick: () => handleExportUserData(latestVM(vm)) }]));
+    } else if (vm.maintenance_mode === 'upgrade-claude') {
+      row.append(btn('正在升级 Claude…', 'button button-primary', () => {}, { disabled: true, key: k('primary') }));
+      row.append(menuFor(vm, [forceItem]));
+    } else if (vm.state === 'stopped') {
       row.append(btn('启动', 'button button-primary', () => handleStart(latestVM(vm)), { disabled: dis, key: k('primary') }));
       row.append(menuFor(vm, [
         { label: '无桌面后台启动（不可交互）…', onClick: () => handleStartHeadless(latestVM(vm)) },
+        upgradeItem,
         { label: vm.vpn_configured ? '更换代理节点' : '设置代理节点', onClick: () => openBindVPNModal(latestVM(vm)) },
         shareItem,
         clipItem,
@@ -2539,6 +2758,7 @@
         row.append(btn('关机', 'button button-secondary', () => handleShutdown(latestVM(vm)), { disabled: dis, key: k('shutdown') }));
       }
       row.append(menuFor(vm, [
+        upgradeItem,
         shareItem,
         clipItem,
         clipModeItem,
@@ -2570,8 +2790,17 @@
   // flows, VNC ports …) must not trigger a rebuild, or buttons get replaced under the pointer.
   function cardModel(vm) {
     const shares = Array.isArray(vm.shares) ? vm.shares : [];
+    const cu = vm.claude_upgrade || null;
     return JSON.stringify([
       vm.name, vm.state, Boolean(vm.vnc_ready), Boolean(vm.headless_effective), Boolean(vm.headless_ready), vm.cpu, vm.memory_gib, gib(vm.allocated_mib),
+      vm.maintenance_mode || null, Boolean(vm.upgrade_recovery_required), vm.upgrade_recovery_mode || null, vm.can_force_stop !== false,
+      cu ? [
+        Boolean(cu.active), cu.result_id || null, cu.phase || null, cu.overall_status || null, cu.disk_outcome || null,
+        cu.error_code || null,
+        cu.desktop ? [cu.desktop.status, cu.desktop.before, cu.desktop.after] : null,
+        cu.cli ? [cu.cli.status, cu.cli.before, cu.cli.after] : null,
+      ] : null,
+      dismissedUpgradeResults.get(vm.name) || null,
       Boolean(vm.vpn_configured), vm.network?.runtime_mode || null,
       vm.clipboard_enabled !== false, vm.clipboard_applicable !== false, vm.clipboard_effective ?? null, vm.clipboard_guest_enforced ?? null,
       vm.clipboard_mode ?? null, vm.clipboard_mode_effective ?? null, richWarnings.get(vm.name) || '',
@@ -2585,7 +2814,8 @@
   }
 
   function renderCard(vm) {
-    const card = el('article', `debian-card${(vm.state === 'unknown' || vm.state === 'orphaned') ? ' is-error' : ''}`);
+    const isErrCard = vm.state === 'unknown' || vm.state === 'orphaned' || (vm.upgrade_recovery_required && vm.upgrade_recovery_mode === 'rollback_or_recover');
+    const card = el('article', `debian-card${isErrCard ? ' is-error' : ''}`);
     card.id = `debian-card-${slug(vm.name)}`;
     card.setAttribute('aria-label', vm.name);
 
@@ -2599,6 +2829,8 @@
     card.append(el('p', 'debian-card-facts', `${vm.cpu} 核 · ${vm.memory_gib} GiB 内存 · 已用 ${gib(vm.allocated_mib)} · ${clipText}`));
     const rw = richWarningLine(vm);
     if (rw) card.append(rw);
+    const usl = upgradeSummaryLine(vm);
+    if (usl) card.append(usl);
     card.append(networkLine(vm));
     const pl = passwordLine(vm);
     if (pl) card.append(pl);
@@ -2608,7 +2840,21 @@
       card.append(el('p', 'debian-card-facts muted', '提示：本机 Xcode 命令行工具不可用，当前以旧版辅助引擎运行；运行 xcode-select --install 并重启此电脑后可启用新版磁盘缓存。'));
     }
 
-    if (vm.state === 'orphaned') {
+    if (vm.upgrade_recovery_required) {
+      const m = vm.upgrade_recovery_mode || 'rollback_or_recover';
+      const box = el('div', m === 'rollback_or_recover' ? 'debian-card-error' : 'debian-card-line is-warn');
+      if (m === 'cleanup_commit') {
+        box.append(el('span', '', '升级已提交完成，仅剩升级前临时备份待清理。点击下方「清理升级临时备份」后即可正常启动。'));
+      } else if (m === 'cleanup_rollback') {
+        box.append(el('span', '', '磁盘已恢复至升级前状态，仅剩残留临时快照待清理。点击下方「清理残留备份」即可正常启动。'));
+      } else {
+        box.append(
+          el('strong', '', '上次 Claude 原地升级未完成，磁盘恢复尚未确认，已锁定普通启动。'),
+          el('span', 'debian-card-error-next', '下一步：点击下方「恢复升级前磁盘」安全回滚或核验恢复点。'),
+        );
+      }
+      card.append(box);
+    } else if (vm.state === 'orphaned') {
       const box = el('div', 'debian-card-error');
       box.append(
         el('strong', '', '这台电脑的主控进程已退出，但还有残留进程占用运行锁。'),
@@ -2898,7 +3144,11 @@
     const focusKey = document.activeElement?.dataset?.dk || '';
     const openMenus = new Set([...document.querySelectorAll('details[open][data-dk]')].map((d) => d.dataset.dk));
 
-    const nSig = JSON.stringify([token, Boolean(lastData), vms.map((v) => [v.name, v.state, Boolean(v.vnc_ready), Boolean(v.headless_effective)])]);
+    const nSig = JSON.stringify([token, Boolean(lastData), vms.map((v) => [
+      v.name, v.state, Boolean(v.vnc_ready), Boolean(v.headless_effective),
+      v.maintenance_mode || null, Boolean(v.upgrade_recovery_required), v.upgrade_recovery_mode || null,
+      v.claude_upgrade?.phase || null,
+    ])]);
     if (force || nSig !== navSig) {
       navSig = nSig;
       renderSidebar(vms, token && Boolean(lastData));

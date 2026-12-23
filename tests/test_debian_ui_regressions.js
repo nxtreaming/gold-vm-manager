@@ -989,3 +989,173 @@ test('PLAN_011 G04: 升级前检查 drawer lists rollback target, warnings and o
   assert.equal(rb.hidden, false);
   assert.equal(h.requests.some((r) => r.url.endsWith('/api/debian/golden/rollback')), false);
 });
+
+// ---------- PLAN_013: In-place Claude upgrade UI regressions (T-14, T-25) ----------
+
+const P13_VM = {
+  id: 'linux-1',
+  vm_id: 'p13vm0001',
+  name: 'linux-1',
+  state: 'stopped',
+  cpu: 4,
+  memory_gib: 4,
+  disk_gib: 16,
+  allocated_mib: 2048,
+  vnc_port: 5911,
+  vnc_ready: false,
+  vpn_configured: true,
+  clipboard_mode: 'bidirectional',
+  clipboard_enabled: true,
+  clipboard_applicable: true,
+  shares: [],
+  network: { mode: 'protected', runtime_mode: null, protected: true },
+};
+
+test('PLAN_013: stopped VM offers 升级 Claude… modal, submits action=upgrade-claude with target, and guides when running or no VPN', async () => {
+  const stoppedVm = { ...P13_VM, name: 'old-vm', state: 'stopped', vpn_configured: true };
+  const h = wave2Harness([stoppedVm], async (url, opts) => {
+    if (url.endsWith('/api/debian/vms/old-vm/action')) {
+      return jsonResponse({ ok: true, maintenance_mode: 'upgrade-claude', target: opts.body.target, message: '已开始原地升级' }, 202);
+    }
+    return null;
+  });
+  await flushMicrotasks(12);
+  const upBtn = h.body.querySelectorAll('.debian-menu-item').find((b) => b.textContent === '升级 Claude…');
+  assert.ok(upBtn, 'stopped VM menu must offer 升级 Claude…');
+  upBtn.click();
+  await flushMicrotasks(12);
+  const modal = h.body.querySelector('.debian-modal');
+  assert.ok(modal);
+  assert.match(modal.textContent, /自动创建磁盘备份/);
+  const sel = modal.querySelector('select');
+  assert.ok(sel);
+  sel.value = 'desktop';
+  await modal.children[0].listeners.submit[0]({ preventDefault() {} });
+  await flushMicrotasks(24);
+  const post = h.requests.find((r) => r.url.endsWith('/api/debian/vms/old-vm/action'));
+  assert.ok(post);
+  assert.deepEqual(post.body, { action: 'upgrade-claude', target: 'desktop' });
+
+  // Running VM shows shutdown guidance instead of launching upgrade
+  const runVm = { ...P13_VM, name: 'run-vm', state: 'running', vpn_configured: true };
+  const hRun = wave2Harness([runVm]);
+  await flushMicrotasks(12);
+  const runUp = hRun.body.querySelectorAll('.debian-menu-item').find((b) => b.textContent === '升级 Claude…');
+  assert.ok(runUp);
+  runUp.click();
+  await flushMicrotasks(12);
+  const runModal = hRun.body.querySelector('.debian-modal');
+  assert.ok(runModal);
+  assert.match(runModal.textContent, /请先关闭/);
+  assert.match(runModal.textContent, /claude update/);
+
+  // No VPN VM prompts binding VPN
+  const noVpn = { ...P13_VM, name: 'novpn-vm', state: 'stopped', vpn_configured: false };
+  const hNoVpn = wave2Harness([noVpn]);
+  await flushMicrotasks(12);
+  hNoVpn.body.querySelectorAll('.debian-menu-item').find((b) => b.textContent === '升级 Claude…').click();
+  await flushMicrotasks(12);
+  assert.match(hNoVpn.body.querySelector('.debian-modal').textContent, /需先设置代理节点/);
+});
+
+test('PLAN_013: maintenance mode hides password, prioritizes phase chip over headless, and gates force-stop by can_force_stop', async () => {
+  const maintVm = {
+    ...P13_VM,
+    name: 'maint-vm',
+    state: 'running',
+    headless_effective: true,
+    maintenance_mode: 'upgrade-claude',
+    can_force_stop: false,
+    claude_upgrade: {
+      active: true, result_id: null, target: 'all', phase: 'upgrading_desktop',
+      overall_status: null, disk_outcome: null, desktop: null, cli: null, error_code: null,
+      backup_created: true, rolled_back: false,
+    },
+  };
+  const h = wave2Harness([maintVm]);
+  await flushMicrotasks(12);
+  const card = h.body.querySelector('#debian-card-maint-vm');
+  assert.ok(card);
+  assert.match(card.textContent, /正在升级 Claude · 更新桌面端/);
+  assert.doesNotMatch(card.textContent, /无桌面后台/);
+  assert.equal(card.querySelector('.debian-password-line'), null, 'password line must be hidden during maintenance');
+  const primary = card.querySelector('.button-primary');
+  assert.equal(primary.textContent, '正在升级 Claude…');
+  assert.equal(primary.disabled, true);
+  const abortBtn = card.querySelectorAll('.debian-menu-item').find((b) => b.textContent === '中止并回滚');
+  assert.ok(abortBtn);
+  assert.equal(abortBtn.disabled, true, 'force-stop must be disabled while can_force_stop is false');
+});
+
+test('PLAN_013 T-25: distinguishes cleanup_commit, cleanup_rollback, and rollback_or_recover buttons and copy', async () => {
+  const vms = [
+    {
+      ...P13_VM, name: 'vm-commit-clean', state: 'stopped',
+      upgrade_recovery_required: true, upgrade_recovery_mode: 'cleanup_commit',
+    },
+    {
+      ...P13_VM, name: 'vm-rb-clean', state: 'stopped',
+      upgrade_recovery_required: true, upgrade_recovery_mode: 'cleanup_rollback',
+    },
+    {
+      ...P13_VM, name: 'vm-need-rec', state: 'stopped',
+      upgrade_recovery_required: true, upgrade_recovery_mode: 'rollback_or_recover',
+    },
+  ];
+  const h = wave2Harness(vms, async (url) => {
+    if (url.includes('/action')) return jsonResponse({ ok: true, message: 'ok' }, 202);
+    return null;
+  });
+  await flushMicrotasks(12);
+
+  const cCommit = h.body.querySelector('#debian-card-vm-commit-clean');
+  assert.match(cCommit.textContent, /升级已提交完成/);
+  assert.equal(cCommit.querySelector('.button-primary').textContent, '清理升级临时备份');
+  assert.doesNotMatch(cCommit.textContent, /恢复升级前磁盘/);
+
+  const cRb = h.body.querySelector('#debian-card-vm-rb-clean');
+  assert.match(cRb.textContent, /磁盘已恢复至升级前状态/);
+  assert.equal(cRb.querySelector('.button-primary').textContent, '清理残留备份');
+  assert.doesNotMatch(cRb.textContent, /恢复升级前磁盘/);
+
+  const cRec = h.body.querySelector('#debian-card-vm-need-rec');
+  assert.match(cRec.textContent, /磁盘恢复尚未确认/);
+  assert.equal(cRec.querySelector('.button-danger').textContent, '恢复升级前磁盘');
+});
+
+test('PLAN_013: result banner shows honest rollback wording by disk_outcome and dismisses per result_id', async () => {
+  const vmOk = {
+    ...P13_VM, name: 'vm-done', state: 'stopped',
+    claude_upgrade: {
+      active: false, result_id: 'aaaa11112222', target: 'all', phase: 'done',
+      overall_status: 'ok', disk_outcome: 'committed',
+      desktop: { status: 'updated', before: '0.14.0', after: '1:0.15.2' },
+      cli: { status: 'already_latest', before: '2.1.45', after: '2.1.45' },
+      error_code: null, backup_created: true, rolled_back: false,
+    },
+  };
+  const vmFailNoRb = {
+    ...P13_VM, name: 'vm-fail-norb', state: 'stopped',
+    claude_upgrade: {
+      active: false, result_id: 'bbbb11112222', target: 'all', phase: 'failed',
+      overall_status: 'failed', disk_outcome: 'rollback_failed',
+      desktop: { status: 'failed', before: '0.14.0', after: null },
+      cli: { status: 'skipped', before: null, after: null },
+      error_code: 'rollback_failed', backup_created: true, rolled_back: false,
+    },
+  };
+  const h = wave2Harness([vmOk, vmFailNoRb]);
+  await flushMicrotasks(12);
+  const cOk = h.body.querySelector('#debian-card-vm-done');
+  assert.match(cOk.textContent, /Claude 升级完成：桌面端 0\.14\.0 → 1:0\.15\.2 · 命令行 2\.1\.45（最新）/);
+  const dismiss = cOk.querySelectorAll('button').find((b) => b.textContent === '知道了');
+  assert.ok(dismiss);
+  dismiss.click();
+  await flushMicrotasks(12);
+  assert.equal(h.body.querySelector('#debian-card-vm-done .debian-upgrade-summary'), null);
+
+  // rollback_failed must NEVER claim 已自动回滚!
+  const cFail = h.body.querySelector('#debian-card-vm-fail-norb');
+  assert.doesNotMatch(cFail.textContent, /已自动回滚/);
+  assert.match(cFail.textContent, /磁盘恢复未完成/);
+});

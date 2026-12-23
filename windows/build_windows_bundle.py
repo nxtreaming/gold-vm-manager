@@ -40,6 +40,7 @@ WINDOWS_PYTHON_FILES = (
     'debian_policy.py',
     'debian_artifacts.py',
     'debian_registry.py',
+    'debian_upgrade_tx.py',
     'debian_launcher.py',
     'debian_builder.py',
     'debian_engine.py',

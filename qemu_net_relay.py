@@ -354,6 +354,57 @@ class QmpClient:
         self._timeout = float(timeout)
         self._sock: socket.socket | None = None
         self._buf = bytearray()
+        self.saw_guest_shutdown: bool = False
+        self.events: list[dict] = []
+
+    def _record_event(self, msg: dict) -> None:
+        ev = msg.get('event')
+        if not isinstance(ev, str):
+            return
+        if len(self.events) < 64:
+            self.events.append(msg)
+        if ev == 'SHUTDOWN':
+            data = msg.get('data')
+            if isinstance(data, dict) and data.get('guest') is True:
+                self.saw_guest_shutdown = True
+
+    def drain_events(self, *, max_events: int = 32) -> None:
+        """Non-blocking drain of pending asynchronous QMP events (e.g. guest SHUTDOWN)."""
+        sock = self._sock
+        if sock is None:
+            return
+        prev_timeout = sock.gettimeout()
+        try:
+            sock.settimeout(0.0)
+            for _ in range(max_events):
+                while b'\n' not in self._buf:
+                    try:
+                        chunk = sock.recv(4096)
+                    except (BlockingIOError, TimeoutError):
+                        return
+                    except OSError:
+                        return
+                    if not chunk:
+                        return
+                    if len(self._buf) + len(chunk) > 1024 * 1024:
+                        return
+                    self._buf.extend(chunk)
+                nl = self._buf.find(b'\n')
+                line = bytes(self._buf[:nl]).decode('utf-8', errors='replace').strip()
+                del self._buf[:nl + 1]
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(obj, dict) and 'event' in obj:
+                    self._record_event(obj)
+        finally:
+            try:
+                sock.settimeout(prev_timeout)
+            except OSError:
+                pass
 
     def attach(self, sock: socket.socket) -> dict:
         """Attach an already-connected (e.g. peer-PID-verified) socket and complete QMP handshake."""
@@ -419,9 +470,12 @@ class QmpClient:
             payload['arguments'] = arguments
         raw = (json.dumps(payload, separators=(',', ':')) + '\r\n').encode('utf-8')
         self._sock.sendall(raw)
-        # Skip async QMP events until the command reply arrives.
+        # Record async QMP events while waiting for the command reply.
         for _ in range(32):
             msg = self._read_msg()
+            if 'event' in msg:
+                self._record_event(msg)
+                continue
             if 'return' in msg:
                 return msg
             if 'error' in msg:

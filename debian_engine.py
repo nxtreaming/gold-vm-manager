@@ -29,7 +29,9 @@ import bootstrap
 import clipboard_guard
 import debian_artifacts as artifacts
 import debian_builder
+import debian_launcher
 import debian_registry as dreg
+import debian_upgrade_tx as utx
 import diagnostics as diag
 import managed_registry as registry
 import platform_compat as pcompat
@@ -242,14 +244,45 @@ def _viewer_target_mode(status: dict | None, entry: dict | None) -> str:
 
 def _is_status_headless(status: dict | None, is_active: bool, operation: dict | None = None) -> bool:
     if not is_active:
+        if isinstance(operation, dict) and type(operation.get('headless')) is bool:
+            return bool(operation['headless'])
         return False
     if isinstance(status, dict):
+        if status.get('maintenance_mode') == 'upgrade-claude':
+            return True
         raw = status.get('headless')
         if type(raw) is bool:
             return raw
     if isinstance(operation, dict) and type(operation.get('headless')) is bool:
         return bool(operation['headless'])
     return False
+
+
+def _active_maintenance_mode(status: dict | None, is_active: bool, operation: dict | None = None) -> str | None:
+    if is_active and isinstance(status, dict) and status.get('maintenance_mode') == 'upgrade-claude':
+        return 'upgrade-claude'
+    if isinstance(operation, dict) and operation.get('maintenance_mode') == 'upgrade-claude':
+        return 'upgrade-claude'
+    return None
+
+
+def _compute_can_force_stop(
+    status: dict | None,
+    vm_state: str,
+    pid: int | None,
+    maintenance_mode: str | None,
+) -> bool:
+    if vm_state not in ('starting', 'running', 'stopping') or pid is None:
+        return False
+    if maintenance_mode == 'upgrade-claude':
+        if not isinstance(status, dict):
+            return False
+        if status.get('can_force_stop') is not True:
+            return False
+        if status.get('upgrade_phase') in ('preparing_backup', 'rolling_back', 'cleanup_pending', 'recovery_required'):
+            return False
+        return True
+    return True
 
 
 def _wipe_vnc_pass_file(path: Path) -> None:
@@ -1318,6 +1351,7 @@ class DebianController:
                     last_err = '虚拟机运行锁或进程状态异常，已锁定删除与修改操作，请先核查进程'
 
                 op = self.operations.get(name)
+                maint_mode = _active_maintenance_mode(status, is_active, op)
                 headless_eff = _is_status_headless(status, is_active, op)
                 clipboard_applicable = not headless_eff
                 clip_mode_cfg = dreg.resolve_clipboard_mode(entry)
@@ -1330,6 +1364,78 @@ class DebianController:
                 clip_guest_enforced = (
                     raw_enforced if (is_active and clipboard_applicable and type(raw_enforced) is bool) else None
                 )
+                vdir = dreg.vm_dir(self.state_dir, vm_id)
+                tx_exists, tx_doc, tx_corrupt = utx.inspect_transaction(vdir)
+                upgrade_recovery_req = bool((not is_active) and (maint_mode is None) and (tx_exists or tx_corrupt))
+                upgrade_recovery_mode = utx.recovery_mode_for_tx(tx_doc, tx_corrupt) if upgrade_recovery_req else None
+                _, _, live_pid = (vm_state, status, status.get('launcher_pid')) if is_active else (vm_state, status, None)
+                if type(live_pid) is not int or live_pid <= 1:
+                    live_pid = None
+                can_force_stop = _compute_can_force_stop(status, vm_state, live_pid, maint_mode)
+
+                claude_upgrade: dict | None = None
+                if maint_mode == 'upgrade-claude':
+                    phase = status.get('upgrade_phase')
+                    if type(phase) is not str or phase not in utx.ALL_PHASES:
+                        phase = 'preparing_backup'
+                    tgt = status.get('upgrade_target')
+                    if type(tgt) is not str or tgt not in utx.VALID_TARGETS:
+                        tgt = (op.get('upgrade_target') if isinstance(op, dict) else None) or 'all'
+                    claude_upgrade = {
+                        'active': True,
+                        'result_id': None,
+                        'target': tgt,
+                        'phase': phase,
+                        'overall_status': None,
+                        'disk_outcome': None,
+                        'desktop': None,
+                        'cli': None,
+                        'error_code': None,
+                        'backup_created': bool(tx_doc and tx_doc.get('state') not in ('preparing_backup',)),
+                        'rolled_back': False,
+                        'started_at': (tx_doc.get('started_at') if tx_doc else None) or (op.get('started_at') if isinstance(op, dict) else None),
+                        'finished_at': None,
+                    }
+                elif upgrade_recovery_req:
+                    claude_upgrade = {
+                        'active': False,
+                        'result_id': tx_doc.get('result_id') if tx_doc else None,
+                        'target': tx_doc.get('target') if tx_doc else 'all',
+                        'phase': 'cleanup_pending' if upgrade_recovery_mode in ('cleanup_commit', 'cleanup_rollback') else 'recovery_required',
+                        'overall_status': 'failed' if upgrade_recovery_mode != 'cleanup_commit' else (
+                            (tx_doc.get('pending_summary') or {}).get('overall_status') if tx_doc else 'ok'
+                        ),
+                        'disk_outcome': (
+                            'committed' if upgrade_recovery_mode == 'cleanup_commit'
+                            else ('rolled_back' if upgrade_recovery_mode == 'cleanup_rollback' else 'recovery_required')
+                        ),
+                        'desktop': (tx_doc.get('pending_summary') or {}).get('desktop') if tx_doc else None,
+                        'cli': (tx_doc.get('pending_summary') or {}).get('cli') if tx_doc else None,
+                        'error_code': (tx_doc.get('last_error') if tx_doc else None) or 'recovery_required',
+                        'backup_created': bool(tx_doc and (tx_doc.get('backup_inode') is not None or tx_doc.get('snapshot_id') is not None)),
+                        'rolled_back': upgrade_recovery_mode == 'cleanup_rollback',
+                        'started_at': tx_doc.get('started_at') if tx_doc else None,
+                        'finished_at': tx_doc.get('updated_at') if tx_doc else None,
+                    }
+                else:
+                    last_sum = utx.read_last_summary(vdir)
+                    if last_sum is not None:
+                        claude_upgrade = {
+                            'active': False,
+                            'result_id': last_sum['result_id'],
+                            'target': last_sum['target'],
+                            'phase': 'done' if last_sum['overall_status'] in ('ok', 'already_latest', 'partial') else 'failed',
+                            'overall_status': last_sum['overall_status'],
+                            'disk_outcome': last_sum['disk_outcome'],
+                            'desktop': last_sum['desktop'],
+                            'cli': last_sum['cli'],
+                            'error_code': last_sum['error_code'],
+                            'backup_created': last_sum['backup_created'],
+                            'rolled_back': last_sum['rolled_back'],
+                            'started_at': last_sum['started_at'],
+                            'finished_at': last_sum['finished_at'],
+                        }
+
                 vms.append({
                     'id': name,
                     'vm_id': vm_id,
@@ -1337,6 +1443,11 @@ class DebianController:
                     'engine': entry.get('engine', artifacts.active_engine_name()),
                     'os': entry.get('os', artifacts.active_guest_os()),
                     'state': vm_state,
+                    'maintenance_mode': maint_mode,
+                    'upgrade_recovery_required': upgrade_recovery_req,
+                    'upgrade_recovery_mode': upgrade_recovery_mode,
+                    'can_force_stop': can_force_stop,
+                    'claude_upgrade': claude_upgrade,
                     'headless_effective': headless_eff,
                     'headless_ready': bool(vm_state == 'running' and headless_eff and status.get('headless_ready')),
                     'cpu': entry['cpus'],
@@ -1835,6 +1946,46 @@ class DebianController:
         self._emit(name, 'create', f'已秒级克隆新建 Debian 13 虚拟机（{cpus} vCPU / {memory_gib} GiB）')
         return {'ok': True, 'vm': created}
 
+    def _guard_maintenance_and_recovery(
+        self,
+        vm_id: str,
+        vm_state: str,
+        status: dict | None,
+        pid: int | None,
+        op: dict | None,
+        *,
+        route: str,
+    ) -> None:
+        """Unified maintenance & transaction recovery gate across ALL mutating routes (PLAN_013 §5.1).
+
+        Fixed precedence:
+        1. Active maintenance / maintenance reservation
+        2. No active instance + unresolved claude-upgrade-transaction.json
+        3. Caller continues with normal state & capability gates
+        """
+        is_active = vm_state in ('starting', 'running', 'stopping')
+        maint_mode = _active_maintenance_mode(status, is_active, op)
+        if maint_mode == 'upgrade-claude':
+            if route in ('start', 'upgrade-claude'):
+                raise DebianControllerError('此虚拟机正在升级 Claude，请等待完成', 'upgrade_in_progress', 409)
+            if route == 'force-stop':
+                if not _compute_can_force_stop(status, vm_state, pid, maint_mode):
+                    raise DebianControllerError('当前阶段暂不可强制停止，请稍候', 'force_stop_unavailable', 409)
+                return
+            raise DebianControllerError('此虚拟机正在执行 Claude 原地升级，暂不可执行此操作', 'maintenance_mode_active', 409)
+
+        if not is_active:
+            vdir = dreg.vm_dir(self.state_dir, vm_id)
+            tx_exists, _tx_doc, tx_corrupt = utx.inspect_transaction(vdir)
+            if tx_exists or tx_corrupt:
+                if route in ('recover-upgrade',) or (route == 'recover' and vm_state == 'orphaned'):
+                    return
+                raise DebianControllerError(
+                    '检测到上次 Claude 升级未完成，请先执行恢复操作',
+                    'recovery_required',
+                    409,
+                )
+
     def bind_vpn(self, name: str, payload: dict) -> dict:
         if (type(payload) is not dict
                 or not {'vpn_configuration_id'} <= set(payload) <= {'vpn_configuration_id', 'acknowledge_normalization',
@@ -1848,22 +1999,33 @@ class DebianController:
 
         with self.lock:
             entry = self._require_entry(name)
-            if name in self.operations:
+            vm_id = entry['vm_id']
+            cur_op = self.operations.get(name)
+            vm_state, status, pid = self._live_state(vm_id)
+            self._guard_maintenance_and_recovery(vm_id, vm_state, status, pid, cur_op, route='bind-vpn')
+            if cur_op is not None:
                 raise DebianControllerError('此 VM 正在执行操作，请稍后再绑定 VPN', 'busy', 409)
-            vm_state, _, _ = self._live_state(entry['vm_id'])
             if vm_state != 'stopped':
                 raise DebianControllerError('修改独立 VPN 节点前请先确保虚拟机已完全关机', 'wrong_state', 409)
             self.operations[name] = {'action': 'bind-vpn', 'started_at': _now_iso()}
 
         try:
+            vdir = dreg.vm_dir(self.state_dir, vm_id)
             try:
-                res = dreg.bind_debian_vpn(
-                    self.state_dir,
-                    name,
-                    payload['vpn_configuration_id'],
-                    acknowledge_normalization=ack_norm,
-                    acknowledge_insecure_tls=ack_insecure,
-                )
+                with pcompat.control_lock(vdir, timeout=3.0):
+                    st_now, _ = self._status_file(vm_id)
+                    self._guard_maintenance_and_recovery(vm_id, 'stopped', st_now, None, None, route='bind-vpn')
+                    if dreg.is_vm_run_locked(vdir):
+                        raise DebianControllerError('修改独立 VPN 节点前请先确保虚拟机已完全关机', 'wrong_state', 409)
+                    res = dreg.bind_debian_vpn(
+                        self.state_dir,
+                        name,
+                        payload['vpn_configuration_id'],
+                        acknowledge_normalization=ack_norm,
+                        acknowledge_insecure_tls=ack_insecure,
+                    )
+            except TimeoutError:
+                raise DebianControllerError('此 VM 正在执行操作，请稍后再绑定 VPN', 'busy', 409) from None
             except dreg.DebianRegistryError as exc:
                 raise DebianControllerError(str(exc), exc.code, exc.status) from None
         finally:
@@ -1878,21 +2040,31 @@ class DebianController:
             raise DebianControllerError('共享目录请求格式错误')
         with self.lock:
             entry = self._require_entry(name)
-            if name in self.operations:
+            vm_id = entry['vm_id']
+            cur_op = self.operations.get(name)
+            vm_state, status, pid = self._live_state(vm_id)
+            self._guard_maintenance_and_recovery(vm_id, vm_state, status, pid, cur_op, route='save-shares')
+            if cur_op is not None:
                 raise DebianControllerError('此 VM 正在执行操作，请稍后保存', 'busy', 409)
             self.operations[name] = {'action': 'save-shares', 'started_at': _now_iso()}
 
         try:
+            vdir = dreg.vm_dir(self.state_dir, vm_id)
             try:
-                shares = dreg.save_debian_shares(
-                    self.state_dir,
-                    name,
-                    payload.get('shares'),
-                    acknowledge_write=payload.get('acknowledge_write') is True,
-                )
+                with pcompat.control_lock(vdir, timeout=3.0):
+                    cur_state, cur_st, cur_pid = self._live_state(vm_id)
+                    self._guard_maintenance_and_recovery(vm_id, cur_state, cur_st, cur_pid, None, route='save-shares')
+                    shares = dreg.save_debian_shares(
+                        self.state_dir,
+                        name,
+                        payload.get('shares'),
+                        acknowledge_write=payload.get('acknowledge_write') is True,
+                    )
+            except TimeoutError:
+                raise DebianControllerError('此 VM 正在执行操作，请稍后保存', 'busy', 409) from None
             except dreg.DebianRegistryError as exc:
                 raise DebianControllerError(str(exc), exc.code, exc.status) from None
-            vm_state, _, _ = self._live_state(entry['vm_id'])
+            vm_state, _, _ = self._live_state(vm_id)
         finally:
             with self.lock:
                 self.operations.pop(name, None)
@@ -1920,7 +2092,11 @@ class DebianController:
             raise bad_request
         with self.lock:
             entry = self._require_entry(name)
-            if name in self.operations:
+            vm_id = entry['vm_id']
+            cur_op = self.operations.get(name)
+            vm_state, status, pid = self._live_state(vm_id)
+            self._guard_maintenance_and_recovery(vm_id, vm_state, status, pid, cur_op, route='set-clipboard')
+            if cur_op is not None:
                 raise DebianControllerError('此 VM 正在执行操作，请稍后再修改剪贴板设置', 'busy', 409)
             self.operations[name] = {'action': 'clipboard', 'started_at': _now_iso()}
         previous_mode = dreg.resolve_clipboard_mode(entry)
@@ -1930,8 +2106,14 @@ class DebianController:
                 kwargs['enabled'] = enabled
             if mode is not None:
                 kwargs['mode'] = mode
+            vdir = dreg.vm_dir(self.state_dir, vm_id)
             try:
-                updated = dreg.set_debian_clipboard(self.state_dir, name, **kwargs)
+                with pcompat.control_lock(vdir, timeout=3.0):
+                    cur_state, cur_st, cur_pid = self._live_state(vm_id)
+                    self._guard_maintenance_and_recovery(vm_id, cur_state, cur_st, cur_pid, None, route='set-clipboard')
+                    updated = dreg.set_debian_clipboard(self.state_dir, name, **kwargs)
+            except TimeoutError:
+                raise DebianControllerError('此 VM 正在执行操作，请稍后再修改剪贴板设置', 'busy', 409) from None
             except dreg.DebianRegistryError as exc:
                 raise DebianControllerError(str(exc), exc.code, exc.status) from None
             vm_state, status, _ = self._live_state(entry['vm_id'])
@@ -2011,9 +2193,12 @@ class DebianController:
             raise DebianControllerError('删除请求格式错误')
         with self.lock:
             entry = self._require_entry(name)
-            if name in self.operations:
+            vm_id = entry['vm_id']
+            cur_op = self.operations.get(name)
+            vm_state, status, pid = self._live_state(vm_id)
+            self._guard_maintenance_and_recovery(vm_id, vm_state, status, pid, cur_op, route='delete')
+            if cur_op is not None:
                 raise DebianControllerError('此 VM 正在执行操作，请稍后再删除', 'busy', 409)
-            vm_state, _, _ = self._live_state(entry['vm_id'])
             if vm_state != 'stopped':
                 raise DebianControllerError(
                     '删除前请先正常关机；运行中、关机中、孤儿或状态异常的 VM 禁止删除',
@@ -2023,13 +2208,21 @@ class DebianController:
             self.operations[name] = {'action': 'delete', 'started_at': _now_iso()}
 
         try:
+            vdir = dreg.vm_dir(self.state_dir, vm_id)
             try:
+                with pcompat.control_lock(vdir, timeout=3.0):
+                    st_now, _ = self._status_file(vm_id)
+                    self._guard_maintenance_and_recovery(vm_id, 'stopped', st_now, None, None, route='delete')
+                    if dreg.is_vm_run_locked(vdir):
+                        raise DebianControllerError('删除前请先正常关机；运行中、关机中、孤儿或状态异常的 VM 禁止删除', 'wrong_state', 409)
                 res = dreg.delete_debian_vm(
                     self.state_dir,
                     name,
                     confirm_name=payload['confirm_name'],
                     acknowledge_erase=payload['acknowledge_erase'],
                 )
+            except TimeoutError:
+                raise DebianControllerError('此 VM 正在执行操作，请稍后再删除', 'busy', 409) from None
             except dreg.DebianRegistryError as exc:
                 raise DebianControllerError(str(exc), exc.code, exc.status) from None
             with self.lock:
@@ -2702,14 +2895,42 @@ class DebianController:
             except (ValueError, OSError):
                 pass
 
+        tx_exists, _tx_doc, tx_corrupt = utx.inspect_transaction(vdir)
+        if tx_exists or tx_corrupt:
+            return {
+                'ok': True,
+                'upgrade_recovery_required': True,
+                'message': '已安全回收孤儿虚拟机进程；检测到未完成的 Claude 升级事务，请点击「恢复升级前磁盘」或清理备份',
+            }
         return {'ok': True, 'message': '已安全回收孤儿虚拟机进程并清理临时运行目录'}
 
     def action(self, name: str, payload: dict) -> dict:
-        if type(payload) is not dict or set(payload) - {'action', 'confirm_name', 'network_mode', 'headless', 'check_rich_clipboard'}:
+        if type(payload) is not dict or set(payload) - {
+            'action', 'confirm_name', 'network_mode', 'headless', 'check_rich_clipboard', 'target',
+        }:
             raise DebianControllerError('操作请求格式错误')
         act = payload.get('action')
-        if act not in ('start', 'shutdown', 'force-stop', 'recover', 'open-vnc', 'copy-vnc-password', 'reveal-vnc-password'):
+        if act not in (
+            'start', 'shutdown', 'force-stop', 'recover',
+            'open-vnc', 'copy-vnc-password', 'reveal-vnc-password',
+            'upgrade-claude', 'recover-upgrade',
+        ):
             raise DebianControllerError('不支持此 Debian VM 操作')
+        if act == 'upgrade-claude':
+            if set(payload) - {'action', 'target'}:
+                raise DebianControllerError('升级 Claude 请求仅允许传入 action 与可选 target 参数')
+            if 'target' in payload:
+                req_target = payload.get('target')
+                if type(req_target) is not str or req_target not in utx.VALID_TARGETS:
+                    raise DebianControllerError('target 参数必须为 all、desktop 或 cli')
+            else:
+                req_target = 'all'
+        else:
+            if 'target' in payload:
+                raise DebianControllerError('仅 upgrade-claude 操作支持 target 参数')
+            req_target = 'all'
+        if act == 'recover-upgrade' and set(payload) != {'action'}:
+            raise DebianControllerError('recover-upgrade 请求不接受额外参数')
         if 'headless' in payload:
             if act != 'start':
                 raise DebianControllerError('仅启动操作支持 headless 参数')
@@ -2730,18 +2951,27 @@ class DebianController:
 
         emit_args: tuple[str, str, str] | None = None
         result: dict | None = None
+        run_instance_id = secrets.token_hex(8)
 
         with self.lock:
             entry = self._require_entry(name)
             vm_id = entry['vm_id']
             cur_op = self.operations.get(name)
+            vm_state, status, pid = self._live_state(vm_id)
             if cur_op is not None:
+                if cur_op.get('maintenance_mode') == 'upgrade-claude':
+                    if act in ('start', 'upgrade-claude'):
+                        raise DebianControllerError('此虚拟机正在升级 Claude，请等待完成', 'upgrade_in_progress', 409)
+                    if act == 'force-stop':
+                        raise DebianControllerError('当前阶段暂不可强制停止，请稍候', 'force_stop_unavailable', 409)
+                    raise DebianControllerError('此虚拟机正在执行 Claude 原地升级，暂不可执行此操作', 'maintenance_mode_active', 409)
                 if act in ('open-vnc', 'copy-vnc-password', 'reveal-vnc-password') and cur_op.get('headless'):
                     raise DebianControllerError('此虚拟机当前以无桌面后台模式运行，未启动图形桌面', 'headless_mode_no_desktop', 409)
                 if act == 'open-vnc' and cur_op.get('action') == 'open-vnc':
                     return {'ok': True, 'viewer': 'tigervnc', 'reused': True, 'message': '桌面窗口正在打开，请稍候'}
                 raise DebianControllerError('此 VM 正在执行操作', 'busy', 409)
-            vm_state, status, pid = self._live_state(vm_id)
+
+            self._guard_maintenance_and_recovery(vm_id, vm_state, status, pid, cur_op, route=act)
 
             if act == 'start':
                 if vm_state in ('starting', 'running', 'stopping'):
@@ -2759,10 +2989,41 @@ class DebianController:
                     raise DebianControllerError('不支持的网络模式（仅支持 protected 或 offline）')
                 if mode == 'protected' and not entry.get('vpn_configured'):
                     raise DebianControllerError('请先为此虚拟机绑定独立 VPN 节点，或选择离线沙箱模式启动', 'vpn_required', 409)
-                self.operations[name] = {'action': 'start', 'headless': requested_headless, 'started_at': _now_iso()}
+                self.operations[name] = {
+                    'action': 'start',
+                    'headless': requested_headless,
+                    'run_instance_id': run_instance_id,
+                    'started_at': _now_iso(),
+                }
                 start_mode = mode
                 start_headless = requested_headless
                 vnc_port = int(entry['vnc_port'])
+            elif act == 'upgrade-claude':
+                if vm_state == 'orphaned':
+                    raise DebianControllerError('检测到残留孤儿引擎进程，请先执行安全回收再升级', 'orphaned_state', 409)
+                if vm_state == 'unknown':
+                    raise DebianControllerError('虚拟机状态异常或存在未释放运行锁，暂不可升级', 'unknown_state', 409)
+                if vm_state != 'stopped':
+                    raise DebianControllerError('升级 Claude 前请先关闭此虚拟机', 'wrong_state', 409)
+                if not entry.get('vpn_configured'):
+                    raise DebianControllerError('请先为此虚拟机绑定代理节点，再执行原地升级', 'vpn_required', 409)
+                self.operations[name] = {
+                    'action': 'upgrade-claude',
+                    'maintenance_mode': 'upgrade-claude',
+                    'headless': True,
+                    'upgrade_target': req_target,
+                    'run_instance_id': run_instance_id,
+                    'started_at': _now_iso(),
+                }
+                vnc_port = int(entry['vnc_port'])
+            elif act == 'recover-upgrade':
+                if vm_state != 'stopped':
+                    raise DebianControllerError('恢复升级事务前请先确认虚拟机未在运行', 'wrong_state', 409)
+                vdir = dreg.vm_dir(self.state_dir, vm_id)
+                tx_exists, _tx_doc, tx_corrupt = utx.inspect_transaction(vdir)
+                if not tx_exists and not tx_corrupt:
+                    raise DebianControllerError('当前虚拟机没有待恢复的升级事务', 'wrong_state', 409)
+                self.operations[name] = {'action': 'recover-upgrade', 'started_at': _now_iso()}
             elif act == 'recover' or (act == 'force-stop' and vm_state == 'orphaned'):
                 if vm_state != 'orphaned':
                     raise DebianControllerError('当前 VM 未处于可安全回收的孤儿进程状态', 'wrong_state', 409)
@@ -2858,6 +3119,7 @@ class DebianController:
                     clipboard_enabled=clip_mode != 'off',
                     clipboard_mode=clip_mode,
                     headless=start_headless,
+                    run_instance_id=run_instance_id,
                 )
                 if start_headless:
                     msg = ('正在以无桌面后台模式启动 Debian 13 虚拟机（独立 Mihomo + 零入站端口）'
@@ -2869,6 +3131,80 @@ class DebianController:
                            else '正在以纯离线沙箱模式启动 Debian 13 虚拟机（无外网出口）')
                 emit_args = (name, 'start', msg)
                 result = {'ok': True, 'message': msg, 'network_mode': start_mode, 'headless': start_headless}
+            elif act == 'upgrade-claude':
+                gstatus = artifacts.golden_status(self.state_dir, source_dir=self.source_dir)
+                if pcompat.IS_WINDOWS:
+                    if not pcompat.windows_tcg_dev_enabled() and not gstatus.get('whpx_available'):
+                        raise DebianControllerError('Windows 虚拟机监控程序平台（WHPX）未启用，无法启动升级', 'whpx_unavailable', 409)
+                    if not gstatus.get('qemu_ready'):
+                        raise DebianControllerError('缺少 QEMU / qemu-img 组件，请先检查运行环境', 'qemu_missing', 409)
+                if not gstatus.get('gvproxy_ready'):
+                    raise DebianControllerError('缺少经 Red Hat 签名的 gvproxy 网络后端，请先点击「准备引擎与 Mihomo」', 'gvproxy_missing', 409)
+                if not gstatus.get('mihomo_ready'):
+                    raise DebianControllerError('缺少已校验的 Linux Mihomo 核心，请先在准备工具中下载校验', 'mihomo_missing', 409)
+
+                self._spawn_launcher(
+                    name,
+                    vm_id,
+                    'protected',
+                    vnc_port,
+                    clipboard_enabled=False,
+                    clipboard_mode='off',
+                    headless=True,
+                    upgrade_claude_target=req_target,
+                    run_instance_id=run_instance_id,
+                )
+                msg = '已开始原地升级此虚拟机的 Claude，完成后会自动关机'
+                emit_args = (name, 'upgrade-claude', f'已启动受控维护模式原地升级 Claude（目标：{req_target}）')
+                result = {'ok': True, 'maintenance_mode': 'upgrade-claude', 'target': req_target, 'message': msg}
+            elif act == 'recover-upgrade':
+                vdir = dreg.vm_dir(self.state_dir, vm_id)
+                try:
+                    with pcompat.control_lock(vdir, timeout=3.0):
+                        cur_state, cur_st, cur_pid = self._live_state(vm_id)
+                        if cur_state != 'stopped':
+                            raise DebianControllerError('虚拟机仍在运行或过渡中，暂不可恢复升级事务', 'wrong_state', 409)
+                        run_lock_fd = debian_launcher._acquire_run_lock(vdir / 'run.lock', max_attempts=3, retry_delay=0.05)
+                        if run_lock_fd is None:
+                            raise DebianControllerError('虚拟机运行锁被占用，暂不可恢复升级事务', 'busy', 409)
+                        try:
+                            cfg = registry.read_private(vdir / 'config.json')
+                            if not isinstance(cfg, dict) or cfg.get('vm_id') != vm_id:
+                                raise DebianControllerError('虚拟机配置异常，无法恢复升级事务', 'recovery_required', 409)
+                            disk_path = dreg.vm_disk_path(self.state_dir, vm_id, cfg)
+                            qimg_bin = (
+                                artifacts.locate_qemu_img_binary(self.state_dir, source_dir=self.source_dir)
+                                if pcompat.IS_WINDOWS else None
+                            )
+                            backing_gen = str(cfg['backing_generation']) if cfg.get('backing_generation') else None
+
+                            def _verify_chain_rec() -> object:
+                                assert qimg_bin is not None
+                                return debian_launcher._verify_vm_qcow2_backing_chain(
+                                    disk_path,
+                                    qemu_img_bin=qimg_bin,
+                                    state_dir=self.state_dir,
+                                    expected_backing_generation=backing_gen,
+                                )
+
+                            result = utx.recover_transaction(
+                                vdir=vdir,
+                                disk_path=disk_path,
+                                qemu_img_bin=qimg_bin,
+                                verify_backing_chain_fn=_verify_chain_rec if (pcompat.IS_WINDOWS and qimg_bin is not None) else None,
+                                is_windows=pcompat.IS_WINDOWS,
+                            )
+                        finally:
+                            try:
+                                pcompat.unlock_fd(run_lock_fd)
+                            except OSError:
+                                pass
+                            os.close(run_lock_fd)
+                except TimeoutError:
+                    raise DebianControllerError('获取虚拟机控制锁超时，请稍后重试', 'busy', 409) from None
+                except utx.UpgradeTxError as exc:
+                    raise DebianControllerError(str(exc), exc.code, exc.status) from None
+                emit_args = (name, 'recover-upgrade', result.get('message', '已完成 Claude 升级事务恢复'))
             elif act == 'recover' or (act == 'force-stop' and vm_state == 'orphaned'):
                 result = self._recover_orphaned(vm_id, status)
                 self._terminate_tracked_viewers(name)
@@ -3011,8 +3347,19 @@ class DebianController:
         clipboard_enabled: bool = True,
         clipboard_mode: str | None = None,
         headless: bool = False,
+        upgrade_claude_target: str | None = None,
+        run_instance_id: str | None = None,
     ) -> None:
-        if clipboard_mode is None:
+        is_upgrade = upgrade_claude_target is not None
+        if is_upgrade:
+            if upgrade_claude_target not in utx.VALID_TARGETS:
+                raise DebianControllerError('target 参数必须为 all、desktop 或 cli', 'invalid_target', 400)
+            if network_mode != 'protected':
+                raise DebianControllerError('升级维护模式仅支持 protected 代理网络', 'vpn_required', 409)
+            headless = True
+            desired_mode = 'off'
+            clipboard_enabled = False
+        elif clipboard_mode is None:
             desired_mode = 'bidirectional' if clipboard_enabled else 'off'
         elif clipboard_mode in dreg.CLIPBOARD_MODES:
             desired_mode = clipboard_mode
@@ -3020,7 +3367,7 @@ class DebianController:
             raise DebianControllerError('剪贴板模式无效', 'invalid_clipboard_setting', 400)
         clipboard_enabled = desired_mode != 'off'
         vdir = dreg.vm_dir(self.state_dir, vm_id)
-        # Validate launcher and prepare log file BEFORE writing starting reservation!
+        # Validate launcher and prepare log file BEFORE acquiring control.lock or writing reservation!
         launcher = registry.safe_path(self.source_dir / 'debian_launcher.py', must_exist=True)
         logs_dir = self.state_dir / 'logs'
         registry.private_dir(logs_dir)
@@ -3032,15 +3379,21 @@ class DebianController:
             launcher_source = launcher.read_text(encoding='utf-8', errors='ignore')
         except OSError:
             launcher_source = ''
-        if headless and not _launcher_supports_capability(launcher_source, 'headless'):
+        if is_upgrade and not _launcher_supports_capability(launcher_source, 'upgrade-claude'):
+            raise DebianControllerError('当前内置启动器版本过旧，不支持旧机原地升级 Claude，请重启或更新应用后再试', 'launcher_outdated', 409)
+        if headless and not is_upgrade and not _launcher_supports_capability(launcher_source, 'headless'):
             raise DebianControllerError('当前内置启动器版本不支持无桌面后台运行模式', 'launcher_outdated', 409)
         supports_mode_flag = _launcher_supports_capability(launcher_source, 'clipboard-mode')
         supports_no_clip_flag = '--no-clipboard' in launcher_source
-        # N2 argument table. Headless: clipboard does not apply, legacy behaviour unchanged.
+        supports_run_id = '--run-instance-id' in launcher_source
+        # Independent argument builder for maintenance mode; desktop/headless keep N2 argument table.
         clip_args: list[str] = []
         reserved_mode: str | None
         reserved_enabled: bool | None
-        if headless:
+        if is_upgrade:
+            reserved_mode = None
+            reserved_enabled = None
+        elif headless:
             if not clipboard_enabled and supports_no_clip_flag:
                 clip_args = ['--no-clipboard']
             reserved_mode = None
@@ -3070,6 +3423,8 @@ class DebianController:
             # Default-on omits the flag for backward compatibility with older launcher copies.
             reserved_mode = 'bidirectional'
             reserved_enabled = True
+
+        rid = run_instance_id or secrets.token_hex(8)
         status_reservation = {
             'version': 1,
             'vm_id': vm_id,
@@ -3077,6 +3432,11 @@ class DebianController:
             'network_mode': network_mode,
             'network_protected': True,
             'headless': bool(headless),
+            'maintenance_mode': 'upgrade-claude' if is_upgrade else None,
+            'upgrade_target': upgrade_claude_target,
+            'upgrade_phase': 'preparing_backup' if is_upgrade else None,
+            'can_force_stop': False,
+            'run_instance_id': rid,
             'clipboard_mode': reserved_mode,
             'clipboard_enabled': reserved_enabled,
             'launcher_pid': None,
@@ -3096,35 +3456,62 @@ class DebianController:
             '--vm-id', vm_id,
             '--network-mode', network_mode,
         ]
-        if headless:
-            argv.append('--headless')
-        argv.extend(clip_args)
+        if is_upgrade:
+            assert upgrade_claude_target is not None
+            argv.extend(['--upgrade-claude', upgrade_claude_target, '--headless', '--clipboard-mode', 'off'])
+        else:
+            if headless:
+                argv.append('--headless')
+            argv.extend(clip_args)
+        if supports_run_id:
+            argv.extend(['--run-instance-id', rid])
+
+        # Hold cross-process control.lock across re-check + status_reservation write + Popen (P1-11 / T-23).
         try:
-            with logfile.open('x', encoding='utf-8') as log:
-                pcompat.harden_private_path(logfile, is_dir=False)
-                # Write starting reservation right before Popen so _live_state never reports stopped during startup window!
-                registry.write_private(vdir / 'status.json', status_reservation)
-                proc = subprocess.Popen(
-                    argv,
-                    stdin=subprocess.DEVNULL,
-                    stdout=log,
-                    stderr=subprocess.STDOUT,
-                    env=env,
-                    cwd=str(self.source_dir),
-                    **pcompat.popen_detached_kwargs(),
-                )
-            _reap_process(proc)
-        except OSError as exc:
-            try:
-                registry.write_private(vdir / 'status.json', {
-                    **status_reservation,
-                    'state': 'failed',
-                    'error_type': type(exc).__name__,
-                    'ended_unix': time.time(),
-                })
-            except (ValueError, OSError):
-                pass
-            raise DebianControllerError('无法启动 Debian 虚拟机进程', 'spawn_failed', 500) from None
+            with pcompat.control_lock(vdir, timeout=3.0):
+                if dreg.is_vm_run_locked(vdir):
+                    raise DebianControllerError('此 VM 已在运行中', 'busy', 409)
+                tx_exists, _tx_doc, tx_corrupt = utx.inspect_transaction(vdir)
+                if tx_exists or tx_corrupt:
+                    raise DebianControllerError('检测到上次 Claude 升级未完成，请先执行恢复操作', 'recovery_required', 409)
+                cur_st, _ = self._status_file(vm_id)
+                if isinstance(cur_st, dict) and cur_st.get('state') == 'starting':
+                    started_ts = cur_st.get('started_unix')
+                    cur_rid = cur_st.get('run_instance_id')
+                    within_grace = isinstance(started_ts, (int, float)) and (time.time() - started_ts) < 5.0
+                    is_maint_res = cur_st.get('maintenance_mode') == 'upgrade-claude'
+                    if within_grace and (is_maint_res or (run_instance_id is not None and cur_rid and cur_rid != rid)):
+                        raise DebianControllerError('此 VM 正在由其他控制器实例启动，请稍候', 'busy', 409)
+                try:
+                    with logfile.open('x', encoding='utf-8') as log:
+                        pcompat.harden_private_path(logfile, is_dir=False)
+                        registry.write_private(vdir / 'status.json', status_reservation)
+                        proc = subprocess.Popen(
+                            argv,
+                            stdin=subprocess.DEVNULL,
+                            stdout=log,
+                            stderr=subprocess.STDOUT,
+                            env=env,
+                            cwd=str(self.source_dir),
+                            **pcompat.popen_detached_kwargs(),
+                        )
+                    _reap_process(proc)
+                except OSError as exc:
+                    try:
+                        # Only write failure status if reservation still belongs to our run_instance_id!
+                        latest_st, _ = self._status_file(vm_id)
+                        if not isinstance(latest_st, dict) or latest_st.get('run_instance_id') == rid:
+                            registry.write_private(vdir / 'status.json', {
+                                **status_reservation,
+                                'state': 'failed',
+                                'error_type': type(exc).__name__,
+                                'ended_unix': time.time(),
+                            })
+                    except (ValueError, OSError):
+                        pass
+                    raise DebianControllerError('无法启动 Debian 虚拟机进程', 'spawn_failed', 500) from None
+        except TimeoutError:
+            raise DebianControllerError('获取虚拟机控制锁超时，请稍后重试', 'busy', 409) from None
         # Metadata only (H5 export / G04): which build last started this VM. Never blocks a launch.
         try:
             dreg.record_debian_started_build(self.state_dir, name, bootstrap.BUILD_NUMBER)

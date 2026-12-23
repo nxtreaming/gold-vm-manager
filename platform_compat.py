@@ -14,6 +14,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 import ctypes
 import errno
+import json
 import os
 from pathlib import Path
 import platform
@@ -24,6 +25,7 @@ import struct
 import subprocess
 import sys
 import time
+import uuid
 
 IS_WINDOWS = sys.platform == 'win32'
 IS_MACOS = sys.platform == 'darwin'
@@ -140,6 +142,15 @@ if IS_WINDOWS:
         wintypes.HANDLE, ctypes.POINTER(_BY_HANDLE_FILE_INFORMATION),
     ]
     _kernel32.GetFileInformationByHandle.restype = wintypes.BOOL
+
+    _kernel32.FlushFileBuffers.argtypes = [wintypes.HANDLE]
+    _kernel32.FlushFileBuffers.restype = wintypes.BOOL
+
+    _kernel32.WriteFile.argtypes = [
+        wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p,
+    ]
+    _kernel32.WriteFile.restype = wintypes.BOOL
 
     class _OVERLAPPED(ctypes.Structure):
         _fields_ = [
@@ -883,6 +894,191 @@ def sync_directory(path: Path) -> None:
     try:
         os.fsync(fd)
     finally:
+        os.close(fd)
+
+
+def get_windows_file_id(path: Path) -> list[int] | None:
+    """Return stable Windows file identity [volume_serial, index_high, index_low] via GetFileInformationByHandle."""
+    if not IS_WINDOWS:
+        return None
+    path = Path(path)
+    if is_reparse_or_symlink(path):
+        raise ValueError('不接受符号链接或重解析点路径')
+    GENERIC_READ = 0x80000000
+    FILE_SHARE_READ = 0x1
+    FILE_SHARE_WRITE = 0x2
+    FILE_SHARE_DELETE = 0x4
+    OPEN_EXISTING = 3
+    FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000
+    FILE_ATTRIBUTE_REPARSE_POINT = 0x00000400
+    INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+    handle = _kernel32.CreateFileW(
+        str(path),
+        GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        None,
+        OPEN_EXISTING,
+        FILE_FLAG_OPEN_REPARSE_POINT,
+        None,
+    )
+    if handle == INVALID_HANDLE_VALUE or handle is None:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        info = _BY_HANDLE_FILE_INFORMATION()
+        ok = _kernel32.GetFileInformationByHandle(handle, ctypes.byref(info))
+        if not ok:
+            raise ctypes.WinError(ctypes.get_last_error())
+        if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT:
+            raise ValueError('不接受符号链接或重解析点路径')
+        return [int(info.dwVolumeSerialNumber), int(info.nFileIndexHigh), int(info.nFileIndexLow)]
+    finally:
+        _kernel32.CloseHandle(handle)
+
+
+def flush_windows_directory(path: Path) -> None:
+    """Flush directory metadata on Windows via CreateFileW(FILE_FLAG_BACKUP_SEMANTICS) + FlushFileBuffers.
+
+    Raises OSError on any flush failure (zero silent downgrade for transaction durability).
+    """
+    if not IS_WINDOWS:
+        sync_directory(path)
+        return
+    path = Path(path)
+    if is_reparse_or_symlink(path):
+        raise ValueError('不接受符号链接目录')
+    GENERIC_READ = 0x80000000
+    GENERIC_WRITE = 0x40000000
+    FILE_SHARE_READ = 0x1
+    FILE_SHARE_WRITE = 0x2
+    FILE_SHARE_DELETE = 0x4
+    OPEN_EXISTING = 3
+    FILE_FLAG_BACKUP_SEMANTICS = 0x02000000
+    FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000
+    INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+    handle = _kernel32.CreateFileW(
+        str(path),
+        GENERIC_READ | GENERIC_WRITE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        None,
+        OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+        None,
+    )
+    if handle == INVALID_HANDLE_VALUE or handle is None:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        if not _kernel32.FlushFileBuffers(handle):
+            raise ctypes.WinError(ctypes.get_last_error())
+    finally:
+        _kernel32.CloseHandle(handle)
+
+
+def write_durable_json(path: Path, payload: object) -> None:
+    """Persist private JSON durably cross-platform (POSIX fsync+dir sync; Windows WRITE_THROUGH+FlushFileBuffers)."""
+    path = Path(path)
+    if is_reparse_or_symlink(path) or is_reparse_or_symlink(path.parent):
+        raise ValueError('不接受符号链接路径')
+    encoded = (json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False) + '\n').encode('utf-8')
+    if not IS_WINDOWS:
+        tmp = path.parent / f'.{path.name}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}'
+        fd = open_nofollow(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            with os.fdopen(fd, 'wb') as f:
+                f.write(encoded)
+                f.flush()
+                os.fsync(f.fileno())
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, path)
+            sync_directory(path.parent)
+        except BaseException:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+        return
+
+    GENERIC_READ = 0x80000000
+    GENERIC_WRITE = 0x40000000
+    CREATE_NEW = 1
+    FILE_FLAG_WRITE_THROUGH = 0x80000000
+    FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000
+    INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+    tmp = path.parent / f'.{path.name}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}'
+    handle = _kernel32.CreateFileW(
+        str(tmp),
+        GENERIC_READ | GENERIC_WRITE,
+        0,
+        None,
+        CREATE_NEW,
+        FILE_FLAG_WRITE_THROUGH | FILE_FLAG_OPEN_REPARSE_POINT,
+        None,
+    )
+    if handle == INVALID_HANDLE_VALUE or handle is None:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        written = ctypes.c_uint32(0)
+        view = memoryview(encoded)
+        offset = 0
+        while offset < len(encoded):
+            chunk = bytes(view[offset:])
+            ok = _kernel32.WriteFile(handle, chunk, len(chunk), ctypes.byref(written), None)
+            if not ok or written.value == 0:
+                raise ctypes.WinError(ctypes.get_last_error())
+            offset += written.value
+        if not _kernel32.FlushFileBuffers(handle):
+            raise ctypes.WinError(ctypes.get_last_error())
+    except BaseException:
+        _kernel32.CloseHandle(handle)
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    _kernel32.CloseHandle(handle)
+    try:
+        harden_private_path(tmp, is_dir=False)
+        safe_replace(tmp, path)
+        flush_windows_directory(path.parent)
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+@contextmanager
+def control_lock(vdir: Path, *, timeout: float = 3.0):
+    """Short cross-process exclusive lock (`control.lock`) serializing reservations and config writes."""
+    lock_path = Path(vdir) / 'control.lock'
+    if is_reparse_or_symlink(lock_path):
+        raise ValueError('控制锁路径异常')
+    fd = open_nofollow(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    if IS_WINDOWS:
+        harden_private_path(lock_path, is_dir=False)
+        if not verify_windows_owner(lock_path, is_dir=False):
+            os.close(fd)
+            raise ValueError('控制锁权限异常')
+    deadline = time.monotonic() + max(0.05, float(timeout))
+    locked = False
+    try:
+        while True:
+            try:
+                lock_fd_exclusive(fd, blocking=False)
+                locked = True
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError('获取虚拟机控制锁超时') from None
+                time.sleep(0.02)
+        yield fd
+    finally:
+        if locked:
+            try:
+                unlock_fd(fd)
+            except OSError:
+                pass
         os.close(fd)
 
 

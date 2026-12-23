@@ -130,11 +130,19 @@ func parseArgs() -> Options {
 }
 
 final class VMDelegate: NSObject, VZVirtualMachineDelegate {
+    private let onBeforeCleanExit: () -> Void
+
+    init(onBeforeCleanExit: @escaping () -> Void = {}) {
+        self.onBeforeCleanExit = onBeforeCleanExit
+    }
+
     func guestDidStop(_ virtualMachine: VZVirtualMachine) {
+        onBeforeCleanExit()
         fputs("[GoldDebianVM] Guest stopped cleanly.\n", stderr)
         exit(0)
     }
     func virtualMachine(_ virtualMachine: VZVirtualMachine, didStopWithError error: Error) {
+        onBeforeCleanExit()
         fputs("[GoldDebianVM] Stopped with error: \(error.localizedDescription)\n", stderr)
         exit(1)
     }
@@ -235,10 +243,13 @@ do {
     let readPipe = Pipe()
     let serialMaxBytes = 8 * 1024 * 1024
     let serialOutputPipe: Pipe?
+    let serialDrainGroup: DispatchGroup?
     let writeFH: FileHandle
     if !opts.serialLogPath.isEmpty {
         let outPipe = Pipe()
+        let drainGroup = DispatchGroup()
         serialOutputPipe = outPipe
+        serialDrainGroup = drainGroup
         writeFH = outPipe.fileHandleForWriting
         let logFD = Darwin.open(opts.serialLogPath, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0o600)
         guard logFD >= 0 else {
@@ -249,6 +260,7 @@ do {
         let pipeReadFD = pipeReadHandle.fileDescriptor
         let capNotice = Array("\n[GoldDebianVM] serial.log reached 8 MiB cap; draining and discarding further output.\n".utf8)
         let contentLimit = max(0, serialMaxBytes - capNotice.count)
+        drainGroup.enter()
         DispatchQueue(label: "gold.debian.serial-drain", qos: .utility).async {
             var written = 0
             var capReached = false
@@ -270,8 +282,10 @@ do {
             }
 
             defer {
+                _ = Darwin.fsync(logFD)
                 Darwin.close(logFD)
                 try? pipeReadHandle.close()
+                drainGroup.leave()
             }
 
             while true {
@@ -313,9 +327,16 @@ do {
         }
     } else {
         serialOutputPipe = nil
+        serialDrainGroup = nil
         writeFH = FileHandle.standardOutput
     }
-    _ = serialOutputPipe
+    func flushSerialBeforeExit() {
+        guard let outPipe = serialOutputPipe, let drainGroup = serialDrainGroup else {
+            return
+        }
+        try? outPipe.fileHandleForWriting.close()
+        _ = drainGroup.wait(timeout: .now() + .seconds(2))
+    }
     serial.attachment = VZFileHandleSerialPortAttachment(fileHandleForReading: readPipe.fileHandleForReading,
                                                          fileHandleForWriting: writeFH)
     config.serialPorts = [serial]
@@ -325,7 +346,7 @@ do {
     try config.validate()
 
     let vm = VZVirtualMachine(configuration: config)
-    let delegate = VMDelegate()
+    let delegate = VMDelegate(onBeforeCleanExit: flushSerialBeforeExit)
     vm.delegate = delegate
 
     var forceStopRequested = false
