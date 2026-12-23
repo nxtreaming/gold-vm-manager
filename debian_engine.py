@@ -3252,7 +3252,7 @@ class DebianController:
                                 expected_vm_id=vm_id,
                                 expected_disk_format=('qcow2' if disk_path.suffix.lower() == '.qcow2' else 'raw'),
                                 expected_backing_generation=backing_gen,
-                                check_backing_generation=bool(pcompat.IS_WINDOWS and backing_gen),
+                                check_backing_generation=bool(pcompat.IS_WINDOWS),
                                 qemu_img_bin=qimg_bin,
                                 verify_backing_chain_fn=_verify_chain_rec if (pcompat.IS_WINDOWS and qimg_bin is not None) else None,
                                 is_windows=pcompat.IS_WINDOWS,
@@ -3517,8 +3517,10 @@ class DebianController:
             '--state-dir', str(self.state_dir),
             '--source-dir', str(self.source_dir),
             '--vm-id', vm_id,
-            '--network-mode', network_mode,
         ]
+        if supports_run_id:
+            argv.extend(['--run-instance-id', rid])
+        argv.extend(['--network-mode', network_mode])
         if is_upgrade:
             assert upgrade_claude_target is not None
             argv.extend(['--upgrade-claude', upgrade_claude_target, '--headless', '--clipboard-mode', 'off'])
@@ -3526,8 +3528,6 @@ class DebianController:
             if headless:
                 argv.append('--headless')
             argv.extend(clip_args)
-        if supports_run_id:
-            argv.extend(['--run-instance-id', rid])
 
         # Hold cross-process control.lock across re-check + status_reservation write + Popen (P1-11 / T-23).
         try:

@@ -2491,10 +2491,14 @@
   // ---------- rendering ----------
 
   function chipFor(vm) {
+    if (vm.state === 'orphaned') return el('span', 'chip missing', '有残留进程');
+    if (vm.state === 'unknown') return el('span', 'chip missing', '出错了');
     if (vm.upgrade_recovery_required) {
       const m = vm.upgrade_recovery_mode;
       if (m === 'cleanup_commit') return el('span', 'chip suspended', '升级已完成 · 待清理临时备份');
       if (m === 'cleanup_rollback') return el('span', 'chip suspended', '已回滚 · 待清理残留备份');
+      if (m === 'manual_inspection_commit') return el('span', 'chip missing', '升级已提交 · 备份待核查');
+      if (m === 'manual_inspection') return el('span', 'chip missing', '升级事务异常 · 已锁定');
       return el('span', 'chip missing', '升级未完成 · 需要恢复');
     }
     if (vm.maintenance_mode === 'upgrade-claude') {
@@ -2510,8 +2514,6 @@
     }
     if (vm.state === 'starting') return el('span', 'chip suspended', '正在启动');
     if (vm.state === 'stopping') return el('span', 'chip suspended', '正在关机');
-    if (vm.state === 'orphaned') return el('span', 'chip missing', '有残留进程');
-    if (vm.state === 'unknown') return el('span', 'chip missing', '出错了');
     return el('span', 'chip', '已关机');
   }
 

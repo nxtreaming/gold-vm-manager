@@ -732,7 +732,7 @@ class ControllerAndLauncherGateTests(unittest.TestCase):
             self.assertEqual(ctx.exception.code, 'launcher_outdated')
             self.assertEqual(registry.read_private(vdir / 'status.json')['state'], 'stopped')
 
-    def test_maintenance_launch_never_reads_shares_or_instantiates_webdav_T04(self):
+    def test_maintenance_backup_failure_aborts_before_share_or_webdav_setup(self):
         with tempfile.TemporaryDirectory() as td:
             state_dir = Path(td).resolve()
             source_dir = Path(__file__).resolve().parent.parent
@@ -1247,6 +1247,10 @@ class Round1CodeReviewFaultInjectionTests(unittest.TestCase):
             req.write_text(json.dumps({'vm_id': 'vm1', 'run_instance_id': 'old-rid'}), encoding='utf-8')
             self.assertFalse(debian_launcher._consume_control_request(req, expected_vm_id='vm1', expected_run_instance_id='new-rid'))
             self.assertFalse(req.exists())
+            # Direct CLI launcher (expected_run_instance_id=None) also ignores stale controller-bound request!
+            req.write_text(json.dumps({'vm_id': 'vm1', 'run_instance_id': 'old-rid'}), encoding='utf-8')
+            self.assertFalse(debian_launcher._consume_control_request(req, expected_vm_id='vm1', expected_run_instance_id=None))
+            self.assertFalse(req.exists())
             req.write_text(json.dumps({'vm_id': 'vm1', 'run_instance_id': 'new-rid'}), encoding='utf-8')
             self.assertTrue(debian_launcher._consume_control_request(req, expected_vm_id='vm1', expected_run_instance_id='new-rid'))
             self.assertFalse(req.exists())
@@ -1277,12 +1281,28 @@ class Round1CodeReviewFaultInjectionTests(unittest.TestCase):
                     except OSError:
                         pass
 
-            # CR-M06: Live disk-tool lease blocks recovery/backup; dead PID lease is cleaned up!
+            # CR-M06: Live disk-tool lease blocks recovery/backup; dead PID lease is cleaned up (both POSIX & Windows)!
             vm_id, vdir = _make_vm_fixture(root / 'state')
             pcompat.write_durable_json(utx.disk_tool_path(vdir), {'pid': os.getpid(), 'exe': 'cp', 'started_at': utx.now_iso()})
             with self.assertRaises(utx.UpgradeTxError) as ctx_dt:
                 utx.check_no_live_disk_tool(vdir)
             self.assertEqual(ctx_dt.exception.code, 'recovery_required')
+            # Verify real Windows branch calls pcompat.is_pid_alive (not nonexistent pid_exists)!
+            with (
+                mock.patch.object(pcompat, 'IS_WINDOWS', True),
+                mock.patch.object(pcompat, 'is_pid_alive', return_value='alive'),
+            ):
+                self.assertTrue(utx._pid_is_alive(1234))
+            with (
+                mock.patch.object(pcompat, 'IS_WINDOWS', True),
+                mock.patch.object(pcompat, 'is_pid_alive', return_value='uncertain'),
+            ):
+                self.assertTrue(utx._pid_is_alive(1234))
+            with (
+                mock.patch.object(pcompat, 'IS_WINDOWS', True),
+                mock.patch.object(pcompat, 'is_pid_alive', return_value='dead'),
+            ):
+                self.assertFalse(utx._pid_is_alive(1234))
             with mock.patch.object(utx, '_pid_is_alive', return_value=False):
                 utx.check_no_live_disk_tool(vdir)
             self.assertFalse(utx.disk_tool_path(vdir).exists())
@@ -1321,8 +1341,9 @@ class Round1CodeReviewFaultInjectionTests(unittest.TestCase):
                 self.assertEqual((ex, doc, bad), (True, None, True))
 
     def test_CR_L04_real_post_backup_maintenance_launch_isolation_no_shares_no_vnc_no_webdav(self):
-        """CR-L04: Exercise maintenance launch PAST create_verified_backup() on macOS & Windows paths,
-        capturing real argv and proving zero share reads, zero LoopbackShareServer, zero VNC password reads."""
+        """CR-L04: Exercise maintenance launch PAST create_verified_backup() through build_seed_iso() on
+        macOS & Windows paths, proving zero share reads, zero LoopbackShareServer, zero VNC password reads,
+        and strict upgrade_claude seed profile."""
         with tempfile.TemporaryDirectory() as td:
             state_dir = Path(td).resolve()
             source_dir = Path(__file__).resolve().parent.parent

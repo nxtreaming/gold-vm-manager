@@ -1056,11 +1056,11 @@ def prepare_private_serial_log(path: Path) -> dict[str, Any]:
     fd = open_nofollow(path, os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o600)
     try:
         st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise ValueError('串口日志不是普通文件')
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            raise ValueError('串口日志不是普通文件或硬链接计数异常')
         if not IS_WINDOWS:
-            if st.st_uid != os.geteuid() or st.st_nlink != 1:
-                raise ValueError('串口日志属主或硬链接计数异常')
+            if st.st_uid != os.geteuid():
+                raise ValueError('串口日志属主异常')
             os.fchmod(fd, 0o600)
             return {'dev': int(st.st_dev), 'ino': int(st.st_ino)}
         harden_private_path(path, is_dir=False)
@@ -1083,10 +1083,10 @@ def verify_private_serial_log(path: Path, expected_id: dict[str, Any] | None = N
         fd = open_nofollow(path, os.O_RDONLY)
         try:
             st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode):
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
                 return False
             if not IS_WINDOWS:
-                if st.st_uid != os.geteuid() or st.st_nlink != 1:
+                if st.st_uid != os.geteuid():
                     return False
                 if (st.st_mode & 0o077) != 0:
                     return False

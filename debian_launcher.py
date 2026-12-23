@@ -2371,8 +2371,8 @@ def _consume_control_request(
             pass
         return False
     req_rid = doc.get('run_instance_id')
-    if expected_run_instance_id is not None and req_rid != expected_run_instance_id:
-        # Stale request from an earlier run_instance_id: drop and ignore!
+    if req_rid != expected_run_instance_id:
+        # Stale or mismatched run_instance_id (including controller-bound request hitting direct CLI launcher): ignore!
         try:
             req_path.unlink(missing_ok=True)
         except OSError:

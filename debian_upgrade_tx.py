@@ -934,7 +934,7 @@ class UpgradeSerialParser:
         if not stat.S_ISREG(st.st_mode):
             self._set_error('serial_protocol_error')
             return None
-        if not self.is_windows and (st.st_nlink != 1):
+        if st.st_nlink != 1:
             self._set_error('serial_protocol_error')
             return None
         if self.expected_file_id is not None and not self.is_windows:
@@ -1085,7 +1085,7 @@ def _pid_is_alive(pid: int) -> bool:
         return False
     if pcompat.IS_WINDOWS:
         try:
-            return bool(pcompat.pid_exists(pid))
+            return pcompat.is_pid_alive(pid) != 'dead'
         except Exception:
             return True  # fail-closed
     try:
@@ -2243,7 +2243,7 @@ def finalize_upgrade_transaction(
         except Exception:
             return summary, False
     if eff_state == 'rollback_pending':
-        if not child_exited:
+        if tx['state'] == 'recovery_required' or not child_exited:
             return tx['pending_summary'], False
         return _complete_rollback_after_persist(
             vdir=vdir,
