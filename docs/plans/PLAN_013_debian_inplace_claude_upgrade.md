@@ -1,10 +1,10 @@
-# PLAN_013 · Debian 旧机一键原地升级 Claude（Desktop + CLI）设计方案（v1.4 终审定稿）
+# PLAN_013 · Debian 旧机一键原地升级 Claude（Desktop + CLI）设计方案（v1.5 终审定稿）
 
 - **目标版本**：`v1.7.21`（macOS / Windows Build `37`）
 - **基线提交**：`gold-vm-manager` `origin/main` @ `39dd8a6`（`v1.7.20`）
 - **修订记录**：
-  - v1.1–v1.3：闭环 `REVIEW_PLAN_013_v1`–`v3` 全部 P0/P1/P2；
-  - v1.4：闭环 `REVIEW_PLAN_013_v4.md` 最后 3 项精准细节（Windows `GetFileInformationByHandle` 原盘唯一身份绑定 + 未录 `snapshot_id` 禁自动删快照 + `FILE_FLAG_WRITE_THROUGH` / `FlushFileBuffers` 严格刷盘、`timeout --kill-after=10` 宽限期扣减 `usable = rem - 15`、明确 `recover-upgrade` 持 `control.lock`+`run.lock` 为未决事务的显式恢复例外）。
+  - v1.1–v1.4：闭环 `REVIEW_PLAN_013_v1`–`v4` 全部 P0/P1/P2；
+  - v1.5：闭环 `REVIEW_PLAN_013_v5.md` 唯一剩余项（将 §2.3 后置版本探测统一纳入 §4.1 `usable = rem - 15` 动态预算并补充 T-11 断言）。
 - **适用平台**：macOS（Apple Silicon `Virtualization.framework` / `arm64`）与 Windows（QEMU WHPX / `amd64`）
 - **商业隔离红线**：本方案及后续实现严格零闭源协议、路径或私有文件名；提交与送审前须通过 `python3 -I scripts/check_commercial_isolation.py`（`COMMERCIAL_ISOLATION_GATE_OK`）。
 
@@ -93,7 +93,7 @@ GoldVM 的 Debian 客机出于隔离安全原则刻意不为 `golduser` 设置�
 - 全程经 `runuser -u golduser -- setsid env -i HOME=/home/golduser USER=golduser LOGNAME=golduser PATH="/home/golduser/.local/bin:/usr/local/bin:/usr/bin:/bin" http_proxy=... https_proxy=... HTTP_PROXY=... HTTPS_PROXY=... ALL_PROXY=... NO_PROXY="" no_proxy="" bash -c '...' </dev/null` 执行（显式关闭继承串口 FD，绝不传入 `upgrade_nonce`，零 root 写 `/home/golduser`）。
 - 定位可执行路径时优先校验 `/home/golduser/.local/bin/claude`（允许 `claude.ai/install.sh` 创建的合法指向 `~/.local/share/claude/versions/...` 的用户内相对/家目录符号链接，拒绝指向 `/home/golduser` 外部或非 `golduser` 属主的可疑路径）；所有 `curl` 强制 `--disable --fail --silent --show-error --location --proto '=https' --tlsv1.2 --noproxy ''`。
 - 回退安装严格拆为两步独立验码：先下载至 `golduser` 私有 `mktemp -d` 中的 `install.sh` 并校验非空，再执行 `timeout --kill-after=10 "$step_to" bash "$cli_tmp/install.sh"`（零管道掩码）。
-- 仅当更新命令实际返回 `rc == 0` 且后置 `timeout --kill-after=5 15 "$CLAUDE_BIN" --version` 成功时，才允许标记 `updated`（版本变化）或 `already_latest`（版本未变）；若更新失败但旧二进制仍可运行，**必须标记 `cli_st=failed`（`cli_upgrade_failed`）**。
+- 仅当更新命令实际返回 `rc == 0` 且后置版本探测（严格复用 §4.1 动态预算：`usable=$((rem - 15))`，若 `usable < 5` 立即报 `upgrade_timeout`，否则 `probe_to = min(15, usable)` 并执行 `timeout --kill-after=10 "$probe_to" "$CLAUDE_BIN" --version`）成功时，才允许标记 `updated`（版本变化）或 `already_latest`（版本未变）；若更新失败但旧二进制仍可运行，**必须标记 `cli_st=failed`（`cli_upgrade_failed`）**。
 
 ### 2.4 维护期 Mihomo 与机密生命周期（闭环 P1-09）
 - 顺序严格统一（§2.4 与 §4.2 一致）：
@@ -350,7 +350,7 @@ GoldVM 的 Debian 客机出于隔离安全原则刻意不为 `golduser` 设置�
 | **T-08** | 串口流式解析与排空 | 终态跨 64KB chunk + 客机立刻退出；错误 nonce/非法阶段回跳/控制字符；macOS 触及 8 MiB / Windows 64 MiB | 退出后尾部排空捕获；非法/截断否决提交并回滚 |
 | **T-09** | 备份 fail-closed | macOS `cp -c` 失败/超时、宿主机磁盘满、Windows 快照失败/同名未知快照/不支持的 raw 磁盘 | VM 子进程从未启动，返回 `backup_failed`/`host_disk_full`/`unsupported_disk_format` |
 | **T-10** | 掉电事务恢复 | 备份后未启动中断；写盘中中断后 `status.json` 被普通启动预约覆盖；孤儿回收后存在未决事务 | 独立事务日志准确阻止普通启动，`recover-upgrade` 幂等恢复 |
-| **T-11** | 提交谓词与强停 | 收到 `ok`/`partial` 后强停/关机超时/`rc!=0`/无 QMP `SHUTDOWN`；`all` 目标下漏跑组件（`desktop=updated, cli=skipped`）仍报 `ok`；慢启动 `120s` + 子进程忽略 `SIGTERM` 吃满 `--kill-after=10` 边界；`dpkg_broken`；正常 `ok`/`already_latest`/`partial` | 异常与漏跑组件全否决并回滚；扣减 `usable = rem - 15` 后仍严格不超宿主截止时间；仅全谓词通过才提交 |
+| **T-11** | 提交谓词与强停 | 收到 `ok`/`partial` 后强停/关机超时/`rc!=0`/无 QMP `SHUTDOWN`；`all` 目标下漏跑组件（`desktop=updated, cli=skipped`）仍报 `ok`；慢启动 `120s` + 子进程忽略 `SIGTERM` 吃满 `--kill-after=10` + CLI 后置版本探测 `usable < 5` 预算不足边界；`dpkg_broken`；正常 `ok`/`already_latest`/`partial` | 异常与漏跑组件全否决并回滚；后置版本探测与全部步骤均扣减 `usable = rem - 15` 绝不超宿主截止时间；仅全谓词通过才提交 |
 | **T-12** | 旧模板可信自愈 | 合法缺失 keyring/sources + 空 APT 列表；Desktop 需新增官方 Debian 依赖；升级前 `dpkg` 已损报 `dpkg_preexisting_dirty`；`cli` 单目标缺 `gpg` 仍可运行 | 合法缺失经可信指纹自愈成功；其余均符合契约 |
 | **T-13** | 历史结果语义校验 | `last-claude-upgrade.json` 损坏/超 64 KiB/symlink/`bool` 版本/时间倒挂/组件与 `overall` 冲突 | 安全忽略不阻塞 `state()` |
 | **T-14** | 前端 UI 回归 | 弹窗、无 VPN 提示、运行中指引、全阶段徽章、清 `revealedPasswords`、预约/回滚禁强停、`result_id` 去重关闭、诚实 `disk_outcome` 文案 | Node 回归测试全通过，零 `innerHTML` |
