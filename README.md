@@ -7,6 +7,16 @@
 
 ---
 
+## ☁️ [不想折腾本地虚拟机、海外卡和代理节点？直达云端全托管版 · 云端小C（ccagentbox.com）](https://ccagentbox.com/)
+
+[![直达云端全托管版 ccagentbox.com](https://img.shields.io/badge/%E2%98%81%EF%B8%8F_%E4%BA%91%E7%AB%AF%E5%85%A8%E6%89%98%E7%AE%A1%E7%89%88_Claude_Code-ccagentbox.com_%C2%B7_%242.99_%E4%BD%93%E9%AA%8C_1_%E5%A4%A9-1f6feb?style=for-the-badge)](https://ccagentbox.com/)
+
+**同团队独立运营 · 1 人 1 独立隔离云机 + 独立静态家宽 IP + 10GB 加密卷（免配本地 VM 与代理）**：`$2.99` 体验 1 天（符合条件直接升级 Pro 可抵扣） / `$59/月` Pro 包月（[服务条款与免费换号范围](https://ccagentbox.com/terms) · [退款例外](https://ccagentbox.com/refund)）。
+
+**[🌐 直达 ccagentbox.com](https://ccagentbox.com/)** · **[📺 零基础防坑+实操（02:23 · B 站）](https://www.bilibili.com/video/BV1mP2QzsEVy/)** · [▶️ YouTube](https://www.youtube.com/watch?v=RHSb22J-QNY) · [🎬 3D 实战演示（02:26）](https://www.bilibili.com/video/BV1zr2TznEAM/) · [📖 7 步图文教程](https://ccagentbox.com/guide) · [💬 Telegram 交流群](https://t.me/ccagentbox) · [⬇️ 查看完整说明与条款](#云端全托管版gold-agentbox-cloudccagentboxcom)
+
+---
+
 ## 👉 [🚀 Quick Start · 15 步真实界面图文保姆级完整操作手册（点击直达官网）](https://goldvmmanager.com/quickstart)
 
 [![打开 15 步图文 Quick Start 手册](https://img.shields.io/badge/%F0%9F%93%96_%E7%82%B9%E5%87%BB%E6%89%93%E5%BC%80_Quick_Start-%E6%96%B0%E6%89%8B_15_%E6%AD%A5%E5%9B%BE%E6%96%87%E4%BF%9D%E5%A7%86%E7%BA%A7%E6%93%8D%E4%BD%9C%E6%89%8B%E5%86%8C-c99a2e?style=for-the-badge)](https://goldvmmanager.com/quickstart)
@@ -18,8 +28,6 @@
 在 Apple Silicon Mac 上，为 Claude Desktop 和 Claude Code 准备一台独立的 Debian 桌面。也可以创建完整的 macOS 虚拟机。每台机器独立配置代理和共享目录，项目目录默认只读。
 
 **[开始安装](#安装管理器宿主-mac)** · [下载 macOS 安装包（v1.7.21）](https://github.com/wbw20000/gold-vm-manager/releases/download/v1.7.21/Gold-VM-Manager-1.7.21-arm64.dmg) · [下载 Windows x64 安装包（v1.7.21）](https://github.com/wbw20000/gold-vm-manager/releases/download/v1.7.21/Gold-VM-Manager-1.7.21-win64-setup.exe) · [可选信箱扩展（3 种安装方式）](#可选扩展goldvmmanager-mailbox-单向信箱3-种安装方式) · [☁️ 云端托管版（ccagentbox.com）](#云端全托管版gold-agentbox-cloudccagentboxcom) · [通用“会蹬模型” Skill（一键复制）](skills/ai-driving-rhythm/README.md) · [English](README.en.md)
-
-> [![Gold AgentBox Cloud — ccagentbox.com](https://img.shields.io/badge/Gold_AgentBox_Cloud-ccagentbox.com-1f6feb?style=flat-square)](https://ccagentbox.com/) **不想自备本地虚拟机与独立代理节点？** 同团队独立运营的云端托管版 **云端小C（ccagentbox.com）** 提供 1 人 1 机 + 独立静态家宽 IP，`$2.99` 1 天体验 / `$59/月` Pro 包月。**[访问 ccagentbox.com](https://ccagentbox.com/)** · [📺 B 站演示（02:26）](https://www.bilibili.com/video/BV1zr2TznEAM/) · [▶️ YouTube 演示（02:24）](https://www.youtube.com/watch?v=1fqbO4xFb7M) · [📖 7 步图文教程](https://ccagentbox.com/guide) · [💬 Telegram 交流群](https://t.me/ccagentbox)
 
 <a href="https://github.com/wbw20000/gold-vm-manager/releases">
   <picture>
@@ -36,6 +44,16 @@
 
 ## 云端全托管版：Gold AgentBox Cloud（ccagentbox.com）
 
+### 🎬 新手必看 · 购买 VPS 全托管 Claude Code 防坑 + 实操（02:23 · 纯小白大白话）
+
+[![购买VPS全托管 Claude Code 防坑+实操 实机视频封面（点击在 B 站观看 02:23 视频，内嵌中文字幕）](docs/media/video-cover-ccagentbox-beginner-16x9.webp)](https://www.bilibili.com/video/BV1mP2QzsEVy/)
+
+**[📺 在 B 站观看（02:23 · 国内免代理，内嵌中文字幕）](https://www.bilibili.com/video/BV1mP2QzsEVy/)** · **[▶️ 在 YouTube 观看（02:23 · 内嵌中文字幕）](https://www.youtube.com/watch?v=RHSb22J-QNY)** · **[🌐 访问 ccagentbox.com](https://ccagentbox.com/)**
+
+**章节：** `00:00` 避坑防护 · `01:07` 轻松上手 · `01:24` 留本机 · `01:36` 看进度 · `01:49` 不改原件 · `02:01` 自动清理 · `02:17` 收尾
+
+### 🎬 全流程与 Opus 5.6 旗舰 3D 实战演示（02:26 / 02:24）
+
 [![Gold AgentBox Cloud 实机演示封面（点击在 B 站观看 02:26 视频，内嵌中文字幕）](docs/media/video-cover-ccagentbox-16x9.webp)](https://www.bilibili.com/video/BV1zr2TznEAM/)
 
 **[📺 在 B 站观看（02:26 · 国内免代理，内嵌中文字幕）](https://www.bilibili.com/video/BV1zr2TznEAM/)** · **[▶️ 在 YouTube 观看（02:24 · 内嵌中文字幕）](https://www.youtube.com/watch?v=1fqbO4xFb7M)** · **[🌐 访问 ccagentbox.com](https://ccagentbox.com/)** · [📖 7 步图文教程（8 款客户端）](https://ccagentbox.com/guide) · [💬 Telegram 交流群](https://t.me/ccagentbox)
@@ -47,7 +65,7 @@
 - **定价、保障与退款例外（USD，`2026-12-cloud-v3`）**：**1 天体验（24h）`$2.99`** 一次性不自动续费（每邮箱限 1 次，不含月度免费换号保障与额度补偿；仅限未退款且处于活跃期或宽限期（解绑毁卷前）的体验席位直接升级 Pro 时可抵扣 `$2.99`，首月实付 `$56.01`，此后 `$59.00/月`，确认升级会立即解绑体验机，请先拉回分支）。**Pro 包月（30 天）`$59/月`** 默认自动续费，按完整 30 天周期计费，可随时在 Creem 门户取消（周期结束生效）；12 小时目标交付 SLA（常见 1–2 小时）；不承诺激活时 7 天额度为 0%，首次交付若非 0% 按 `min(7, max(1, ceil(7 × used_pct / 100)))` 向上取整补 1–7 天租期（100% 封顶、仅 7 天窗口、体验档不含、**非现金退款**、Creem.io 仍按固定月周期扣款）；每计费周期核实非违规封号 1 次免费同档换号（正常重度写代码触发 `5h/7d` 限额不算违规；共享/转租/转卖、凭证泄露、API 代理中转、恶意自动化、违反 AUP 及同周期第 2 次起除外）；未封号不支持无理由或按比例退款，但经核实超 12 小时交付 SLA 未激活、或无法在合理时间内恢复的平台核心故障，可联系 `support@ccagentbox.com` 申请全额退款，并保留强制性消费者法定权利与 Creem.io MoR 条款。**Max 5×**（目标价 `$249/月`）与 **Max 20×**（价格待定）当前仅开放候补登记、不扣款。
 - **独立与合规声明**：由 GoldVMManager 同团队独立运营，适用独立服务条款与按月计费（[服务条款](https://ccagentbox.com/terms)，**英文为唯一权威文本**；具体例外见[退款与取消政策](https://ccagentbox.com/refund)），与免费开源底座及 `$29 USD` 本地离线买断版相互独立；与 Anthropic 无隶属或背书关系，Claude 与 Claude Code 为 Anthropic 的商标；不承诺第三方平台绝对不封号。
 
-> 两个视频均含内嵌中文字幕，点击封面或链接即可直接打开播放。硬烧口播为简化演示表述：交付目标、额度补偿与每计费周期核实非违规封号 1 次免费同档换号保障以 [https://ccagentbox.com/terms](https://ccagentbox.com/terms) 为唯一权威文本（英文版本），退款例外见 [https://ccagentbox.com/refund](https://ccagentbox.com/refund)；体验抵扣资格与 Orca 连接方式以 [https://ccagentbox.com/](https://ccagentbox.com/) 主页对应说明为准。
+> 以上视频均含内嵌中文字幕，点击封面或链接即可直接打开播放。硬烧口播为简化演示表述：交付目标、额度补偿与每计费周期核实非违规封号 1 次免费同档换号保障以 [https://ccagentbox.com/terms](https://ccagentbox.com/terms) 为唯一权威文本（英文版本），退款例外见 [https://ccagentbox.com/refund](https://ccagentbox.com/refund)；体验抵扣资格与 Orca 连接方式以 [https://ccagentbox.com/](https://ccagentbox.com/) 主页对应说明为准。
 
 ## Debian 桌面快速开始
 

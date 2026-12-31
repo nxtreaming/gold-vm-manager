@@ -7,6 +7,16 @@
 
 ---
 
+## ☁️ [Prefer Not to Manage Local VMs, Overseas Cards, or Proxies? Managed Cloud · Gold AgentBox Cloud (ccagentbox.com)](https://ccagentbox.com/en/)
+
+[![Open Managed Cloud — ccagentbox.com](https://img.shields.io/badge/%E2%98%81%EF%B8%8F_MANAGED_CLOUD_CLAUDE_CODE-ccagentbox.com_%C2%B7_%242.99_1--Day_Trial-1f6feb?style=for-the-badge)](https://ccagentbox.com/en/)
+
+**Independently operated by the same team · 1 dedicated isolated cloud VM + 1 dedicated static residential IP + 10GB encrypted volume (no local VM or proxy setup)**: `$2.99` 1-day trial (eligible direct Pro upgrade credits `$2.99`) / `$59/mo` Pro ([Terms & replacement scope](https://ccagentbox.com/terms) · [Refund exceptions](https://ccagentbox.com/refund)).
+
+**[🌐 Visit ccagentbox.com/en/](https://ccagentbox.com/en/)** · **[▶️ Beginner Pitfalls & Hands-On Demo (02:23 · YouTube, burned-in ZH subtitles)](https://www.youtube.com/watch?v=RHSb22J-QNY)** · [📺 Bilibili (CN direct)](https://www.bilibili.com/video/BV1mP2QzsEVy/) · [🎬 3D Flagship Demo (02:24)](https://www.youtube.com/watch?v=1fqbO4xFb7M) · [📖 7-Step Visual Guide](https://ccagentbox.com/guide) · [💬 Telegram Group](https://t.me/ccagentbox) · [⬇️ Full Details & Disclosures](#managed-cloud-edition-gold-agentbox-cloud-ccagentboxcom)
+
+---
+
 ## 👉 [🚀 Quick Start · 15-Step Visual Setup Guide With Real UI Screenshots (Official Site)](https://goldvmmanager.com/quickstart?lang=en)
 
 [![Open 15-Step Visual Quick Start Guide](https://img.shields.io/badge/%F0%9F%93%96_OPEN_VISUAL_QUICK_START-15--Step_Illustrated_Guide-c99a2e?style=for-the-badge)](https://goldvmmanager.com/quickstart?lang=en)
@@ -18,8 +28,6 @@
 Give Claude Desktop and Claude Code their own Debian desktop on an Apple Silicon Mac, or create a full macOS VM. Configure proxy access and shared folders per machine. Project folders are read-only by default.
 
 **[Install Gold VM Manager](#install-the-manager-host-mac)** · [Download for macOS (v1.7.21)](https://github.com/wbw20000/gold-vm-manager/releases/download/v1.7.21/Gold-VM-Manager-1.7.21-arm64.dmg) · [Download for Windows x64 (v1.7.21)](https://github.com/wbw20000/gold-vm-manager/releases/download/v1.7.21/Gold-VM-Manager-1.7.21-win64-setup.exe) · [Optional Mailbox Extension (3 Install Paths)](#optional-extension-goldvmmanager-mailbox-3-ways-to-install) · [☁️ Managed Cloud (ccagentbox.com)](#managed-cloud-edition-gold-agentbox-cloud-ccagentboxcom) · [简体中文](README.md)
-
-> [![Gold AgentBox Cloud — ccagentbox.com](https://img.shields.io/badge/Gold_AgentBox_Cloud-ccagentbox.com-1f6feb?style=flat-square)](https://ccagentbox.com/en/) **Prefer not to manage local VMs or proxy nodes?** **Gold AgentBox Cloud (ccagentbox.com)**, independently operated by the same team, gives you 1 dedicated isolated cloud VM + 1 dedicated static residential IP (`$2.99` 1-day trial / `$59/mo` Pro). **[Visit ccagentbox.com/en/](https://ccagentbox.com/en/)** · [▶️ YouTube Demo (02:24 · burned-in ZH subtitles)](https://www.youtube.com/watch?v=1fqbO4xFb7M) · [📺 Bilibili Demo (02:26 · CN direct, burned-in ZH subtitles)](https://www.bilibili.com/video/BV1zr2TznEAM/) · [📖 7-Step Visual Guide](https://ccagentbox.com/guide) · [💬 Telegram Group](https://t.me/ccagentbox)
 
 <a href="https://github.com/wbw20000/gold-vm-manager/releases">
   <picture>
@@ -36,6 +44,16 @@ Give Claude Desktop and Claude Code their own Debian desktop on an Apple Silicon
 
 ## Managed Cloud Edition: Gold AgentBox Cloud (ccagentbox.com)
 
+### 🎬 Beginner Pitfalls & Hands-On Demo (02:23 · Plain-Language Walkthrough, Burned-In ZH Subtitles)
+
+[![Beginner pitfalls and hands-on demo cover in Chinese (click to watch 02:23 video on YouTube, burned-in Chinese subtitles)](docs/media/video-cover-ccagentbox-beginner-16x9.webp)](https://www.youtube.com/watch?v=RHSb22J-QNY)
+
+**[▶️ Watch on YouTube (02:23 · burned-in ZH subtitles)](https://www.youtube.com/watch?v=RHSb22J-QNY)** · **[📺 Watch on Bilibili (02:23 · CN direct, burned-in ZH subtitles)](https://www.bilibili.com/video/BV1mP2QzsEVy/)** · **[🌐 Visit ccagentbox.com/en/](https://ccagentbox.com/en/)**
+
+**Chapters:** `00:00` Pitfalls & Protections · `01:07` Easy Start · `01:24` Local Files · `01:36` Live Progress · `01:49` Original Files Untouched · `02:01` Auto Cleanup · `02:17` Wrap-Up
+
+### 🎬 Full Walkthrough & Opus 5.6 3D Demos (02:24 / 02:26)
+
 [![Gold AgentBox Cloud live demo cover in Chinese (click to watch 02:24 video on YouTube, burned-in Chinese subtitles)](docs/media/video-cover-ccagentbox-16x9.webp)](https://www.youtube.com/watch?v=1fqbO4xFb7M)
 
 **[▶️ Watch on YouTube (02:24 · burned-in ZH subtitles)](https://www.youtube.com/watch?v=1fqbO4xFb7M)** · **[📺 Watch on Bilibili (02:26 · CN direct, burned-in ZH subtitles)](https://www.bilibili.com/video/BV1zr2TznEAM/)** · **[🌐 Visit ccagentbox.com/en/](https://ccagentbox.com/en/)** · [📖 7-Step Visual Guide (8 MCP clients)](https://ccagentbox.com/guide) · [💬 Telegram Group](https://t.me/ccagentbox)
@@ -47,7 +65,7 @@ Give Claude Desktop and Claude Code their own Debian desktop on an Apple Silicon
 - **Pricing, warranty & refund exceptions (USD, `2026-12-cloud-v3`)**: **1-Day Trial (24h)** is **`$2.99`** one-time, no auto-renew (once per email; excludes monthly free ban replacement and quota-day compensation; eligible unrefunded active or grace-period direct upgrades before detach/wipe credit `$2.99` toward Month 1 at `$56.01`, then `$59.00/mo`; confirming upgrade immediately detaches the trial VM — pull branches first). **Pro 30-Day Monthly** is **`$59/mo`**, auto-renewing in full 30-day cycles, cancel anytime via the Creem portal (effective at period end), with a 12h target delivery SLA (typically 1–2h). Activation quota is not guaranteed to be 0%; if initial 7-day quota exceeds 0%, `min(7, max(1, ceil(7 × used_pct / 100)))` full days are added (clamped at 100%, 7-day window only, trial excluded, **lease extension is not a cash refund**, Creem.io still bills on its fixed monthly cycle). Includes 1 free same-tier replacement per billing cycle for verified non-violation bans (normal heavy coding hitting `5h/7d` limits is not a violation; sharing/reselling/renting, leaked credentials, API proxy/relay, malicious automation, AUP violations, and 2nd+ incidents in the same cycle are excluded). No no-reason or prorated refunds if not banned, operating alongside preserved exceptions: verified `>12h` delivery SLA miss or verified core platform defect unrecoverable in a reasonable timeframe (contact `support@ccagentbox.com` to request a full refund), mandatory statutory consumer rights, and Creem.io MoR terms. **Max 5×** (`$249/mo` target) and **Max 20×** (Price TBA) are waitlist-only with no charge today.
 - **Independence & disclosures**: Independently operated by the GoldVMManager team under separate terms and monthly billing ([Terms of Service](https://ccagentbox.com/terms) — **English is the sole governing text**; see [Refund & Cancellation Policy](https://ccagentbox.com/refund) for preserved exceptions), separate from the free open-source base and the `$29 USD` local one-time edition. Not affiliated with or endorsed by Anthropic; Claude and Claude Code are trademarks of Anthropic. Zero-ban outcomes are not guaranteed.
 
-> Both videos include burned-in Chinese subtitles; click the cover or either link to watch. Spoken narration is a simplified demo: delivery targets, quota-day compensation, and 1 free same-tier replacement per billing cycle for verified non-violation bans are governed solely by [https://ccagentbox.com/terms](https://ccagentbox.com/terms) (English is the sole governing text), with refund exceptions detailed at [https://ccagentbox.com/refund](https://ccagentbox.com/refund); trial credit eligibility and Orca connection setup follow [https://ccagentbox.com/en/](https://ccagentbox.com/en/).
+> All videos above include burned-in Chinese subtitles; click either cover or any video link to watch. Spoken narration is a simplified demo: delivery targets, quota-day compensation, and 1 free same-tier replacement per billing cycle for verified non-violation bans are governed solely by [https://ccagentbox.com/terms](https://ccagentbox.com/terms) (English is the sole governing text), with refund exceptions detailed at [https://ccagentbox.com/refund](https://ccagentbox.com/refund); trial credit eligibility and Orca connection setup follow [https://ccagentbox.com/en/](https://ccagentbox.com/en/).
 
 ## Quick start with a Debian desktop
 
