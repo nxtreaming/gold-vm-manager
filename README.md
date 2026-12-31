@@ -17,7 +17,9 @@
 
 在 Apple Silicon Mac 上，为 Claude Desktop 和 Claude Code 准备一台独立的 Debian 桌面。也可以创建完整的 macOS 虚拟机。每台机器独立配置代理和共享目录，项目目录默认只读。
 
-**[开始安装](#安装管理器宿主-mac)** · [下载 macOS 安装包（v1.7.21）](https://github.com/wbw20000/gold-vm-manager/releases/download/v1.7.21/Gold-VM-Manager-1.7.21-arm64.dmg) · [下载 Windows x64 安装包（v1.7.21）](https://github.com/wbw20000/gold-vm-manager/releases/download/v1.7.21/Gold-VM-Manager-1.7.21-win64-setup.exe) · [可选信箱扩展（3 种安装方式）](#可选扩展goldvmmanager-mailbox-单向信箱3-种安装方式) · [通用“会蹬模型” Skill（一键复制）](skills/ai-driving-rhythm/README.md) · [English](README.en.md)
+**[开始安装](#安装管理器宿主-mac)** · [下载 macOS 安装包（v1.7.21）](https://github.com/wbw20000/gold-vm-manager/releases/download/v1.7.21/Gold-VM-Manager-1.7.21-arm64.dmg) · [下载 Windows x64 安装包（v1.7.21）](https://github.com/wbw20000/gold-vm-manager/releases/download/v1.7.21/Gold-VM-Manager-1.7.21-win64-setup.exe) · [可选信箱扩展（3 种安装方式）](#可选扩展goldvmmanager-mailbox-单向信箱3-种安装方式) · [☁️ 云端托管版（ccagentbox.com）](#云端全托管版gold-agentbox-cloudccagentboxcom) · [通用“会蹬模型” Skill（一键复制）](skills/ai-driving-rhythm/README.md) · [English](README.en.md)
+
+> [![Gold AgentBox Cloud — ccagentbox.com](https://img.shields.io/badge/Gold_AgentBox_Cloud-ccagentbox.com-1f6feb?style=flat-square)](https://ccagentbox.com/) **不想自备本地虚拟机与独立代理节点？** 同团队独立运营的云端托管版 **云端小C（ccagentbox.com）** 提供 1 人 1 机 + 独立静态家宽 IP，`$2.99` 1 天体验 / `$59/月` Pro 包月。**[访问 ccagentbox.com](https://ccagentbox.com/)** · [📺 B 站演示（02:26）](https://www.bilibili.com/video/BV1zr2TznEAM/) · [▶️ YouTube 演示（02:24）](https://www.youtube.com/watch?v=1fqbO4xFb7M) · [📖 7 步图文教程](https://ccagentbox.com/guide) · [💬 Telegram 交流群](https://t.me/ccagentbox)
 
 <a href="https://github.com/wbw20000/gold-vm-manager/releases">
   <picture>
@@ -31,6 +33,21 @@
 [![干货分享 Astra 6.3 安全的并发跑 5 路 Claude Code（点击观看 02:11 实机视频）](docs/media/video-cover-5way-16x9.webp)](https://www.bilibili.com/video/BV1qVUNzUEWk/)
 
 **[📺 在 B 站观看（02:11 · 国内免代理）](https://www.bilibili.com/video/BV1qVUNzUEWk/)** · **[▶️ 在 YouTube 观看（02:11）](https://www.youtube.com/watch?v=3Mir8scy-XA)** · [查看旧版 Debian 桌面输入法 GIF 演示](docs/media/debian-desktop-v1.7.5.gif)
+
+## 云端全托管版：Gold AgentBox Cloud（ccagentbox.com）
+
+[![Gold AgentBox Cloud 实机演示封面（点击在 B 站观看 02:26 视频，内嵌中文字幕）](docs/media/video-cover-ccagentbox-16x9.webp)](https://www.bilibili.com/video/BV1zr2TznEAM/)
+
+**[📺 在 B 站观看（02:26 · 国内免代理，内嵌中文字幕）](https://www.bilibili.com/video/BV1zr2TznEAM/)** · **[▶️ 在 YouTube 观看（02:24 · 内嵌中文字幕）](https://www.youtube.com/watch?v=1fqbO4xFb7M)** · **[🌐 访问 ccagentbox.com](https://ccagentbox.com/)** · [📖 7 步图文教程（8 款客户端）](https://ccagentbox.com/guide) · [💬 Telegram 交流群](https://t.me/ccagentbox)
+
+**章节：** `00:00` 痛点 · `00:14` 3D 鹈鹕 · `00:34` 档位 · `01:10` 秒连 · `01:15` 模式与三模型 · `01:43` MCP 接入 · `01:57` 3D 霓虹飞城（B 站 `02:26` 与 YouTube `02:24` 片尾相差 2 秒）
+
+- **专属隔离云机与支持范围**：1 人 1 台隔离云机 + 独立静态家宽 IP，零公网入站端口、10GB 加密卷禁自动快照；桌面端 `Gold AgentBox Pull v0.3.2` 支持 Apple Silicon Mac（macOS 13.0+）与 Windows 10/11 64-bit（x64 / ARM64），**暂不支持 Intel Mac**，仅向受支持地区开放（结账门户自动判定）。
+- **本地 Git 与工具接入**：无需推送 GitHub / GitLab（要求本地 Git ≥ 2.35.2、SHA-1 且至少一次提交），改动拉回隔离分支 `gvm/{task_id}`，不自动修改 `main`；支持 6 款客户端一键安全导入 MCP（OpenCode、VS Code、Cursor、Windsurf、Codex、Antigravity）、Orca 复制连接信息，其他 stdio MCP 客户端使用内置二进制手动配置（`"/Applications/Gold AgentBox Pull.app/Contents/Helpers/goldcc-pull" mcp` 或 `GoldAgentBoxPull-*.exe mcp`，不向 `PATH` 注册 `goldcc` 短命令，详见[教程第 6 步](https://ccagentbox.com/guide#step-6)）。**不提供按量计费 Anthropic `/v1/messages` API Key，不支持作为中转接入 CC-Switch。**
+- **定价、保障与退款例外（USD，`2026-12-cloud-v3`）**：**1 天体验（24h）`$2.99`** 一次性不自动续费（每邮箱限 1 次，不含月度免费换号保障与额度补偿；仅未退款且处于活跃期或宽限期（解绑毁卷前）的直接升级 Pro 可抵扣 `$2.99`，首月实付 `$56.01`，此后 `$59.00/月`，确认升级会立即解绑体验机，请先拉回分支）。**Pro 包月（30 天）`$59/月`** 默认自动续费，按完整 30 天周期计费，可随时在 Creem 门户取消（周期结束生效）；12 小时目标交付 SLA（常见 1–2 小时）；不承诺激活时 7 天额度为 0%，首次交付若非 0% 按 `min(7, max(1, ceil(7 × used_pct / 100)))` 向上取整补 1–7 天租期（100% 封顶、仅 7 天窗口、体验档不含、**非现金退款**、Creem.io 仍按固定月周期扣款）；每计费周期核实非违规封号 1 次免费同档换号（正常重度写代码触发 `5h/7d` 限额不算违规；共享/转租/转卖、凭证泄露、API 代理中转、恶意自动化、违反 AUP 及同周期第 2 次起除外）；未封号不支持无理由或按比例退款，但经核实超 12 小时交付 SLA 未激活、或无法在合理时间内恢复的平台核心故障，可联系 `support@ccagentbox.com` 申请全额退款，并保留强制性消费者法定权利与 Creem.io MoR 条款。**Max 5×**（目标价 `$249/月`）与 **Max 20×**（价格待定）当前仅开放候补登记、不扣款。
+- **独立与合规声明**：由 GoldVMManager 同团队独立运营，适用独立服务条款与按月计费（[服务条款](https://ccagentbox.com/terms)，**英文为唯一权威文本**；具体例外见[退款与取消政策](https://ccagentbox.com/refund)），与免费开源底座及 `$29 USD` 本地离线买断版相互独立；与 Anthropic 无隶属或背书关系，Claude 与 Claude Code 为 Anthropic 的商标；不承诺第三方平台绝对不封号。
+
+> 两个视频均含内嵌中文字幕，点击封面或链接即可直接打开播放。硬烧口播为简化演示表述：交付目标、额度补偿与每计费周期核实非违规封号 1 次免费同档换号保障以 [https://ccagentbox.com/terms](https://ccagentbox.com/terms) 为唯一权威文本（英文版本），退款例外见 [https://ccagentbox.com/refund](https://ccagentbox.com/refund)；体验抵扣资格与 Orca 连接方式以 [https://ccagentbox.com/](https://ccagentbox.com/) 主页对应说明为准。
 
 ## Debian 桌面快速开始
 
@@ -66,7 +83,7 @@ Debian 桌面使用 TigerVNC。首次使用请将 TigerVNC.app 安装到“应�
 
 ## 可选扩展：GoldVMManager-Mailbox 单向信箱（3 种安装方式）
 
-免费的开源底座 **Gold VM Manager** 永久完整可用。如果你希望让宿主机上的 AI 总控（Antigravity、Codex CLI、DeepSeekHarness、Claude Code、Orca、Cursor 等）通过单向只读/读写信箱目录安全调度隔离虚拟机内的 Claude Code，可按需选择官方可选扩展 [**GoldVMManager-Mailbox**](https://goldvmmanager.com)（$29 USD 一次买断，含 12 个月更新与永久离线使用，提供以下 3 种安装与升级方式，共用同一套双公钥 Ed25519 验签与抗回滚校验）：
+免费的开源底座 **Gold VM Manager** 永久完整可用。如果你希望让宿主机上的 AI 总控（Antigravity、Codex CLI、DeepSeekHarness、Claude Code、Orca、Cursor 等）通过单向只读/读写信箱目录安全调度隔离虚拟机内的 Claude Code，可按需选择官方可选扩展 [**GoldVMManager-Mailbox**](https://goldvmmanager.com)（$29 USD 一次买断，含 12 个月更新与永久离线使用，提供以下 3 种安装与升级方式，共用同一套双公钥 Ed25519 验签与抗回滚校验）。如果不想自备虚拟机与独立代理节点，可了解同团队独立运营的云端托管版 [**ccagentbox.com**](https://ccagentbox.com/)。
 
 1. **方式 1 · 开源底座内一键升级（已有底座推荐，零命令行，macOS & Windows 双端）：**
    打开 **Gold VM Manager（macOS `v1.7.9+` / Windows `v1.7.19+`）** → 点击左侧栏 **「✨ 升级信箱版」**（不需要时可点右侧 `×` 一键隐藏，随时可恢复）→ 完成付款后自动检测状态并执行 Ed25519 验签安装 → 在界面内勾选写入 AI 总控 Skill，并一键为已有 Debian / macOS 虚拟机挂载只读 `agent-in` 与读写 `agent-out`（Windows 端仅支持 Debian 虚拟机；也支持导入本地 `.gvmlic` 或凭订单号 + 邮箱一键找回）。
